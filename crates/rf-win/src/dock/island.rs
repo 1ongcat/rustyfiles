@@ -14,7 +14,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW,
 };
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::layout::Rect;
+
+/// When true, a full-screen application is active on at least one monitor. Dock windows on the other monitors stay topmost,
+/// but repeated `SetWindowPos(..., HWND_TOPMOST, ...)` re-assertions are suppressed until the full-screen application leaves.
+static TOPMOST_SUPPRESSED: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables suppression of repeated `HWND_TOPMOST` z-order re-assertions across dock windows.
+pub fn set_topmost_suppressed(suppressed: bool) {
+    TOPMOST_SUPPRESSED.store(suppressed, Ordering::Relaxed);
+}
+
+/// Whether repeated `HWND_TOPMOST` z-order re-assertions are currently suppressed because a full-screen app is active.
+pub fn topmost_suppressed() -> bool {
+    TOPMOST_SUPPRESSED.load(Ordering::Relaxed)
+}
 
 /// `CS_DROPSHADOW`: the window class asks for a shadow around its windows.
 const CS_DROPSHADOW: usize = 0x0002_0000;
@@ -196,7 +212,9 @@ pub fn make_island(hwnd: isize) -> anyhow::Result<()> {
         set(DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED.0 as u32);
         crate::desktop_peek::track(h);
         answer_mouse_activation(h);
-        let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if !topmost_suppressed() {
+            let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
     }
     Ok(())
 }
@@ -264,12 +282,20 @@ pub fn make_click_through(hwnd: isize) -> anyhow::Result<()> {
 pub fn place(hwnd: isize, r: Rect) -> bool {
     remember(hwnd, r);
     let o = super::panel::outer_for_client(r, super::panel::frame_insets(hwnd));
-    unsafe { SetWindowPos(hwnd_of(hwnd), Some(HWND_TOPMOST), o.left, o.top, o.width().max(1), o.height().max(1), SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING).is_ok() }
+    let (after, flags) = if topmost_suppressed() {
+        (None, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING)
+    } else {
+        (Some(HWND_TOPMOST), SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING)
+    };
+    unsafe { SetWindowPos(hwnd_of(hwnd), after, o.left, o.top, o.width().max(1), o.height().max(1), flags).is_ok() }
 }
 
 /// Puts the island back above the other topmost windows (a full-screen application or another always-on-top window may have taken
 /// the place) without moving it or activating it.
 pub fn raise(hwnd: isize) {
+    if topmost_suppressed() {
+        return;
+    }
     unsafe {
         let _ = SetWindowPos(hwnd_of(hwnd), Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
