@@ -398,6 +398,11 @@ fn arrived_file(e: &std::fs::DirEntry, meta: &std::fs::Metadata, since: i64) -> 
 #[cfg(test)]
 mod arrived_tests {
     #[test]
+    fn a_file_that_is_still_coming_is_looked_for_less_and_less_often() {
+        assert_eq!([0, 1, 2, 4, 5, 90].map(|n| super::next_look(n).as_secs()), [3, 6, 12, 48, 60, 60]);
+    }
+
+    #[test]
     fn the_recent_list_never_probes_a_wsl_path_on_its_own() {
         use std::path::Path;
         assert!(!super::recent_probe_allowed(Path::new(r"\\wsl.localhost\Debian\home\me\a.kmz")));
@@ -606,6 +611,17 @@ mod link_cache_tests {
     }
 }
 
+/// Whether the last reading met a new shortcut whose file is not there yet: a Save dialog notes the file before the program has written
+/// it (a download, an export), and nothing in the Recent folder changes when the file comes. [`Places::watch_recent`] looks again then.
+static RECENT_AWAITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How long after its shortcut a file is still looked for.
+const AWAITED_FOR: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// The pause before Home's list is read again for a file that is not there yet: 3 s, twice as long each time, a minute at most.
+fn next_look(tries: u32) -> std::time::Duration {
+    std::time::Duration::from_secs((3u64 << tries.min(5)).min(60))
+}
+
 /// Windows' own "recent items" (%APPDATA%\Microsoft\Windows\Recent\*.lnk), newest first.
 fn windows_recent(limit: usize) -> Vec<Recent> {
     let Some(dir) = dirs::data_dir().map(|d| d.join("Microsoft").join("Windows").join("Recent")) else {
@@ -623,12 +639,16 @@ fn windows_recent(limit: usize) -> Vec<Recent> {
     // (only the links of this reading stay: the folder's old ones are gone)
     cache.retain(|k, _| links.iter().any(|(_, l)| l == k));
     let mut out: Vec<Recent> = Vec::new();
+    let mut awaited = false;
     for (t, link) in links {
         let Some(target) = cached_target(&mut cache, &link, t, |l| rf_win::shortcut::resolve(l).ok().map(|i| i.target)) else { continue };
         if target.as_os_str().is_empty() || !recent_probe_allowed(&target) || out.iter().any(|r| r.target == target) {
             continue;
         }
-        let Ok(meta) = std::fs::metadata(&target) else { continue };
+        let Ok(meta) = std::fs::metadata(&target) else {
+            awaited |= t.elapsed().is_ok_and(|age| age < AWAITED_FOR);
+            continue;
+        };
         out.push(Recent {
             // a drive's root has no file name (a terminal or a program opened on "D:\" puts it here): it is shown by its path, not
             // as an empty row (issue 623)
@@ -643,6 +663,7 @@ fn windows_recent(limit: usize) -> Vec<Recent> {
             break;
         }
     }
+    RECENT_AWAITED.store(awaited, std::sync::atomic::Ordering::Relaxed);
     out
 }
 
@@ -1066,7 +1087,21 @@ impl Places {
         }
         self._recent_task = Some(cx.spawn(async move |this, cx| {
             use futures::StreamExt;
-            while rx.next().await.is_some() {
+            let mut tries = 0u32;
+            loop {
+                if RECENT_AWAITED.load(std::sync::atomic::Ordering::Relaxed) {
+                    let pause = cx.background_executor().timer(next_look(tries));
+                    match futures::future::select(rx.next(), std::pin::pin!(pause)).await {
+                        futures::future::Either::Left((None, _)) => break,
+                        futures::future::Either::Left(_) => tries = 0,
+                        futures::future::Either::Right(_) => tries += 1,
+                    }
+                } else {
+                    tries = 0;
+                    if rx.next().await.is_none() {
+                        break;
+                    }
+                }
                 let began = std::time::Instant::now();
                 // "Remove from recent items" (issue 2360): read the removals here, on the UI thread, before the background read
                 let removed: Vec<(std::path::PathBuf, i64)> = cx.try_read_global::<crate::settings::Settings, _>(|s, _| s.recent_removed.clone()).unwrap_or_default();
