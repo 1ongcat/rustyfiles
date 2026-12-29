@@ -1261,6 +1261,39 @@
         "https://raw.githubusercontent.com/zaremohammadtaha-hub/rustytouchpad/v0.4.0/assets/launcher-appearance.png",
         "https://raw.githubusercontent.com/zaremohammadtaha-hub/rustytouchpad/v0.4.0/assets/hud-volume.png"
       ]
+    },
+    {
+      "id": "lucid-text",
+      "name": "LUCID-TEXT",
+      "version": "0.15.0",
+      "license": "MIT",
+      "by": "community",
+      "author": "SimplementJohn",
+      "experimental": true,
+      "source": "https://github.com/SimplementJohn/LUCID-TEXT",
+      "files": {
+        "x64": {
+          "url": "https://github.com/SimplementJohn/LUCID-TEXT/releases/download/v0.15.0/lucid-text-0.15.0-addon-x64.zip",
+          "sha256": "671b98027d9a8966ef5aaf1cc7e010596306e55c8348560532b4c16b3dd81469",
+          "size": 23803433
+        },
+        "arm64": {
+          "url": "https://github.com/SimplementJohn/LUCID-TEXT/releases/download/v0.15.0/lucid-text-0.15.0-addon-arm64.zip",
+          "sha256": "2dcf02593be41e6930507b1df19152eba0cba2038710d7039aa10568eb4e0a33",
+          "size": 22503078
+        }
+      },
+      "uninstall": "--uninstall",
+      "icon": "https://raw.githubusercontent.com/SimplementJohn/LUCID-TEXT/v0.15.0/crates/app/assets/icon/lucid-text-256.png",
+      "summary": "A very fast text editor that also shows Markdown, Word, PDF, draw.io, JSON and pictures",
+      "description": "LUCID-TEXT is a small text editor with tabs, code colours, several carets, and search and replace with regular expressions. It shows Markdown beside the text, JSON as a table, and draw.io, SVG, Word (.docx), PDF and picture files as what they are; Word, PDF and picture files are only read. Texts save themselves and a text without a place is kept as a draft; both can be turned off. It takes rustyfiles' theme, colours, accent, font, text size, language and window material and follows them while it runs. Mica, Mica Alt, Acrylic and HyperGlass show behind the bars, HyperGlass with rustyfiles' own glass and its settings, and the text always has a solid ground. For HyperGlass it reads the screen behind its window; that picture stays in memory. It opens no connection by itself: no telemetry, no account, and as an add-on no update check. A link you click opens in your browser. It changes nothing in the registry. The program is not signed and still young.",
+      "usage": "Install it and press Open, then open files with Ctrl+O or drop them on the window. Ctrl+Shift+M shows the preview. View > Theme has other themes than rustyfiles' look, and the globe at the bottom right has the languages. Settings, recent files, kept tabs and drafts are in %APPDATA%\\Lucid Text, as plain text, and stay when you remove it. A LUCID-TEXT installed on its own shares them. Remove closes an open window first and asks about what is not saved.",
+      "screenshots": [
+        "https://raw.githubusercontent.com/SimplementJohn/LUCID-TEXT/v0.15.0/docs/images/hero.webp",
+        "https://raw.githubusercontent.com/SimplementJohn/LUCID-TEXT/v0.15.0/docs/images/glass.webp",
+        "https://raw.githubusercontent.com/SimplementJohn/LUCID-TEXT/v0.15.0/docs/images/themes.webp",
+        "https://raw.githubusercontent.com/SimplementJohn/LUCID-TEXT/v0.15.0/docs/images/docx.webp"
+      ]
     }
   ]
 }
