@@ -4031,6 +4031,7 @@ pub const EN: &[(&str, &str)] = &[
     ("{n} öğeyi Geri Dönüşüm Kutusu'na taşı ({size})", "Move {n} to the Recycle Bin ({size})"),
     ("En yenisini sakla", "Keep the newest"),
     ("En eskisini sakla", "Keep the oldest"),
+    ("Bu kopyalar Windows'un ve programların klasörlerinde (AppData da bunlardan), bu yüzden kendiliğinden işaretlenmez. İstediklerini kendin işaretleyebilirsin.", "These copies are in folders of Windows and of programs (AppData is one of them), so they are not ticked by themselves. You can tick the ones you want."),
     ("Yeniden ara", "Search again"),
     ("{size} boşaltılabilir", "{size} could be freed"),
     ("+1 sabit bağlantı", "+1 hard link"),
