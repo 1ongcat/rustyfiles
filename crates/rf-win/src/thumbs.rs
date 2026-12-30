@@ -2126,6 +2126,11 @@ impl ThumbPool {
         }
     }
 
+    /// The newest request goes first. Do not put a neighbour ahead of a waiting preview.
+    pub fn urgent_waiting(&self) -> bool {
+        self.lane.get().is_some_and(|lane| !lane.queue.lock().is_empty())
+    }
+
     fn request_urgent(&self, req: Request) {
         let lane = self.lane.get_or_init(|| Lane::spawn(self.on_done.clone()));
         let mut q = lane.queue.lock();
@@ -2703,9 +2708,11 @@ mod tests {
             assert_eq!(t.entered.recv_timeout(WAIT).unwrap(), key, "the lane thread took it");
         }
         // (the lane is now full of work: nothing below can start)
+        assert!(!t.pool.urgent_waiting());
         for key in 100..110u64 {
             t.ask(key, true);
         }
+        assert!(t.pool.urgent_waiting());
         let mut dropped = Vec::new();
         for _ in 0..(10 - URGENT_KEEP) {
             let s = t.seen.recv_timeout(WAIT).unwrap();
