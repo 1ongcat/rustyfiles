@@ -364,6 +364,8 @@ impl FolderView {
         } else {
             fluent_menu::show_context_at_once(menu, pos, act(&me, move |v, w, cx| v.show_native_menu(background, w, cx)), window, cx)
         };
+        let kind = if background { "folder background" } else if self.selected_are_dirs() { "folders" } else { "files" };
+        menu_view.update(cx, |m, _| m.expect_rows(kind));
         if !background {
             self.prepare_again_after(&menu_view, items.clone(), cx);
         }
@@ -3666,6 +3668,7 @@ pub fn load_shell_more(menu: WeakEntity<fluent_menu::MenuView>, target: ShellTar
     if inline && let Some(m) = menu.upgrade() {
         m.update(cx, |m, _| m.hold_back("more"));
     }
+    let _ = menu.update(cx, |m, _| m.expect_rows("sidebar"));
     let names = names_of_target(&target);
     let (tx, rx) = oneshot::channel();
     rf_win::sta::run_menu(move |owner| {
@@ -3891,6 +3894,7 @@ impl FolderView {
         } else {
             fluent_menu::show_context(menu, window.mouse_position(), window, cx)
         };
+        menu_view.update(cx, |m, _| m.expect_rows(if background { "device background" } else { "device items" }));
         let target = match items.as_slice() {
             [] => ShellTarget::Background(PathBuf::from(&parsing)),
             [one] => ShellTarget::One(one.clone()),
