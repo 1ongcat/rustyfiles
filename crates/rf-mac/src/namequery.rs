@@ -66,6 +66,10 @@ pub(crate) fn expand(text: &str) -> String {
 #[derive(Clone, Debug)]
 pub(crate) struct NameQuery {
     pattern: Option<String>,
+    /// Pre-lowercased pure ASCII words (no 'i'/'I' to preserve Turkish case-folding parity)
+    /// matched with ARM64 NEON SIMD without heap allocations or UTF-8 decoding.
+    ascii_words: Vec<Vec<u8>>,
+    /// Remaining words requiring full Unicode/Turkish case-folding.
     words: Vec<String>,
     exts: rf_core::namefilter::NameFilter,
 }
@@ -75,13 +79,27 @@ impl NameQuery {
         let f = rf_core::namefilter::parse(&expand(text.trim()));
         let name = f.name.trim().to_string();
         let pattern = name.contains(['*', '?']).then(|| name.clone());
-        let words = if pattern.is_some() { Vec::new() } else { name.split_whitespace().map(str::to_string).collect() };
-        NameQuery { pattern, words, exts: f }
+        let mut ascii_words = Vec::new();
+        let mut words = Vec::new();
+        if pattern.is_none() {
+            for w in name.split_whitespace() {
+                if !w.is_empty() && w.is_ascii() && !w.contains(['i', 'I']) {
+                    ascii_words.push(w.to_ascii_lowercase().into_bytes());
+                } else {
+                    words.push(w.to_string());
+                }
+            }
+        }
+        NameQuery { pattern, ascii_words, words, exts: f }
     }
 
     /// Nothing asked for: every name.
     pub(crate) fn is_empty(&self) -> bool {
-        self.pattern.is_none() && self.words.is_empty() && self.exts.exts.is_empty() && self.exts.not_exts.is_empty()
+        self.pattern.is_none()
+            && self.ascii_words.is_empty()
+            && self.words.is_empty()
+            && self.exts.exts.is_empty()
+            && self.exts.not_exts.is_empty()
     }
 
     pub(crate) fn matches(&self, name: &str) -> bool {
@@ -90,7 +108,11 @@ impl NameQuery {
         }
         match &self.pattern {
             Some(p) => matches_patterns(p, name),
-            None => self.words.iter().all(|w| contains_ignore_case(name, w)),
+            None => {
+                let bytes = name.as_bytes();
+                self.ascii_words.iter().all(|w| contains_ascii_ci_simd(bytes, w))
+                    && self.words.iter().all(|w| contains_ignore_case(name, w))
+            }
         }
     }
 
@@ -98,10 +120,13 @@ impl NameQuery {
     /// catalog pre-filter without risking Turkish `I`/`ı` case-folding misses.
     pub(crate) fn searchfs_needle(&self) -> Option<String> {
         let safe = |s: &str| s.len() >= 2 && s.is_ascii() && !s.contains(['i', 'I']);
+        if let Some(word) = self.ascii_words.iter().filter(|w| w.len() >= 2).max_by_key(|w| w.len()) {
+            return String::from_utf8(word.clone()).ok();
+        }
         if let Some(word) = self.words.iter().filter(|w| safe(w)).max_by_key(|w| w.len()) {
             return Some(word.clone());
         }
-        if self.pattern.is_none() && self.words.is_empty() && self.exts.exts.len() == 1 && self.exts.not_exts.is_empty() {
+        if self.pattern.is_none() && self.ascii_words.is_empty() && self.words.is_empty() && self.exts.exts.len() == 1 && self.exts.not_exts.is_empty() {
             let ext = self.exts.exts.first()?;
             if safe(ext) {
                 return Some(format!(".{ext}"));
@@ -109,6 +134,95 @@ impl NameQuery {
         }
         None
     }
+}
+
+/// Case-insensitive ASCII substring search (`needle_lower` must already be lowercase ASCII).
+/// Uses ARM64 NEON 16-byte vector case-folding + first-byte fast-reject on `aarch64`.
+#[inline]
+fn contains_ascii_ci_simd(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return true;
+    }
+    if haystack.len() < nlen {
+        return false;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if haystack.len() >= 16 {
+        // SAFETY: `aarch64` always guarantees NEON.
+        return unsafe { contains_ascii_ci_neon(haystack, needle_lower) };
+    }
+    contains_ascii_ci_scalar(haystack, needle_lower)
+}
+
+#[inline]
+fn contains_ascii_ci_scalar(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let first = needle_lower[0];
+    let rest = &needle_lower[1..];
+    let end = haystack.len() - needle_lower.len() + 1;
+    for i in 0..end {
+        if haystack[i].to_ascii_lowercase() == first
+            && haystack[i + 1..i + 1 + rest.len()]
+                .iter()
+                .zip(rest)
+                .all(|(&h, &n)| h.to_ascii_lowercase() == n)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn contains_ascii_ci_neon(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    use core::arch::aarch64::{
+        vandq_u8, vceqq_u8, vcgeq_u8, vcleq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8,
+        vst1q_u8,
+    };
+
+    let nlen = needle_lower.len();
+    let end = haystack.len() - nlen + 1;
+    let first = needle_lower[0];
+    let rest = &needle_lower[1..];
+
+    // SAFETY: `aarch64` always guarantees NEON, `i + 16 <= end <= haystack.len()`,
+    // and `lanes` is a 16-byte aligned stack array.
+    unsafe {
+        let v_upper_a = vdupq_n_u8(b'A');
+        let v_upper_z = vdupq_n_u8(b'Z');
+        let v_case_bit = vdupq_n_u8(0x20);
+        let v_first = vdupq_n_u8(first);
+
+        let mut i = 0usize;
+        while i + 16 <= end {
+            let chunk = vld1q_u8(haystack.as_ptr().add(i));
+            let is_upper = vandq_u8(vcgeq_u8(chunk, v_upper_a), vcleq_u8(chunk, v_upper_z));
+            let lowered = vorrq_u8(chunk, vandq_u8(is_upper, v_case_bit));
+            let eq = vceqq_u8(lowered, v_first);
+            if vmaxvq_u8(eq) != 0 {
+                let mut lanes = [0u8; 16];
+                vst1q_u8(lanes.as_mut_ptr(), eq);
+                for (lane, &hit) in lanes.iter().enumerate() {
+                    if hit != 0 {
+                        let pos = i + lane;
+                        if haystack[pos + 1..pos + nlen]
+                            .iter()
+                            .zip(rest)
+                            .all(|(&h, &n)| h.to_ascii_lowercase() == n)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            i += 16;
+        }
+        if i < end {
+            return contains_ascii_ci_scalar(&haystack[i..], needle_lower);
+        }
+    }
+    false
 }
 
 #[cfg(test)]

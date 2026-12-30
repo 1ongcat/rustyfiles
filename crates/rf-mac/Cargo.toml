@@ -36,6 +36,7 @@ velopack = { path = "../../vendor/velopack" }
 # XNU / Darwin native primitives (zero third-party dylibs, 100% macOS system libraries)
 aapl_darwin = { path = "../../../../../aapl_kit/crates/aapl_darwin" }
 aapl_io = { path = "../../../../../aapl_kit/crates/aapl_io", features = ["storage", "security"] }
+aapl_silicon = { path = "../../../../../aapl_kit/crates/aapl_silicon", features = ["neon-scan"] }
 
 [dev-dependencies]
 zip = { version = "9.3", default-features = false, features = ["deflate-flate2-zlib-rs", "deflate64", "aes-crypto"] }

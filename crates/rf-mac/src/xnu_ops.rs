@@ -294,6 +294,93 @@ pub fn remove_xattr_named(path: String, name: String) -> Result<bool, FsError> {
     aapl_io::storage::xattr::remove_xattr(p, &name).map_err(|e| FsError::from_io(p, e))
 }
 
+// ---------------------------------------------------------------------------
+// NEON / ARMv8 hardware-accelerated file checksum & text inspection
+// ---------------------------------------------------------------------------
+
+/// Summary returned by [`inspect_text_file_neon`] for fast `PreviewPane` loading.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct TextFileStats {
+    pub bytes_scanned: u64,
+    pub line_count: u64,
+    pub ascii_alnum: u64,
+    pub whitespace: u64,
+    pub utf8_multibyte: u64,
+    pub is_likely_binary: bool,
+}
+
+/// Computes hardware-accelerated ARMv8 `CRC32C` over `path` in 256 KiB chunks
+/// (`aapl_silicon::neon_scan::crc32c`, >20 GB/s single-core on Apple Silicon).
+#[uniffi::export]
+pub fn fast_crc32c_file(path: String) -> Result<u32, FsError> {
+    use std::io::Read;
+    let p = Path::new(&path);
+    let mut f = std::fs::File::open(p).map_err(|e| FsError::from_io(p, e))?;
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut crc = 0u32;
+    loop {
+        let n = f.read(&mut buf).map_err(|e| FsError::from_io(p, e))?;
+        if n == 0 {
+            break;
+        }
+        crc = aapl_silicon::neon_scan::crc32c(crc, &buf[..n]);
+    }
+    Ok(crc)
+}
+
+/// Scans up to `max_bytes` of `path` using ARM64 NEON 64-byte vector classifiers
+/// (`newline_mask_64_neon` + `count_byte_classes`) for instant line counting and
+/// binary detection in `PreviewPane`.
+#[uniffi::export]
+pub fn inspect_text_file_neon(path: String, max_bytes: u64) -> Result<TextFileStats, FsError> {
+    use std::io::Read;
+    let p = Path::new(&path);
+    let mut f = std::fs::File::open(p).map_err(|e| FsError::from_io(p, e))?;
+    let cap = (max_bytes as usize).min(64 * 1024 * 1024);
+    let mut buf = vec![0u8; cap.min(256 * 1024).max(4096)];
+    let mut total = 0usize;
+    let mut lines = 0u64;
+    let mut stats = aapl_silicon::neon_scan::ByteClassStats::default();
+    let mut saw_nul = false;
+
+    while total < cap {
+        let want = (cap - total).min(buf.len());
+        let n = f.read(&mut buf[..want]).map_err(|e| FsError::from_io(p, e))?;
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n];
+        if !saw_nul && chunk.contains(&0) {
+            saw_nul = true;
+        }
+        stats.add_assign(aapl_silicon::neon_scan::count_byte_classes(chunk));
+        #[cfg(target_arch = "aarch64")]
+        {
+            let mut off = 0;
+            while off + 64 <= n {
+                let block: &[u8; 64] = chunk[off..off + 64].try_into().unwrap();
+                lines += u64::from(aapl_silicon::neon_scan::newline_mask_64_neon(block).count_ones());
+                off += 64;
+            }
+            lines += chunk[off..].iter().filter(|&&b| b == b'\n').count() as u64;
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            lines += chunk.iter().filter(|&&b| b == b'\n').count() as u64;
+        }
+        total += n;
+    }
+
+    Ok(TextFileStats {
+        bytes_scanned: total as u64,
+        line_count: if total > 0 { lines + 1 } else { 0 },
+        ascii_alnum: stats.ascii_alnum as u64,
+        whitespace: stats.whitespace as u64,
+        utf8_multibyte: stats.utf8_leading as u64,
+        is_likely_binary: saw_nul,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -28,10 +28,11 @@ mod namequery;
 mod xnu_ops;
 pub use archive::{Archive, ArchiveError, ArchiveFormat, can_make_rar, compress, is_archive, smart_extract_target};
 pub use xnu_ops::{
-    ApfsFileInfo, MemoryPressureListener, PressureGuard, RemoveHandle, VolumeInfo, VolumeWatchListener,
-    VolumeWatcher, atomic_rename_excl, atomic_swap, clone_item, get_xattr_utf8, inspect_apfs_file,
-    keychain_read_secret, probe_volume, remove_path_secure_zero, remove_path_slim, remove_xattr_named,
-    set_xattr_utf8,
+    ApfsFileInfo, MemoryPressureListener, PressureGuard, RemoveHandle, TextFileStats, VolumeInfo,
+    VolumeWatchListener, VolumeWatcher, atomic_rename_excl, atomic_swap, clone_item,
+    fast_crc32c_file, get_xattr_utf8, inspect_apfs_file, inspect_text_file_neon,
+    keychain_read_secret, probe_volume, remove_path_secure_zero, remove_path_slim,
+    remove_xattr_named, set_xattr_utf8,
 };
 pub use ferry::{
     Ferry, FerryConfig, FerryError, FerryEstimate, FerryLink, FerryListener, FerryOffer, FerryPeer, FerryResult, FerrySpeed, FerryStatus,
@@ -132,6 +133,10 @@ pub struct Folder {
     entries: Vec<Entry>,
     /// Rows in display order: indices into `entries`, hidden items left out unless asked for.
     order: RwLock<Vec<u32>>,
+    /// Cached ascending natural-name rank per entry (`0..entries.len()`), computed once on
+    /// demand so subsequent filters and Size/Modified/Created sorts use dense numeric keys
+    /// + NEON `vqsort_u32` instead of repeating `O(N log N)` string natural comparisons.
+    name_rank: std::sync::OnceLock<Vec<u32>>,
     /// For a gathered listing (tag results): the folder each entry is in; empty otherwise.
     homes: Vec<PathBuf>,
     /// The folders' sizes worked out so far, by name: sorting by size uses them (issue 1348).
@@ -145,9 +150,29 @@ impl Folder {
     /// A listing made from entries that are not on the disk (a folder inside an archive).
     pub(crate) fn from_entries(path: PathBuf, entries: Vec<Entry>) -> Folder {
         Folder {
-            path, entries, order: RwLock::new(Vec::new()), homes: Vec::new(),
-            dir_sizes: Default::default(), typeahead: RwLock::new((String::new(), std::time::Instant::now())),
+            path, entries, order: RwLock::new(Vec::new()), name_rank: std::sync::OnceLock::new(),
+            homes: Vec::new(), dir_sizes: Default::default(),
+            typeahead: RwLock::new((String::new(), std::time::Instant::now())),
         }
+    }
+
+    /// Returns (computing once) each entry's rank in ascending natural-name order.
+    fn name_ranks(&self) -> &[u32] {
+        self.name_rank.get_or_init(|| {
+            let n = self.entries.len();
+            let mut sorted: Vec<u32> = (0..n as u32).collect();
+            let spec = SortSpec { key: SortKey::Name, dir: SortDir::Asc, dirs_first: false, files_first: false };
+            if n <= 2000 {
+                sorted.sort_unstable_by(|&a, &b| spec.compare(&self.entries[a as usize], &self.entries[b as usize]));
+            } else {
+                sorted.par_sort_unstable_by(|&a, &b| spec.compare(&self.entries[a as usize], &self.entries[b as usize]));
+            }
+            let mut rank = vec![0u32; n];
+            for (r, &entry_idx) in sorted.iter().enumerate() {
+                rank[entry_idx as usize] = r as u32;
+            }
+            rank
+        })
     }
 }
 
@@ -161,7 +186,8 @@ impl Folder {
         let path = PathBuf::from(path);
         let entries = list(&path)?;
         let folder = Folder {
-            path, entries, order: RwLock::new(Vec::new()), homes: Vec::new(), dir_sizes: Default::default(),
+            path, entries, order: RwLock::new(Vec::new()), name_rank: std::sync::OnceLock::new(),
+            homes: Vec::new(), dir_sizes: Default::default(),
             typeahead: RwLock::new((String::new(), std::time::Instant::now())),
         };
         folder.arrange(column, ascending, folders_first, show_hidden, String::new(), None, true);
@@ -190,7 +216,8 @@ impl Folder {
         kinds_from_listing(found.iter_mut().map(|(dir, e)| (dir.as_path(), e)));
         let (homes, entries): (Vec<PathBuf>, Vec<Entry>) = found.into_iter().unzip();
         let folder = Folder {
-            path: PathBuf::from(label), entries, order: RwLock::new(Vec::new()), homes, dir_sizes: Default::default(),
+            path: PathBuf::from(label), entries, order: RwLock::new(Vec::new()), name_rank: std::sync::OnceLock::new(),
+            homes, dir_sizes: Default::default(),
             typeahead: RwLock::new((String::new(), std::time::Instant::now())),
         };
         folder.arrange(column, ascending, folders_first, show_hidden, String::new(), None, true);
@@ -357,6 +384,66 @@ impl Folder {
                 None => spec.compare(ea, eb),
             }
         };
+        // Fast path for large ungrouped listings: use cached natural-name ranks + NEON `vqsort_u32`
+        // / dense numeric keys so filtering or re-sorting 100k entries never re-runs `natural_cmp`.
+        if !small && then.is_none() && !by_size {
+            let ranks = self.name_ranks();
+            match column {
+                SortColumn::Name if self.entries.len() <= (1 << 23) => {
+                    // Pack `(folder_bit << 31) | (rank_key)` into a single `u64` with index in low 32 bits,
+                    // or for `u32` NEON vqsort when `entries.len() <= 1<<20` use rank->entry table!
+                    let n_rank = self.entries.len() as u32;
+                    let mut inv = vec![0u32; self.entries.len()];
+                    let mut keys: Vec<u32> = idx
+                        .iter()
+                        .map(|&i| {
+                            let r = ranks[i as usize];
+                            let k = if ascending { r } else { n_rank - 1 - r };
+                            let dir_bit = if folders_first && !self.entries[i as usize].is_dir() { 1u32 << 31 } else { 0 };
+                            inv[r as usize] = i;
+                            dir_bit | k
+                        })
+                        .collect();
+                    aapl_silicon::neon_scan::vqsort_u32(&mut keys);
+                    idx = keys
+                        .into_iter()
+                        .map(|packed| {
+                            let k = packed & 0x7FFF_FFFF;
+                            let r = if ascending { k } else { n_rank - 1 - k };
+                            inv[r as usize]
+                        })
+                        .collect();
+                    *self.order.write().unwrap() = idx;
+                    *self.typeahead.write().unwrap() = (String::new(), std::time::Instant::now());
+                    return;
+                }
+                SortColumn::Size | SortColumn::Modified | SortColumn::Created => {
+                    let mut keyed: Vec<(u8, u64, u32, u32)> = idx
+                        .into_par_iter()
+                        .map(|i| {
+                            let e = &self.entries[i as usize];
+                            let dir_bucket = if folders_first { u8::from(!e.is_dir()) } else { 0 };
+                            let unread_bucket = if matches!(column, SortColumn::Size) && is_unread(e) { 1u8 } else { 0 };
+                            let bucket = (dir_bucket << 1) | unread_bucket;
+                            let raw_key: u64 = match column {
+                                SortColumn::Size => e.size,
+                                SortColumn::Modified => (e.modified_ms as u64) ^ (1u64 << 63),
+                                SortColumn::Created => (e.created_ms as u64) ^ (1u64 << 63),
+                                _ => 0,
+                            };
+                            let sort_key = if ascending { raw_key } else { !raw_key };
+                            (bucket, sort_key, ranks[i as usize], i)
+                        })
+                        .collect();
+                    keyed.par_sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+                    idx = keyed.into_iter().map(|t| t.3).collect();
+                    *self.order.write().unwrap() = idx;
+                    *self.typeahead.write().unwrap() = (String::new(), std::time::Instant::now());
+                    return;
+                }
+                _ => {}
+            }
+        }
         if small { idx.sort_unstable_by(cmp) } else { idx.par_sort_unstable_by(cmp) }
         *self.order.write().unwrap() = idx;
         // a re-arranged listing (a new folder, a re-sort, a filter) starts the type-ahead text

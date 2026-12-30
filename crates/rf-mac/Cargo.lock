@@ -23,6 +23,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aapl_silicon"
+version = "0.1.0"
+dependencies = [
+ "objc2-core-foundation",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1943,6 +1952,7 @@ version = "0.8.9"
 dependencies = [
  "aapl_darwin",
  "aapl_io",
+ "aapl_silicon",
  "anyhow",
  "rayon",
  "rf-archive",

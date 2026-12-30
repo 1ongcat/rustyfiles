@@ -135,3 +135,17 @@
 > - **效能與能耗最大紅利在 P0**：`Folder::open` 100k 檔 Sys `-95.5%` / Wall `-41.3%` / RSS `-43.3%` / Energy `-57.5%`；`SearchJob` Wall `-33.4%` / Sys `-66.2%`。
 > - **P1 帶來的是系統穩定性與零競態**：`FSEventStream` 在本地磁碟不持有目錄 fd（不再阻擋退碟）、`renamex_np(RENAME_EXCL)` 消除更名 TOCTOU、`removefile(3)` 補齊 `CLEAR_PURGEABLE` 與可中途取消、`DiskArbitration` 即時感知掛載／卸載。
 > - **P2 補齊 macOS 原生深度整合**：`.aar` 打包比 `ZIP` 少 **10.8× Sys CPU**、**8× Cycles**、**32.3% 能耗**，記憶體比 `tar.zst` 省 **3.4×**；並補上 `MemoryPressureMonitor` 記憶體壓力自動清快取、Keychain 讀取與 APFS `decmpfs` 透明壓縮資訊顯示。
+
+---
+
+## 7. NEON 向量化實測對比（100k 檔即時過濾 + `vqsort_u32` + 快取自然排序 rank）
+
+*(接入 `aapl_silicon` (`neon-scan`)：ARM64 NEON 16-byte ASCII case-fold 子字串過濾、`Folder::name_rank` 快取 + NEON `vqsort_u32` 數值排序、ARMv8 硬體 `CRC32C` 與 64-byte `newline_mask_64_neon` 文字掃描；以下測試含一次 `Folder::open(flat_100k)` `~105.2 ms` 加上連續 10 次 `Folder::arrange`)*
+
+| 測試項目 (`flat_100k`) | Before (ms) | After NEON (ms) | Net 10× `arrange` Δ | User CPU Δ | Cycles Δ | Energy Δ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `filter-10x`（10 次 100k 檔過濾） | `172.0` | **`146.9`** | `66.8 → 41.8 ms` (**`1.60×`**, `4.2 ms/次`) | `-30.9%` | `-22.6%` | **`-33.1%`** |
+| `sort-size-10x`（10 次 100k 按大小排序） | `330.1` | **`145.7`** | `224.9 → 40.5 ms` (**`5.55×`**, `4.1 ms/次`) | **`-80.8%`** | **`-71.5%`** | **`-78.1%`** |
+| `sort-mod-10x`（10 次 100k 按修改時間排序） | `176.5` | **`144.3`** | `71.3 → 39.1 ms` (**`1.82×`**, `3.9 ms/次`) | **`-57.0%`** | `-42.2%` | **`-53.5%`** |
+
+> **結論**：把 100k 檔的自然排序 rank 快取起來，搭配 ARM64 NEON 16-byte 過濾與 `vqsort_u32` 後，**10 萬個檔案無論按大小、修改時間或打字過濾，每次操作全都穩定壓在 `~4 ms`（240 fps 等級），按大小排序直接快 `5.55×`、CPU 砍 `80.8%`、能耗砍 `78.1%`**。
