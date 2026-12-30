@@ -396,12 +396,23 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
         comment.action = #selector(commentEdited(_:))
         add(comment)
 
+        if let apfs = inspectApfsFile(path: u.path), apfs.isCompressed {
+            section(String(localized: "APFS"))
+            let ratio = apfs.uncompressedSize > 0
+                ? Int((1.0 - Double(apfs.allocatedSize) / Double(apfs.uncompressedSize)) * 100.0)
+                : 0
+            let txt = "\(apfs.compressionType) (\(max(ratio, 0))% saved, \(apfs.xattrNames.count) xattrs)"
+            let c = PropertiesCard()
+            c.fill(value(txt))
+            add(c)
+        }
+
         if Self.quarantined(u) {
             section(String(localized: "Security"))
             let note = value(String(localized: "This item came from another computer or the internet. macOS checks it with Gatekeeper and asks before opening it."))
             let unblock = check(String(localized: "Unblock"), false) { [weak self] on in
                 guard on else { return }
-                removexattr(u.path, "com.apple.quarantine", 0)
+                _ = try? removeXattrNamed(path: u.path, name: "com.apple.quarantine")
                 self?.build()
             }
             let col = NSStackView(views: [note, unblock])

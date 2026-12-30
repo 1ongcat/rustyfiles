@@ -4,7 +4,7 @@ import AppKit
 /// (ctx_menu.rs): ZIP, 7z, the tar family, and RAR when RARLAB's `rar` is installed.
 enum ArchiveKinds {
     static let all: [(key: String, title: String, format: ArchiveFormat)] = [
-        ("zip", "ZIP", .zip), ("7z", "7z", .sevenZ), ("tarzst", "tar.zst", .tarZst), ("targz", "tar.gz", .tarGz), ("tar", "tar", .tar), ("rar", "RAR", .rar),
+        ("zip", "ZIP", .zip), ("7z", "7z", .sevenZ), ("aar", "Apple Archive (.aar)", .appleArchive), ("tarzst", "tar.zst", .tarZst), ("targz", "tar.gz", .tarGz), ("tar", "tar", .tar), ("rar", "RAR", .rar),
     ]
 
     /// The ones this Mac can make.

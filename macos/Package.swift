@@ -27,6 +27,12 @@ let package = Package(
                 .linkedFramework("Quartz"),
                 .linkedFramework("CoreWLAN"),
                 .linkedFramework("CoreFoundation"),
+                .linkedFramework("CoreServices"),
+                .linkedFramework("DiskArbitration"),
+                .linkedFramework("IOKit"),
+                .linkedFramework("Security"),
+                .linkedLibrary("AppleArchive"),
+                .linkedLibrary("compression"),
                 .linkedLibrary("iconv"),
             ]
         ),

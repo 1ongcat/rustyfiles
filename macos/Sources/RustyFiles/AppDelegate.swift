@@ -6,6 +6,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Every open browser window. AppKit does not keep window controllers alive by itself.
     private(set) var controllers: [BrowserWindowController] = []
+    /// DiskArbitration volume lifecycle watcher (P1-4).
+    private var xnuVolumeWatcher: VolumeWatcher?
+    /// Kernel memory-pressure guard for cache eviction (P2-1).
+    private var xnuPressureGuard: PressureGuard?
 
     /// New windows open the Home page, as on Windows.
     private var home: URL { BrowserTab.homeURL }
@@ -21,6 +25,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         GlobalHotKey.apply()
         Shortcuts.installMouseMonitor()
         MountWatcher.start()
+        xnuVolumeWatcher = try? VolumeWatcher.start(listener: XnuVolumeListener())
+        xnuPressureGuard = try? PressureGuard.start(listener: XnuPressureListener())
         setLeftOutListener(listener: LeftOutLinks())
         // sizes and dates speak the interface's language ("bayt", decimal comma)
         setEnglish(on: !AppSettings.speaksTurkish)
@@ -379,5 +385,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// offers the restart at once.
     @objc func checkForUpdates(_ sender: Any?) {
         if Updater.ready != nil { Updater.restart() } else { Updater.check(manual: true) }
+    }
+}
+
+/// Bridges DiskArbitration mount/unmount events from `rf-mac` into the app's folder notifications.
+private final class XnuVolumeListener: VolumeWatchListener, @unchecked Sendable {
+    func volumeChanged(appeared: Bool, mountPoint: String, bsdName: String) {
+        guard !mountPoint.isEmpty else { return }
+        let url = URL(fileURLWithPath: mountPoint)
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                FileOps.notifyChanged([url, url.deletingLastPathComponent()])
+            }
+        }
+    }
+}
+
+/// Responds to XNU kernel memory-pressure warnings by shedding in-memory caches.
+private final class XnuPressureListener: MemoryPressureListener, @unchecked Sendable {
+    func onPressure(level: UInt8) {
+        guard level >= 1 else { return }
+        URLCache.shared.removeAllCachedResponses()
     }
 }

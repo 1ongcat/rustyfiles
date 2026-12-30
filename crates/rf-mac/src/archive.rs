@@ -62,10 +62,16 @@ fn left_out(place: &Path, count: u64) {
     }
 }
 
+/// Whether `path` is a native Apple Archive (`.aar`).
+fn is_apple_archive(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("aar"))
+}
+
 /// Whether rustyfiles can open `path` as a folder (by its name).
 #[uniffi::export]
 pub fn is_archive(path: String) -> bool {
-    rf_archive::is_supported(Path::new(&path))
+    let p = Path::new(&path);
+    is_apple_archive(p) || rf_archive::is_supported(p)
 }
 
 /// A listed archive.
@@ -90,9 +96,41 @@ impl Archive {
     pub fn open(path: String, password: Option<String>) -> Result<Arc<Self>, ArchiveError> {
         let p = PathBuf::from(&path);
         let opts = rf_archive::Options { password: password.map(Into::into), ..Default::default() };
-        let entries = rf_archive::list_with(&p, &opts).map_err(ArchiveError::from_anyhow)?;
         let mut tree: BTreeMap<String, BTreeMap<String, Entry>> = BTreeMap::new();
         tree.entry(String::new()).or_default();
+        if is_apple_archive(&p) {
+            let entries = aapl_io::storage::apple_archive::list_archive(&p, None)
+                .map_err(|e| ArchiveError::Failed { message: e.to_string() })?;
+            for e in &entries {
+                let full = norm(&e.path);
+                if full.is_empty() {
+                    continue;
+                }
+                let is_dir = e.entry_type == 'D';
+                let parts: Vec<&str> = full.split('/').filter(|s| !s.is_empty() && *s != "." && *s != "..").collect();
+                for depth in 0..parts.len() {
+                    let parent = parts[..depth].join("/");
+                    let name = parts[depth];
+                    let last = depth + 1 == parts.len();
+                    let children = tree.entry(parent).or_default();
+                    if last && !is_dir {
+                        let mut entry = Entry::new(name, EntryKind::File, e.size, 0, 0, 0);
+                        if name.starts_with('.') {
+                            entry.attrs |= attrs::HIDDEN;
+                        }
+                        children.insert(name.to_string(), entry);
+                    } else {
+                        children
+                            .entry(name.to_string())
+                            .or_insert_with(|| Entry::new(name, EntryKind::Dir, 0, 0, 0, attrs::DIRECTORY));
+                        tree.entry(parts[..=depth].join("/")).or_default();
+                    }
+                }
+            }
+            let tree = tree.into_iter().map(|(k, v)| (k, v.into_values().collect())).collect();
+            return Ok(Arc::new(Archive { path: p, password: None, tree }));
+        }
+        let entries = rf_archive::list_with(&p, &opts).map_err(ArchiveError::from_anyhow)?;
         for e in &entries {
             let full = norm(&e.path);
             if full.is_empty() {
@@ -209,6 +247,34 @@ impl Archive {
     fn extract_into(
         &self, inner_paths: Vec<String>, dest: String, max_bytes: Option<u64>, progress: &mut dyn FnMut(rf_archive::Progress), stopped: &dyn Fn() -> bool,
     ) -> Result<u64, ArchiveError> {
+        if is_apple_archive(&self.path) {
+            let dest_path = Path::new(&dest);
+            std::fs::create_dir_all(dest_path).map_err(|e| ArchiveError::Failed { message: e.to_string() })?;
+            if inner_paths.is_empty() {
+                let report = aapl_io::storage::apple_archive::extract_archive(
+                    &self.path,
+                    dest_path,
+                    &aapl_io::storage::apple_archive::ArchiveOptions::default(),
+                )
+                .map_err(|message| ArchiveError::Failed { message })?;
+                return Ok(report.entries_processed as u64);
+            }
+            let mut extracted = 0u64;
+            for raw in &inner_paths {
+                let rel = norm(raw);
+                if rel.is_empty() {
+                    continue;
+                }
+                let out = dest_path.join(&rel);
+                if aapl_io::storage::apple_archive::extract_entry_to_file(&self.path, &rel, &out, None).is_ok() {
+                    extracted += 1;
+                }
+            }
+            if extracted == 0 {
+                return Err(ArchiveError::Failed { message: rf_archive::tr::tr("Öğe bulunamadı").into() });
+            }
+            return Ok(extracted);
+        }
         let only = inner_paths.iter().map(|p| norm(p)).collect();
         let opts = rf_archive::Options { password: self.password.clone(), only, max_bytes, ..Default::default() };
         let stats = rf_archive::extract_with(&self.path, Path::new(&dest), &opts, progress, stopped)
@@ -427,6 +493,8 @@ pub enum ArchiveFormat {
     TarZst,
     TarGz,
     Tar,
+    /// Native macOS Apple Archive (`.aar`, LZFSE hardware-accelerated via `libAppleArchive`).
+    AppleArchive,
 }
 
 impl ArchiveFormat {
@@ -437,7 +505,7 @@ impl ArchiveFormat {
             ArchiveFormat::TarZst => Some(rf_archive::Format::TarZst),
             ArchiveFormat::TarGz => Some(rf_archive::Format::TarGz),
             ArchiveFormat::Tar => Some(rf_archive::Format::Tar),
-            ArchiveFormat::Rar => None,
+            ArchiveFormat::Rar | ArchiveFormat::AppleArchive => None,
         }
     }
 }
@@ -445,13 +513,35 @@ impl ArchiveFormat {
 /// The file extension an archive of this format gets ("zip", "tar.zst"…).
 #[uniffi::export]
 pub fn archive_extension(format: ArchiveFormat) -> String {
-    format.core().map_or("rar", |f| f.extension()).to_string()
+    match format {
+        ArchiveFormat::AppleArchive => "aar".to_string(),
+        other => other.core().map_or("rar", |f| f.extension()).to_string(),
+    }
 }
 
 /// Whether the format can carry a password (zip and 7z with AES-256, RAR).
 #[uniffi::export]
 pub fn archive_encrypts(format: ArchiveFormat) -> bool {
-    format.core().is_none_or(|f| f.encrypts())
+    match format {
+        ArchiveFormat::AppleArchive => false,
+        other => other.core().is_none_or(|f| f.encrypts()),
+    }
+}
+
+/// Packs a single source directory into a native `.aar` Apple Archive (LZFSE).
+fn compress_apple_archive(sources: &[PathBuf], dest: &Path) -> Result<String, ArchiveError> {
+    if sources.len() != 1 || !sources[0].is_dir() {
+        return Err(ArchiveError::Failed {
+            message: "Apple Archive (.aar) currently packs a single source folder".into(),
+        });
+    }
+    let opts = aapl_io::storage::apple_archive::ArchiveOptions {
+        algorithm: Some("lzfse".into()),
+        ..Default::default()
+    };
+    let report = aapl_io::storage::apple_archive::pack_directory(&sources[0], dest, &opts)
+        .map_err(|message| ArchiveError::Failed { message })?;
+    Ok(report.archive_path)
 }
 
 /// "Create archive…" (ctx_menu.rs `create_archive_dialog`): any format at `level` 0-9, with a
@@ -478,6 +568,9 @@ pub fn compress_archive(
         }
     };
     let stopped = &|| watch.as_ref().is_some_and(|w| w.stopped());
+    if format == ArchiveFormat::AppleArchive {
+        return compress_apple_archive(&sources, dest);
+    }
     let result = match format.core() {
         Some(f) => {
             let opts = rf_archive::CompressOptions { password, dict_size, volume_size };
@@ -497,6 +590,9 @@ pub fn compress(sources: Vec<String>, dest: String, format: ArchiveFormat) -> Re
     let dest = Path::new(&dest);
     // "Normal" in the Windows app's level choice (None / Fast / Normal / Maximum)
     let level = 5;
+    if format == ArchiveFormat::AppleArchive {
+        return compress_apple_archive(&sources, dest).map(|_| ());
+    }
     let result = match format.core() {
         Some(f) => rf_archive::compress(&sources, dest, f, level, &mut |_| {}, &|| false),
         None => rf_archive::compress_rar(&sources, dest, level, None, &mut |_| {}, &|| false),
@@ -580,6 +676,14 @@ mod create_tests {
         let out = d.join("out");
         assert_eq!(a.extract(vec!["src/a.txt".into()], out.display().to_string()).unwrap(), 1);
         assert_eq!(std::fs::read(out.join("src/a.txt")).unwrap(), b"hello");
+        // Native Apple Archive (.aar) roundtrip
+        let aar_path = d.join("native.aar");
+        compress(vec![d.join("src").display().to_string()], aar_path.display().to_string(), ArchiveFormat::AppleArchive).unwrap();
+        assert!(is_archive(aar_path.display().to_string()));
+        let aar = Archive::open(aar_path.display().to_string(), None).unwrap();
+        let aar_out = d.join("aar_out");
+        assert!(aar.extract_all(aar_out.display().to_string()).unwrap() >= 1);
+        assert_eq!(std::fs::read(aar_out.join("a.txt")).unwrap(), b"hello");
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

@@ -379,7 +379,7 @@ final class Transfer: @unchecked Sendable {
         Self.arrive(to, true)
         defer { Self.arrive(to, false) }
         // (as Stop does: only what this copy wrote is deleted)
-        func removeCopy() { if !holdsOthers(to.path), wrote(to.path) { try? FileManager.default.removeItem(at: to) } }
+        func removeCopy() { if !holdsOthers(to.path), wrote(to.path) { _ = try? removePathSlim(path: to.path) } }
         do {
             try copy(from, to: to, card: currentCard)
             if !cancelled, !Self.same(from, to, full: false) {
@@ -393,7 +393,7 @@ final class Transfer: @unchecked Sendable {
             removeCopy()
             throw stopped
         }
-        try FileManager.default.removeItem(at: from)
+        _ = try removePathSlim(path: from.path)
     }
 
     /// What quitting stops.
@@ -613,7 +613,7 @@ final class Transfer: @unchecked Sendable {
                 if cancelled {
                     // Only what this copy wrote is deleted: by now the user may have put something into the new folder, or
                     // another item may have its name (looked at last, because the walk can take a while).
-                    if !holdsOthers(step.target.path), wrote(step.target.path) { try? fm.removeItem(at: step.target) }
+                    if !holdsOthers(step.target.path), wrote(step.target.path) { _ = try? removePathSlim(path: step.target.path) }
                     break
                 }
                 try arrived(step)
@@ -627,7 +627,7 @@ final class Transfer: @unchecked Sendable {
     private func arrived(_ step: Step) throws {
         recordTouched(step.target.deletingLastPathComponent())
         if kind == .move {
-            try FileManager.default.removeItem(at: step.source)
+            _ = try removePathSlim(path: step.source.path)
             recordTouched(step.source.deletingLastPathComponent())
             undo.append(.moves([(from: step.target, to: step.source)]))
         } else {
@@ -718,7 +718,7 @@ final class Transfer: @unchecked Sendable {
     /// Deletes a copy under its temporary name, with all that is in it: only this copy ever knew the name.
     private static func discard(_ url: URL) {
         let fm = FileManager.default
-        guard identity(url.path) != nil, (try? fm.removeItem(at: url)) == nil else { return }
+        guard identity(url.path) != nil, (try? removePathSlim(path: url.path)) == nil else { return }
         // locked items and read-only folders, copied as they were
         func open(_ path: String) {
             var st = stat()
@@ -729,7 +729,7 @@ final class Transfer: @unchecked Sendable {
             for name in (try? fm.contentsOfDirectory(atPath: path)) ?? [] { open(path + "/" + name) }
         }
         open(url.path)
-        do { try fm.removeItem(at: url) } catch { Log.write("left behind: \(url.path): \(error.localizedDescription)") }
+        do { _ = try removePathSlim(path: url.path) } catch { Log.write("left behind: \(url.path): \(error.localizedDescription)") }
     }
 
     /// "name (old 2026-12-23).ext" beside the item, numbered if that is taken too.

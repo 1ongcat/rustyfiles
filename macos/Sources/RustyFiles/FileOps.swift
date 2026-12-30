@@ -1,4 +1,5 @@
 import AppKit
+import CoreServices
 
 /// File operations, run off the main thread by the caller. Names for new and copied items
 /// follow the Windows app: "New folder", "New folder (2)", "report - Copy", "report - Copy (2)".
@@ -74,7 +75,8 @@ enum FileOps {
             if move {
                 try fm.moveItem(at: src, to: dest)
             } else {
-                try fm.copyItem(at: src, to: dest)
+                // APFS zero-copy clonefile(2) with cross-volume copyfile fallback
+                try cloneItem(src: src.path, dst: dest.path)
             }
             made.append(dest)
         }
@@ -123,8 +125,17 @@ enum FileOps {
         }
         let dest = url.deletingLastPathComponent().appendingPathComponent(name)
         // a change of case only is a rename of its own on a case-insensitive disk
-        if dest.path.lowercased() != url.path.lowercased(), FileManager.default.fileExists(atPath: dest.path) {
-            throw Failure(message: String(localized: "There is already an item named “\(name)”."))
+        if dest.path.lowercased() != url.path.lowercased() {
+            // Atomic renamex_np(RENAME_EXCL) eliminates TOCTOU race between exists check and rename
+            do {
+                try atomicRenameExcl(from: url.path, to: dest.path)
+                return dest
+            } catch {
+                if FileManager.default.fileExists(atPath: dest.path) {
+                    throw Failure(message: String(localized: "There is already an item named “\(name)”."))
+                }
+                throw error
+            }
         }
         try FileManager.default.moveItem(at: url, to: dest)
         return dest
@@ -214,35 +225,85 @@ enum Clipboard {
 
 /// Watches one folder and calls `onChange` (debounced) when something in it is added,
 /// removed or renamed.
+/// Uses `FSEventStream` on local volumes (zero open directory fd — never blocks volume eject)
+/// and falls back to `O_EVTONLY` kqueue `DispatchSourceFileSystemObject` on remote shares.
 /// (`@unchecked Sendable`: `pending` is only touched on the main queue.)
 final class DirectoryWatcher: @unchecked Sendable {
     private var source: DispatchSourceFileSystemObject?
+    private var fsStream: FSEventStreamRef?
     private var pending: DispatchWorkItem?
+    private let onChange: @MainActor () -> Void
 
     /// Not the main queue: cancelling a watch leaves the kernel on the source's queue, and on a
     /// share whose server is gone that takes seconds.
     private static let queue = DispatchQueue(label: "rustyfiles.watch", attributes: .concurrent)
 
     init?(url: URL, onChange: @escaping @MainActor () -> Void) {
+        self.onChange = onChange
+        // Local APFS/HFS+ volumes: FSEvents holds no directory fd and never blocks eject.
+        if probeVolume(path: url.path)?.isLocal == true, startFSEvents(url: url) {
+            return
+        }
         let fd = open(url.path, O_EVTONLY)
         guard fd >= 0 else { return nil }
         let s = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .delete, .rename, .link], queue: Self.queue)
         // (@Sendable: these run off the main thread, whatever this class is bound to)
         s.setEventHandler { @Sendable [weak self] in
-            DispatchQueue.main.async {
-                self?.pending?.cancel()
-                let work = DispatchWorkItem { MainActor.assumeIsolated { onChange() } }
-                self?.pending = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
-            }
+            self?.scheduleChange()
         }
         s.setCancelHandler { @Sendable in close(fd) }
         s.resume()
         source = s
     }
 
+    private func startFSEvents(url: URL) -> Bool {
+        var ctx = FSEventStreamContext(
+            version: 0,
+            info: Unmanaged.passUnretained(self).toOpaque(),
+            retain: nil,
+            release: nil,
+            copyDescription: nil
+        )
+        let cb: FSEventStreamCallback = { _, info, _, _, _, _ in
+            guard let info else { return }
+            Unmanaged<DirectoryWatcher>.fromOpaque(info).takeUnretainedValue().scheduleChange()
+        }
+        let flags = FSEventStreamCreateFlags(
+            kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer | kFSEventStreamCreateFlagWatchRoot
+        )
+        guard let stream = FSEventStreamCreate(
+            nil, cb, &ctx, [url.path as CFString] as CFArray,
+            FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.1, flags
+        ) else {
+            return false
+        }
+        FSEventStreamSetDispatchQueue(stream, Self.queue)
+        guard FSEventStreamStart(stream) else {
+            FSEventStreamInvalidate(stream)
+            FSEventStreamRelease(stream)
+            return false
+        }
+        fsStream = stream
+        return true
+    }
+
+    private func scheduleChange() {
+        let cb = onChange
+        DispatchQueue.main.async { [weak self] in
+            self?.pending?.cancel()
+            let work = DispatchWorkItem { MainActor.assumeIsolated { cb() } }
+            self?.pending = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+        }
+    }
+
     deinit {
         pending?.cancel()
         source?.cancel()
+        if let stream = fsStream {
+            FSEventStreamStop(stream)
+            FSEventStreamInvalidate(stream)
+            FSEventStreamRelease(stream)
+        }
     }
 }

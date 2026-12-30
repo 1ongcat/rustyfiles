@@ -25,7 +25,14 @@ mod clones;
 mod diskusage;
 mod updates;
 mod namequery;
+mod xnu_ops;
 pub use archive::{Archive, ArchiveError, ArchiveFormat, can_make_rar, compress, is_archive, smart_extract_target};
+pub use xnu_ops::{
+    ApfsFileInfo, MemoryPressureListener, PressureGuard, RemoveHandle, VolumeInfo, VolumeWatchListener,
+    VolumeWatcher, atomic_rename_excl, atomic_swap, clone_item, get_xattr_utf8, inspect_apfs_file,
+    keychain_read_secret, probe_volume, remove_path_secure_zero, remove_path_slim, remove_xattr_named,
+    set_xattr_utf8,
+};
 pub use ferry::{
     Ferry, FerryConfig, FerryError, FerryEstimate, FerryLink, FerryListener, FerryOffer, FerryPeer, FerryResult, FerrySpeed, FerryStatus,
     FerryVisibility,

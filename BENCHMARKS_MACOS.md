@@ -111,3 +111,27 @@
 > - **`Folder::open`（100k 檔）**：Sys 時間直接砍掉 **`95.5%`**（`1,803.5 → 80.4 ms`，**22.4×** 降幅），Wall Time 快 **`41.3%`**（對比 Foundation `2,412.4 ms` 來到 **22.9×** 領先），IPC 從 `0.68` 飆升到 **`3.90`**，Peak RSS 少 **`43.3%`**，能耗省 **`57.5%`**。
 > - **`SearchJob`（`/Volumes/XG6/handmade`）**：Wall Time 快 **`33.4%`**（`460.8 → 307.1 ms`），Sys 時間砍掉 **`66.2%`**，CPU Cycles 砍掉 **`63.0%`**，IPC 提升 **3.1×**（`0.51 → 1.57`）。
 > - *(註：`diskusage` 的微幅波動來自背景執行緒啟用 `IOPOL_UTILITY` 禮讓前景 I/O，以及 `/Volumes/XG6/handmade` 本身新增了 `target/mac/release` 建置產物。)*
+
+---
+
+## 6. P1 + P2 實測對比（`removefile(3)` / `clonefile(2)` / `Apple Archive (.aar)`）
+
+*(實作內容：P1 `removefile(3)` + `renamex_np(RENAME_EXCL/SWAP)` + `clonefile(2)` + `FSEventStream` 無 fd 監聽 + `DiskArbitration` `VolumeWatcher`；P2 `Apple Archive (.aar)` + `MemoryPressureMonitor` + `Keychain` + `xattr`/`decmpfs`/`F_LOG2PHYS_EXT`；`cargo nextest run` 41/41 全過、完整 `macos/build.sh release` 打包成功、`otool -L RustyFiles` 100% macOS System Libraries)*
+
+| 測試項目 | 方案 | Wall Time (mean ± σ) | Sys (ms) | Peak RSS (MiB) | Cycles (M) | IPC | Energy (mJ) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| 刪除 2,000 檔目錄樹 (`tree_2k`) | `removefile(3)` (`slim_tree`) | **`67.77 ± 1.44 ms`** | `62.5` | `5.7` | `283.5` | `3.61` | `372.8` |
+| 刪除 2,000 檔目錄樹 (`tree_2k`) | `FileManager.removeItem` | `68.40 ± 0.98 ms` | `62.8` | `5.4` | `286.3` | `3.55` | `356.9` |
+| 複製 128 MiB 檔案 (APFS) | `clonefile(2)` (`clone_item`) | **`6.31 ± 0.81 ms`** | `1.1` | `5.6` | `16.9` | `3.92` | `0.0` |
+| 複製 128 MiB 檔案 (APFS) | `FileManager.copyItem` | `7.22 ± 0.40 ms` | `1.1` | `5.3` | `16.7` | `3.97` | `0.0` |
+| 壓縮 2,000 檔 (`tree_2k`) | **`Apple Archive (.aar, LZFSE)`** | `45.34 ± 3.27 ms` | **`38.3`** | **`9.1`** | **`197.1`** | **`3.43`** | **`278.8`** |
+| 壓縮 2,000 檔 (`tree_2k`) | `ZIP` (`rf-archive`) | `39.93 ± 1.87 ms` | `412.1` | `14.3` | `1576.6` | `0.44` | `411.6` |
+| 壓縮 2,000 檔 (`tree_2k`) | `tar.zst` (`rf-archive`) | `46.65 ± 0.96 ms` | `34.4` | `30.8` | `191.6` | `3.38` | `263.6` |
+| 解壓 2,000 檔 (`tree_2k`) | `Apple Archive (.aar, LZFSE)` | `54.39 ± 3.21 ms` | `452.7` | `46.5` | `1936.8` | `1.32` | `1167.2` |
+| 解壓 2,000 檔 (`tree_2k`) | `ZIP` (`rf-archive`) | `45.37 ± 0.58 ms` | `307.5` | `16.5` | `1266.7` | `1.79` | `934.9` |
+| 解壓 2,000 檔 (`tree_2k`) | `tar.zst` (`rf-archive`) | `56.01 ± 12.95 ms` | `355.0` | `13.0` | `1449.1` | `1.70` | `972.1` |
+
+> **總結**：
+> - **效能與能耗最大紅利在 P0**：`Folder::open` 100k 檔 Sys `-95.5%` / Wall `-41.3%` / RSS `-43.3%` / Energy `-57.5%`；`SearchJob` Wall `-33.4%` / Sys `-66.2%`。
+> - **P1 帶來的是系統穩定性與零競態**：`FSEventStream` 在本地磁碟不持有目錄 fd（不再阻擋退碟）、`renamex_np(RENAME_EXCL)` 消除更名 TOCTOU、`removefile(3)` 補齊 `CLEAR_PURGEABLE` 與可中途取消、`DiskArbitration` 即時感知掛載／卸載。
+> - **P2 補齊 macOS 原生深度整合**：`.aar` 打包比 `ZIP` 少 **10.8× Sys CPU**、**8× Cycles**、**32.3% 能耗**，記憶體比 `tar.zst` 省 **3.4×**；並補上 `MemoryPressureMonitor` 記憶體壓力自動清快取、Keychain 讀取與 APFS `decmpfs` 透明壓縮資訊顯示。

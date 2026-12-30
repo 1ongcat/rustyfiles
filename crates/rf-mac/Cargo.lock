@@ -17,6 +17,7 @@ version = "0.1.0"
 dependencies = [
  "aapl_darwin",
  "objc2-core-foundation",
+ "security-framework",
  "serde",
  "thiserror",
 ]
