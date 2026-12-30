@@ -10702,9 +10702,7 @@ impl Workspace {
                 "extensions" => extra("extensions").then(|| {
                     // (the picture says which: a file with its type while extensions show, a plain one while they do not, issue 443)
                     toggle("cb-extensions", if ext_shown { L::FileType } else { L::File }, t!("Dosya uzantıları"), "", ext_shown, true, look("extensions"), cx, |_, w, cx| {
-                        let v = !cx.global::<crate::settings::Settings>().show_extensions;
-                        crate::settings::update(cx, |s| s.show_extensions = v);
-                        w.refresh();
+                        crate::layout_panel::toggle_extensions(w, cx);
                     })
                     .flex_shrink_0()
                     .into_any_element()
@@ -17037,6 +17035,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &GoHome, window, cx| this.navigate(Location::Home, window, cx)))
             .on_action(cx.listener(|this, _: &Refresh, _, cx| this.with_tab(cx, |v, cx| v.refresh(cx))))
             .on_action(cx.listener(|this, _: &ToggleHidden, _, cx| this.with_tab(cx, |v, cx| v.toggle_hidden(cx))))
+            .on_action(cx.listener(|_, _: &ToggleFileExtensions, window, cx| crate::layout_panel::toggle_extensions(window, cx)))
+            .on_action(cx.listener(|_, _: &ToggleThumbnails, window, cx| crate::layout_panel::toggle_thumbnails(window, cx)))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| this.open_new_tab(window, cx)))
             .on_action(cx.listener(|this, _: &NewWindow, window, cx| {
                 // New window at the current folder, offset from this one.
