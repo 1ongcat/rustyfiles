@@ -1261,6 +1261,35 @@
         "https://raw.githubusercontent.com/zaremohammadtaha-hub/rustytouchpad/v0.4.0/assets/launcher-appearance.png",
         "https://raw.githubusercontent.com/zaremohammadtaha-hub/rustytouchpad/v0.4.0/assets/hud-volume.png"
       ]
+    },
+    {
+      "id": "toolbx-plus",
+      "name": "toolbx+",
+      "version": "0.6.0",
+      "license": "MIT",
+      "by": "community",
+      "author": "UCursor",
+      "experimental": true,
+      "source": "https://github.com/UCursor/toolbx-plus",
+      "files": {
+        "x64": {
+          "url": "https://github.com/UCursor/toolbx-plus/releases/download/v0.6.0/toolbx-plus-0.6.0-x64.zip",
+          "sha256": "788cdb12a5de04e4c7038cd3bacc456d014f102a129d86c879842784cd553399",
+          "size": 600473
+        }
+      },
+      "uninstall": "--uninstall",
+      "icon": "https://raw.githubusercontent.com/UCursor/toolbx-plus/v0.6.0/assets/toolbx-plus-256.png",
+      "summary": "Offline color picker, UI-wrapping screen ruler, smooth screen zoom, hold-key shortcut guide, and app launcher for rustyfiles.",
+      "description": "A fast, lightweight, 100% offline native Rust utility add-on for rustyfiles. Includes an exact 1:1 color picker with wheel zoom and format cycling, a UI Automation screen ruler that wraps elements and measures point-to-point distances, smooth fixed-point bilinear whole-screen zoom, a translucent Ctrl/Alt hold shortcut guide showing Windows and toolbx+ shortcuts, and a searchable Start Menu app launcher with real icons. Follows rustyfiles' look.json live (Dark, Light, Black, Mica, Acrylic, Glass, accent, and font) with zero network calls, zero telemetry, and no WebView runtime.",
+      "usage": "Install it and open it from rustyfiles or the tray icon. Defaults: Alt+Q Color Picker, Alt+W Screen Ruler, Alt+E Screen Zoom, Alt+D App Launcher. Every shortcut can be rebound or turned off individually. Hold Ctrl or Alt without moving the mouse to view the shortcut guide; moving the mouse cancels it immediately. --uninstall removes the start-with-Windows entry and Start Menu shortcut; add --purge to remove saved data.",
+      "screenshots": [
+        "https://raw.githubusercontent.com/UCursor/toolbx-plus/v0.6.0/assets/screenshots/onboarding.png",
+        "https://raw.githubusercontent.com/UCursor/toolbx-plus/v0.6.0/assets/screenshots/tools.png",
+        "https://raw.githubusercontent.com/UCursor/toolbx-plus/v0.6.0/assets/screenshots/picker.png",
+        "https://raw.githubusercontent.com/UCursor/toolbx-plus/v0.6.0/assets/screenshots/appearance.png",
+        "https://raw.githubusercontent.com/UCursor/toolbx-plus/v0.6.0/assets/screenshots/shortcuts.png"
+      ]
     }
   ]
 }
