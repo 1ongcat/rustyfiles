@@ -9,6 +9,8 @@ use windows::core::{GUID, HRESULT, IUnknown_Vtbl, Interface, Result};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
     Emoji = 1,
+    /// Voice typing (Win+H, issue 8314): the view between emoji and clipboard, as Explorer asks for it.
+    Dictation = 2,
     Clipboard = 3,
 }
 
@@ -16,6 +18,7 @@ impl View {
     pub const fn shortcut(self) -> &'static str {
         match self {
             Self::Emoji => "win+.",
+            Self::Dictation => "win+h",
             Self::Clipboard => "win+v",
         }
     }
