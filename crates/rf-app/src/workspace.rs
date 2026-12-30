@@ -6425,7 +6425,25 @@ impl Workspace {
         };
         // (the terminal commands are offered only where a terminal can start)
         let terminal = self.active_tab().read(cx).location().path().is_some_and(crate::ctx_menu::can_open_terminal);
+        let past = folders.clone();
         let pal = cx.new(|cx| CommandPalette::new(mode, folders, tabs, terminal, window, cx));
+        // The list opens at once with what is remembered; a folder moved or deleted since leaves it a moment later.
+        if !past.is_empty() {
+            let pal = pal.downgrade();
+            cx.spawn(async move |_, cx| {
+                let gone = cx
+                    .background_spawn(async move {
+                        let gone = crate::folder_history::gone(&past);
+                        crate::folder_history::forget_gone(&gone);
+                        gone
+                    })
+                    .await;
+                if !gone.is_empty() {
+                    let _ = pal.update(cx, |p, cx| p.leave_out(&gone, cx));
+                }
+            })
+            .detach();
+        }
         self._palette_sub = Some(cx.subscribe_in(&pal, window, |this, _, ev: &PaletteEvent, window, cx| {
             this.palette = None;
             this._palette_sub = None;

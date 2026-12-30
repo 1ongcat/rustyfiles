@@ -407,6 +407,17 @@ impl CommandPalette {
         cx.notify();
     }
 
+    /// Leaves out past folders that turned out not to be there any more, while the list is open.
+    pub fn leave_out(&mut self, gone: &[PathBuf], cx: &mut Context<Self>) {
+        let before = self.folders.len();
+        self.folders.retain(|v| !gone.contains(&v.path));
+        if self.folders.len() != before {
+            let selected = self.selected;
+            self.refilter(cx);
+            self.selected = selected.min(self.rows().saturating_sub(1));
+        }
+    }
+
     /// The rows drawn (and walked by Up/Down): the path row and the listed others (`listed`).
     fn rows(&self) -> usize {
         listed(self.mode, self.filtered.len()) + usize::from(self.path.is_some())
