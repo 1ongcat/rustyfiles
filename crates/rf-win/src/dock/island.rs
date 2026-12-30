@@ -113,6 +113,9 @@ fn sunk(all: &[isize], visible: impl Fn(isize) -> bool, topmost: impl Fn(isize) 
 /// a maximised window for some minutes, after a program was ended and opened again (Discord, 2026-12-27): the island stood below
 /// that window and only the part beside it was seen. What takes the island down is not known; the line in the log is to find it.
 pub fn put_back_on_top() {
+    if topmost_suppressed() {
+        return;
+    }
     let all = on_top().clone();
     let visible = |h: isize| unsafe { IsWindowVisible(hwnd_of(h)) }.as_bool();
     for hwnd in sunk(&all, visible, crate::window::is_topmost) {
