@@ -567,41 +567,41 @@
     {
       "id": "wyspa",
       "name": "Ripple Island",
-      "version": "0.3.10",
+      "version": "0.3.12",
       "license": "MIT",
       "by": "community",
       "author": "DrQwerciaks",
       "experimental": true,
       "source": "https://github.com/DrQwerciaks/wyspa",
-      "icon": "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.10/assets/ripple-256.png",
+      "icon": "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.12/assets/ripple-256.png",
       "files": {
         "x64": {
-          "url": "https://github.com/DrQwerciaks/wyspa/releases/download/v0.3.10/wyspa-0.3.10-x64.zip",
-          "sha256": "181ccb329fc9baa4ea067d697c8ed0b0e6fa04729b8ed4efeff949fe7f8e9e46",
-          "size": 3062006
+          "url": "https://github.com/DrQwerciaks/wyspa/releases/download/v0.3.12/wyspa-0.3.12-x64.zip",
+          "sha256": "9aed384e6204c944b272eedcf04f0540c97251c375a8e187411a330adde1de83",
+          "size": 3059893
         }
       },
       "uninstall": "--uninstall",
       "summary": "An island at the top of the screen in rustyfiles' own look: music with lyrics, your drives and folders, running copies and downloads, alarms, shelf, clipboard and more",
-      "description": "A small pill at the top edge of the screen that opens when you hover it. It takes rustyfiles' colours, accent, font, text size, language and HyperGlass, and follows them while it runs. Music has a large cover, volume and synced lyrics; while a music player or a music website plays, the closed island comes out a little with how far the song is, the cover and title, the lyrics flowing along as they are sung, and bars that move to that app's sound (nothing of it is kept), and it can take the cover's colour, which flows into the next song's; it can show on every screen; pushed up, the island stays away as a thin line until you pull it back; Files shows the drives, your pinned folders (they open in rustyfiles), the files opened last and how far a running copy or a HyperDownload download is; files dragged onto the island go to a folder or a drive, or stay on the shelf; the Clock tab has alarms (the island has to run for them to ring), the time and temperature in other cities, a stopwatch and a timer; then a shelf for files, clipboard history, calendar, notes, weather, screenshots and conversions, notifications by date or by app and quick controls. Its tabs can be dragged into your order, its animations can be calmer or quicker, it can stay hidden until the pointer rests at the top edge, and it asks before it deletes. More tabs can be turned on in its Settings, among them a terminal, which runs what you type in PowerShell or cmd with the rights of your account. It hides while a program is full screen. It goes online only for lyrics (title and artist, to LRCLIB), the weather in the Widgets and Clock tabs (the places you type, to Open-Meteo), calendars you add by link and, if you turn that tab on, wallpapers (Bing, Wallhaven, Lorem Picsum). Called Wyspa up to 0.1.0. Ideas and testing for most of 0.3.0: IAmSympathy. Built on PixelPerch by Rover1218 (MIT).",
+      "description": "A small pill at the top edge of the screen that opens when you hover it. It takes rustyfiles' colours, accent, font, text size, language and HyperGlass, and follows them while it runs. Music has a large cover, volume and synced lyrics; while a music player or a music website plays, the closed island comes out a little with how far the song is, the cover and title, the lyrics flowing along as they are sung, and bars that move to that app's sound (nothing of it is kept), and it can take the cover's colour, which flows into the next song's; it can show on every screen; pushed up, the island stays away as a thin line until you pull it back; Files shows the drives, your pinned folders (they open in rustyfiles), the files opened last and how far a running copy or a HyperDownload download is; files dragged onto the island go to a folder or a drive, or stay on the shelf; the Clock tab has alarms (the island has to run for them to ring), the time and temperature in other cities, a stopwatch and a timer; then a shelf for files, clipboard history, calendar, notes, weather, screenshots and conversions, notifications by date or by app and quick controls. Its tabs can be dragged into your order, its animations can be calmer or quicker, it can stay hidden until the pointer rests at the top edge, and it asks before it deletes. More tabs can be turned on in its Settings, among them a terminal, which runs what you type in PowerShell or cmd with the rights of your account. It hides while a program is full screen. It goes online only for lyrics (title and artist, to LRCLIB), the weather in the Widgets and Clock tabs (the places you type, to Open-Meteo), calendars you add by link and, if you turn that tab on, wallpapers (Bing, Wallhaven, Lorem Picsum). The Translator tab, off until you switch it on, sends what you translate to MyMemory, which keeps it. Called Wyspa up to 0.1.0. Ideas and testing for most of 0.3.0: IAmSympathy. Built on PixelPerch by Rover1218 (MIT).",
       "usage": "Install it, then Open it. Hover the top edge of the screen. The gear at the right of its tabs opens its Settings, as does opening it again; starting with Windows is there too and off at first. Settings and data are in %APPDATA%\\Wyspa.",
       "screenshots": [
-        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.10/assets/music.png",
-        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.10/assets/files.png",
-        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.10/assets/clock.png",
-        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.10/assets/popup.png",
-        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.10/assets/clipboard.png",
-        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.10/assets/shelf.png"
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.12/assets/music.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.12/assets/files.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.12/assets/clock.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.12/assets/popup.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.12/assets/clipboard.png",
+        "https://raw.githubusercontent.com/DrQwerciaks/wyspa/v0.3.12/assets/shelf.png"
       ],
       "locales": {
         "zh-Hans": {
           "summary": "贴合 rustyfiles 风格的顶部灵动岛：音乐歌词、磁盘与文件夹、传输进度、文件中转架、剪贴板等",
-          "description": "位于屏幕顶部的胶囊浮窗，鼠标悬停即可展开。会实时同步 rustyfiles 的配色、主题色、字体、字号、语言与 HyperGlass 效果。音乐页带大尺寸封面、音量与同步歌词；文件页展示磁盘驱动器、置顶文件夹（点击在 rustyfiles 中打开）及进行中的复制进度；此外还提供文件中转架、剪贴板历史、日历、笔记、天气与计时器、截图与格式转换、通知以及快捷控制，更多标签页可在设置中开启。\n\n全屏程序运行时自动隐藏。联网仅用于：向 LRCLIB 查询歌词（标题与艺人）、在“Widgets”标签页向 Open-Meteo 查询你输入的地点天气、通过链接订阅的日历，以及手动开启壁纸标签页时的壁纸拉取（Bing、Wallhaven、Lorem Picsum）。基于 Rover1218 的 PixelPerch（MIT）构建。",
+          "description": "位于屏幕顶部的胶囊浮窗，鼠标悬停即可展开。会实时同步 rustyfiles 的配色、主题色、字体、字号、语言与 HyperGlass 效果。音乐页带大尺寸封面、音量与同步歌词；文件页展示磁盘驱动器、置顶文件夹（点击在 rustyfiles 中打开）及进行中的复制进度；此外还提供文件中转架、剪贴板历史、日历、笔记、天气与计时器、截图与格式转换、通知以及快捷控制，更多标签页可在设置中开启。\n\n全屏程序运行时自动隐藏。联网仅用于：向 LRCLIB 查询歌词（标题与艺人）、在“Widgets”标签页向 Open-Meteo 查询你输入的地点天气、通过链接订阅的日历，以及手动开启壁纸标签页时的壁纸拉取（Bing、Wallhaven、Lorem Picsum）。默认关闭的翻译页开启后，会把要翻译的内容发送到 MyMemory，并由其保存。基于 Rover1218 的 PixelPerch（MIT）构建。",
           "usage": "安装后点击“打开”，将鼠标悬停在屏幕顶部边缘即可展开。右键点击浮岛或再次点击“打开”可进入设置，其中也包含随 Windows 启动选项（默认关闭）。设置与数据保存在 %APPDATA%\\Wyspa。"
         },
         "ko-KR": {
           "summary": "rustyfiles의 모양을 따르는 화면 상단의 아일랜드: 가사와 음악, 드라이브와 폴더, 복사 작업, 파일 선반, 클립보드 등",
-          "description": "화면 상단 가장자리의 작은 알약 모양 영역에 포인터를 올리면 펼쳐집니다. rustyfiles의 색상, 강조 색, 글꼴, 텍스트 크기, 언어 및 HyperGlass 설정을 가져오고 실행 중 변경 사항을 따릅니다. 음악 페이지는 큰 앨범 표지, 볼륨 및 동기화된 가사를 표시합니다. 파일 페이지는 드라이브, 고정한 폴더(rustyfiles에서 열림), 복사 작업의 진행 상황을 표시합니다. 다른 기능으로는 파일 선반, 클립보드 기록, 일정, 메모, 날씨와 타이머, 화면 캡처와 변환, 알림 및 빠른 제어가 있습니다. 자체 설정에서 더 많은 탭을 켤 수 있습니다. 프로그램이 전체 화면이면 숨겨집니다. 온라인 연결은 가사(제목과 아티스트 정보를 LRCLIB에 전송), Widgets 탭의 날씨(입력 위치 정보를 Open-Meteo에 전송), 링크로 추가한 일정 및 해당 탭을 켠 경우 배경 화면(Bing, Wallhaven, Lorem Picsum)에만 사용됩니다. Rover1218의 PixelPerch(MIT)를 기반으로 제작되었습니다.",
+          "description": "화면 상단 가장자리의 작은 알약 모양 영역에 포인터를 올리면 펼쳐집니다. rustyfiles의 색상, 강조 색, 글꼴, 텍스트 크기, 언어 및 HyperGlass 설정을 가져오고 실행 중 변경 사항을 따릅니다. 음악 페이지는 큰 앨범 표지, 볼륨 및 동기화된 가사를 표시합니다. 파일 페이지는 드라이브, 고정한 폴더(rustyfiles에서 열림), 복사 작업의 진행 상황을 표시합니다. 다른 기능으로는 파일 선반, 클립보드 기록, 일정, 메모, 날씨와 타이머, 화면 캡처와 변환, 알림 및 빠른 제어가 있습니다. 자체 설정에서 더 많은 탭을 켤 수 있습니다. 프로그램이 전체 화면이면 숨겨집니다. 온라인 연결은 가사(제목과 아티스트 정보를 LRCLIB에 전송), Widgets 탭의 날씨(입력 위치 정보를 Open-Meteo에 전송), 링크로 추가한 일정 및 해당 탭을 켠 경우 배경 화면(Bing, Wallhaven, Lorem Picsum)에만 사용됩니다. 번역기 탭은 기본적으로 꺼져 있으며, 켜면 번역하는 글을 MyMemory로 보내고 MyMemory가 보관합니다. Rover1218의 PixelPerch(MIT)를 기반으로 제작되었습니다.",
           "usage": "설치 후 열기를 누르세요. 화면 상단 가장자리에 포인터를 올리세요. 아일랜드를 마우스 오른쪽 버튼으로 클릭하거나 다시 열기를 누르면 설정이 열립니다. Windows와 함께 시작하는 옵션도 있으며 처음에는 꺼져 있습니다. 설정과 데이터는 %APPDATA%\\Wyspa에 저장됩니다."
         }
       }
@@ -1261,6 +1261,66 @@
         "https://raw.githubusercontent.com/zaremohammadtaha-hub/rustytouchpad/v0.5.0/assets/launcher-appearance.png",
         "https://raw.githubusercontent.com/zaremohammadtaha-hub/rustytouchpad/v0.5.0/assets/hud-volume.png"
       ]
+    },
+    {
+      "id": "rustyfences",
+      "name": "RustyFences",
+      "version": "0.1.0",
+      "by": "community",
+      "author": "MakotoPD",
+      "license": "AGPL-3.0-only",
+      "experimental": true,
+      "source": "https://github.com/MakotoPD/RustyFences",
+      "files": {
+        "x64": {
+          "url": "https://github.com/MakotoPD/RustyFences/releases/download/v0.1.0/rustyfences-0.1.0-x64.zip",
+          "sha256": "dd0b99fc179b220dce83d852ef09b23b76e2c81cd02d6b73e164ddea851e0015",
+          "size": 6513759
+        },
+        "arm64": {
+          "url": "https://github.com/MakotoPD/RustyFences/releases/download/v0.1.0/rustyfences-0.1.0-arm64.zip",
+          "sha256": "431ce99e01bc18653c6d4c1a1297cebfb46b2c31a8763683d664661a525c8965",
+          "size": 6154093
+        }
+      },
+      "uninstall": "--uninstall",
+      "icon": "https://github.com/MakotoPD/RustyFences/releases/download/v0.1.0/rustyfences.png",
+      "screenshots": [
+        "https://raw.githubusercontent.com/MakotoPD/RustyFences/8fd1df4bd74b645166a5d439eaf665cef587fb26/assets/showcase/liquid-glass-dark.png",
+        "https://raw.githubusercontent.com/MakotoPD/RustyFences/8fd1df4bd74b645166a5d439eaf665cef587fb26/assets/showcase/liquid-glass-light.png"
+      ],
+      "summary": "Organize your Windows desktop with tabbed fences and live folder views.",
+      "description": "Group file references, browse folders and search loaded items. RustyFences can hide grouped files on your personal desktop using the Windows Hidden attribute. Folder portals can change files when file operations are enabled. Settings and layouts stay on your computer. RustyFiles handles catalog updates. RustyFences sends no telemetry. Opening a network folder or running a user-selected script can access the network.",
+      "usage": "Use the tray icon to create a fence, open Settings or enable Windows startup. Drop files onto a group to add references. Desktop settings control whether grouping hides desktop files. Removing the add-on clears its startup shortcut and restores the file visibility it changed. Your saved layouts stay in your profile."
+    },
+    {
+      "id": "rustyviewer",
+      "name": "rustyviewer",
+      "version": "0.2.1",
+      "license": "MIT",
+      "source": "https://github.com/imczars-exe/rustyviewer",
+      "by": "community",
+      "author": "imczars-exe",
+      "experimental": true,
+      "files": {
+        "x64": {
+          "url": "https://github.com/imczars-exe/rustyviewer/releases/download/v0.2.1/rustyviewer-0.2.1-x64.zip",
+          "sha256": "f9fd34408caa0156f5f47f6e5fe7bc05c262a7da0e6ff67df7e81345ad769a2a",
+          "size": 284867
+        }
+      },
+      "icon": "https://raw.githubusercontent.com/imczars-exe/rustyviewer/v0.2.1/assets/icono.png",
+      "summary": "A small, fast photo and video viewer",
+      "description": "Opens JPG, PNG, GIF, WebP, BMP, MP4, MKV, MOV, AVI and WebM with the codecs in Windows and follows the live appearance. No network requests, no settings, no registry changes. 10-bit H.264 and MKV with AC3 audio do not open.",
+      "usage": "Open it to browse your Pictures folder, or drop a file on the window. Removing it leaves nothing behind.",
+      "locales": {
+        "es-419": {
+          "summary": "Visor de fotos y videos pequeño y rápido"
+        },
+        "es-ES": {
+          "summary": "Visor de fotos y vídeos pequeño y rápido"
+        }
+      }
     }
   ]
 }
