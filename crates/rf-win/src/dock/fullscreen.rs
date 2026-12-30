@@ -771,6 +771,19 @@ pub fn on_primary() -> bool {
     on_monitor(m.rect)
 }
 
+/// The style bits, the client area and the class of the window in front, for that log line. WHY: osu! in borderless mode covers the
+/// monitor and still counts as a window with a title bar, and the answers alone do not say which bit or edge makes it one.
+fn front_style() -> String {
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW};
+    unsafe {
+        let h = GetForegroundWindow();
+        let mut class = [0u16; 128];
+        let n = GetClassNameW(h, &mut class).max(0) as usize;
+        let (style, ex) = (GetWindowLongPtrW(h, GWL_STYLE) as u32, GetWindowLongPtrW(h, GWL_EXSTYLE) as u32);
+        format!("style {style:#010x}, extended {ex:#010x}, client {:?}, class {}", client_on_screen(h), String::from_utf16_lossy(&class[..n]))
+    }
+}
+
 /// One line for the log each time the window in front, its place or the answer of [`on_primary`] changes, only with the log filter
 /// `rf_win::dock=info`. WHY: a Dock that hides seconds after a borderless game came back wrote only when it hid, so nobody could tell
 /// whether the game's window was late or our answer. The window's title stays out: people post this log.
@@ -783,7 +796,7 @@ pub(super) fn log_front(fullscreen: bool) {
     let now = (foreground(), fullscreen);
     let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
     if last.as_ref() != Some(&now) {
-        log::info!("dock: full screen on the primary monitor: {fullscreen}; in front: {:?}", now.0);
+        log::info!("dock: full screen on the primary monitor: {fullscreen}; in front: {:?}; {}", now.0, front_style());
         *last = Some(now);
     }
 }
