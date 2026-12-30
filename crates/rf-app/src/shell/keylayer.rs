@@ -228,6 +228,8 @@ pub trait Actions {
     /// Asks Windows to open ITS Start (a tap of the Windows key, sent as an injected event, which the layer ignores). The way out when
     /// our panel could not open after the layer had already kept Windows' Start shut for this tap.
     fn windows_start(&mut self);
+    /// Whether Windows' own Start (or its search) is the window in front.
+    fn windows_start_in_front(&mut self) -> bool;
     /// Opens the switcher for the opening numbered `seq`. False when it could not be opened.
     fn open_switcher(&mut self, scope: Scope, backwards: bool, seq: u16) -> bool;
     /// Win+E: a rustyfiles file window.
@@ -280,6 +282,11 @@ pub fn handle(p: Posted, log_only: bool, shared: &Shared, a: &mut dyn Actions) {
         Posted::StartTap => {
             if log_only {
                 a.log("start: would toggle (log only)");
+            } else if a.windows_start_in_front() {
+                // Windows' Start can be up all the same (it opens over some games, issue 8240). The mask key kept this tap from
+                // closing it, and ours opened behind it: there was no way out with the keyboard. The tap goes to Windows.
+                a.windows_start();
+                a.log("start: Windows' own Start was in front; the tap went to Windows, which closes it");
             } else if a.toggle_start() {
                 a.log("start: toggled");
             } else {
@@ -526,6 +533,10 @@ impl Actions for GpuiActions<'_> {
     fn windows_start(&mut self) {
         // (the dock's own helper for the logo when our Start is switched off; injected, so the layer does not answer it)
         rf_win::dock::triggers::start_menu();
+    }
+
+    fn windows_start_in_front(&mut self) -> bool {
+        is_windows_start(&rf_win::window::describe(rf_win::window::foreground()))
     }
 
     fn open_switcher(&mut self, scope: Scope, backwards: bool, seq: u16) -> bool {
@@ -1300,6 +1311,8 @@ mod tests {
         windows_started: u32,
         /// Whether our Start panel can open.
         start_works: bool,
+        /// Whether Windows' own Start is in front.
+        windows_start_up: bool,
         opened: Vec<(Scope, bool, u16)>,
         applied: Vec<Effect>,
         closed: u32,
@@ -1330,6 +1343,9 @@ mod tests {
         }
         fn windows_start(&mut self) {
             self.windows_started += 1;
+        }
+        fn windows_start_in_front(&mut self) -> bool {
+            self.windows_start_up
         }
         fn open_switcher(&mut self, scope: Scope, backwards: bool, seq: u16) -> bool {
             self.opened.push((scope, backwards, seq));
@@ -1566,6 +1582,13 @@ mod tests {
         handle(Posted::StartTap, false, &shared(), &mut f);
         assert_eq!((f.started, f.windows_started), (1, 0));
         assert_eq!(f.lines, vec!["start: toggled"]);
+    }
+
+    #[test]
+    fn a_tap_over_windows_own_start_closes_it_and_opens_nothing_of_ours() {
+        let mut f = Fake { start_works: true, windows_start_up: true, ..Default::default() };
+        handle(Posted::StartTap, false, &shared(), &mut f);
+        assert_eq!((f.started, f.windows_started), (0, 1));
     }
 
     #[test]
