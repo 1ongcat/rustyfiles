@@ -642,6 +642,23 @@ async fn move_on_server(urls: Vec<String>, copies: Vec<PathBuf>, url: String, th
     let _ = this.update(cx, |v, cx| v.refresh(cx));
 }
 
+/// A large FTP selection used to scan the whole listing for every file before a copy, cut, drag or delete could start.
+/// Small selections can check the entries directly without building a set of every folder in the listing.
+fn ftp_selection(entries: &[rf_core::Entry], paths: &[PathBuf]) -> Vec<(String, bool)> {
+    let folders = (paths.len() > 16).then(|| entries.iter().filter(|e| e.is_dir()).map(|e| &*e.name).collect::<std::collections::HashSet<_>>());
+    paths
+        .iter()
+        .map(|p| {
+            let name = p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+            let is_dir = match &folders {
+                Some(names) => names.contains(name.as_ref()),
+                None => entries.iter().any(|e| e.is_dir() && *e.name == *name),
+            };
+            (p.to_string_lossy().replace('\\', "/"), is_dir)
+        })
+        .collect()
+}
+
 impl FolderView {
     pub fn current_dir(&self) -> Option<PathBuf> {
         if let rf_core::Location::Library { file, .. } = self.location() {
@@ -842,14 +859,7 @@ impl FolderView {
 
     /// FTP items of this listing as (address, is a folder), for the server's own operations.
     pub(crate) fn ftp_items(&self, paths: &[PathBuf]) -> Vec<(String, bool)> {
-        paths
-            .iter()
-            .map(|p| {
-                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let is_dir = self.entries.iter().any(|e| *e.name == *name && e.is_dir());
-                (p.to_string_lossy().replace('\\', "/"), is_dir)
-            })
-            .collect()
+        ftp_selection(&self.entries, paths)
     }
 
     /// Delete on an FTP server: for good (it has no recycle bin), after asking; the server deletes, then the list is read again.
@@ -2764,6 +2774,24 @@ mod delete_ask_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ftp_selections_keep_their_order_and_distinguish_names_that_differ_only_in_case() {
+        use rf_core::{Entry, EntryKind};
+        use std::path::Path;
+
+        let entries = [
+            Entry::new("Photos", EntryKind::Dir, 0, 0, 0, 0),
+            Entry::new("photos", EntryKind::File, 0, 0, 0, 0),
+            Entry::new("Örnek", EntryKind::Dir, 0, 0, 0, 0),
+        ];
+        let chosen = [("photos", false), ("Örnek", true), ("missing", false), ("Photos", true)];
+        for count in [0, 1, 4, 16, 17, 40] {
+            let paths: Vec<_> = chosen.iter().cycle().take(count).map(|(name, _)| Path::new("sftp://host/folder").join(name)).collect();
+            let expected: Vec<_> = chosen.iter().cycle().take(count).map(|(name, dir)| (format!("sftp://host/folder/{name}"), *dir)).collect();
+            assert_eq!(super::ftp_selection(&entries, &paths), expected);
+        }
+    }
+
     /// The windows tell the user from this error (it was only in the log, and Create shortcut looked dead in a read-only folder).
     #[test]
     fn a_shortcut_that_cannot_be_made_is_an_error() {
