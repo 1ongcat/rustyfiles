@@ -648,18 +648,18 @@
     {
       "id": "rustysweep",
       "name": "RustySweep",
-      "version": "0.1.5",
+      "version": "0.1.6",
       "license": "MIT",
       "by": "community",
       "author": "pham-noah",
       "experimental": true,
       "source": "https://github.com/pham-noah/rustysweep",
-      "icon": "https://raw.githubusercontent.com/pham-noah/rustysweep/v0.1.5/assets/rustysweep-256.png",
+      "icon": "https://raw.githubusercontent.com/pham-noah/rustysweep/v0.1.6/assets/rustysweep-256.png",
       "files": {
         "x64": {
-          "url": "https://github.com/pham-noah/rustysweep/releases/download/v0.1.5/rustysweep-0.1.5-x64.zip",
-          "sha256": "026f743f97d2844a32a78626da40dd4ae19f20dd6ee3e14bd4a6d3f53e171635",
-          "size": 6664057
+          "url": "https://github.com/pham-noah/rustysweep/releases/download/v0.1.6/rustysweep-0.1.6-x64.zip",
+          "sha256": "a92d5a6cacfc5a1e3771a818985e30f09e85806aa7b318bb15771a49bcd8cad9",
+          "size": 6672165
         }
       },
       "uninstall": "--uninstall",
@@ -667,12 +667,12 @@
       "description": "Finds cache folders by the layout programs give them, not by a list of names, adds up their sizes in a few seconds and deletes only the ones you tick behind one confirmation that names the amount. One number and one Free up space button, with a Recommended list and an All items list. Programs that are running are skipped whole, links are never followed, and profile data (history, cookies, passwords, sessions) is never touched. The window has two more pages, Memory and Startup. Memory shows RAM in use, cached and free, committed memory and the two kernel pools, then the fourteen programs asking for the most private memory, sampled every two seconds while the page is open, with a chip on a program that has grown 64 MB and a quarter since you opened it; it only reads, it never trims or purges. Startup lists the Run keys and Startup folders Windows starts at sign-in and switches your own entries with the same StartupApproved stamp Task Manager writes: nothing is deleted, and entries for all users are listed with a lock. It sends nothing over the network, does not start with Windows and asks for no administrator rights. Its look follows rustyfiles: theme, colours, accent, font, text size, language (English, Turkish, German and Spanish in the window) and HyperGlass.",
       "usage": "Install it, then Open it. It scans straight away; Free up space asks you to confirm the amount and then frees it. Scan again rescans; All items shows every cache found, including package caches and the Recycle Bin (off by default). Memory and Startup sit beside Disk in the same window; the switches on Startup are for your own entries, and all-users entries need an administrator. Settings are in %APPDATA%\\rustysweep; the clean log and ui.log are in %LOCALAPPDATA%\\rustysweep, and Remove clears both.",
       "screenshots": [
-        "https://raw.githubusercontent.com/pham-noah/rustysweep/v0.1.5/assets/screenshot-dark.png",
-        "https://raw.githubusercontent.com/pham-noah/rustysweep/v0.1.5/assets/screenshot-memory-dark.png",
-        "https://raw.githubusercontent.com/pham-noah/rustysweep/v0.1.5/assets/screenshot-startup-dark.png",
-        "https://raw.githubusercontent.com/pham-noah/rustysweep/v0.1.5/assets/screenshot-light.png",
-        "https://raw.githubusercontent.com/pham-noah/rustysweep/v0.1.5/assets/screenshot-memory-light.png",
-        "https://raw.githubusercontent.com/pham-noah/rustysweep/v0.1.5/assets/screenshot-startup-light.png"
+        "https://raw.githubusercontent.com/pham-noah/rustysweep/v0.1.6/assets/screenshot-dark.png",
+        "https://raw.githubusercontent.com/pham-noah/rustysweep/v0.1.6/assets/screenshot-memory-dark.png",
+        "https://raw.githubusercontent.com/pham-noah/rustysweep/v0.1.6/assets/screenshot-startup-dark.png",
+        "https://raw.githubusercontent.com/pham-noah/rustysweep/v0.1.6/assets/screenshot-light.png",
+        "https://raw.githubusercontent.com/pham-noah/rustysweep/v0.1.6/assets/screenshot-memory-light.png",
+        "https://raw.githubusercontent.com/pham-noah/rustysweep/v0.1.6/assets/screenshot-startup-light.png"
       ],
       "locales": {
         "ko-KR": {
