@@ -785,6 +785,8 @@ impl NavTree {
         }
         for id in others {
             self.collapse_node(id, now_ms, false);
+            // (the star key may still be waiting for a listing here: it must not open the folders below a branch that was closed)
+            self.nodes[id as usize].open_below = 0;
         }
         self.trim();
         self.rebuild();
