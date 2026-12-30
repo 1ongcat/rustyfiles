@@ -948,7 +948,7 @@
     {
       "id": "hypergit",
       "name": "HyperGit",
-      "version": "1.1.2",
+      "version": "1.1.5",
       "license": "MIT",
       "by": "community",
       "author": "AS82mr",
@@ -957,31 +957,31 @@
       "source": "https://github.com/AS82mr/HyperGit",
       "files": {
         "x64": {
-          "url": "https://github.com/AS82mr/HyperGit/releases/download/v1.1.2/hypergit-1.1.2-x64.zip",
-          "sha256": "3694f11d2a5734024f9c20ba338c0643cdcbe1ea47637baf4f173dd665e39284",
-          "size": 13177041
+          "url": "https://github.com/AS82mr/HyperGit/releases/download/v1.1.5/hypergit-1.1.5-x64.zip",
+          "sha256": "4d751444cc258224a4a7e564a327ecc62ae0df9b212c131e118ac6210f35e658",
+          "size": 13310065
         },
         "arm64": {
-          "url": "https://github.com/AS82mr/HyperGit/releases/download/v1.1.2/hypergit-1.1.2-arm64.zip",
-          "sha256": "6e8e3b89e50a06060b53f5c8ac956c0e338b1d04a85db66f0edb7a27e4e98c36",
-          "size": 12646672
+          "url": "https://github.com/AS82mr/HyperGit/releases/download/v1.1.5/hypergit-1.1.5-arm64.zip",
+          "sha256": "67021cad365391ef8733be9cb6aa9e611def1b59d7332e96fafb79bf27d91672",
+          "size": 12788725
         }
       },
-      "icon": "https://github.com/AS82mr/HyperGit/releases/download/v1.1.2/hypergit-256.png",
+      "icon": "https://github.com/AS82mr/HyperGit/releases/download/v1.1.5/hypergit-256.png",
       "summary": "Quick Git source control sidebar that follows the active rustyfiles folder: stage, commit, push, pull, branches, history and diff preview.",
-      "description": "HyperGit sits at the edge of the screen (Top, Left, Right, or floating bubble) and tracks the Git repository open in rustyfiles. You can review changes, stage or discard individual files, commit, amend, push, pull, switch or create branches, inspect commit history, revert a single file from an older commit, hold Diff to preview changes, and publish a folder to a new remote repository. It uses Git Credential Manager for account sign-in, disables core.fsmonitor and ext-diff/textconv when reading repositories, and goes online only for explicit Git operations you trigger. Optionally syncs live repo badge and toast notifications with dcIslands over localhost loopback (127.0.0.1, toggleable in Settings). It follows rustyfiles' look.json live (light, dark, black, colors, accent, font, text size, and Solid, Mica, Mica Alt, Acrylic, or HyperGlass via rf-glass), with standalone themes when opened on its own. No telemetry and no self-updater; updates are handled by rustyfiles.",
-      "usage": "Install it, then press Open. Open a Git folder in rustyfiles or pick a repository from the top bar. Press Ctrl+Alt+G to toggle from anywhere, Esc to collapse, or drag the pill to snap it to Top, Left, Right, or Float. Hold left-click on any Diff button and scroll to preview without moving the pointer. Settings are stored in %APPDATA%\\hypergit\\config.json; optional Start with Windows adds HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\HyperGitNative and is removed by --uninstall.",
+      "description": "HyperGit sits at the edge of the screen (Top, Left, Right, or floating bubble) and tracks the Git repository open in rustyfiles. You can review changes, stage or discard individual files, write single-line or expandable multi-line commits (piped via git commit -F -), amend, push, pull, switch or create branches, inspect commit history, revert a single file from an older commit, hover Diff to pin and copy changes, and publish a folder to a new remote repository. Available in 10 languages (plus Auto from rustyfiles). It uses Git Credential Manager for account sign-in, disables core.fsmonitor and ext-diff/textconv when reading repositories, and goes online only for explicit Git operations you trigger. Optionally syncs live repo badge and toast notifications with dcIslands over localhost loopback (127.0.0.1, toggleable in Settings). It follows rustyfiles' look.json live (light, dark, black, colors, accent, font, text size, and Solid, Mica, Mica Alt, Acrylic, or HyperGlass via rf-glass), with standalone themes when opened on its own. No telemetry and no self-updater; updates are handled by rustyfiles.",
+      "usage": "Install it, then press Open. Open a Git folder in rustyfiles or pick a repository from the top bar. Press Ctrl+Alt+G to toggle from anywhere, Esc to collapse, or drag the pill to snap it to Top, Left, Right, or Float. Click Body in the commit box for multi-line commit messages, and hold Diff to preview or move onto the popup to pin and copy lines. Choose your language in Settings › Language (defaults to Auto). Settings are stored in %APPDATA%\\hypergit\\config.json; optional Start with Windows adds HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\HyperGitNative and is removed by --uninstall.",
       "screenshots": [
-        "https://raw.githubusercontent.com/AS82mr/HyperGit/v1.1.2/assets/hero-changes.png",
-        "https://raw.githubusercontent.com/AS82mr/HyperGit/v1.1.2/assets/history-hold-diff.png",
-        "https://raw.githubusercontent.com/AS82mr/HyperGit/v1.1.2/assets/liquid-glass.png",
-        "https://raw.githubusercontent.com/AS82mr/HyperGit/v1.1.2/assets/publish-and-organizer.png"
+        "https://raw.githubusercontent.com/AS82mr/HyperGit/v1.1.5/assets/hero-changes.png",
+        "https://raw.githubusercontent.com/AS82mr/HyperGit/v1.1.5/assets/history-hold-diff.png",
+        "https://raw.githubusercontent.com/AS82mr/HyperGit/v1.1.5/assets/liquid-glass.png",
+        "https://raw.githubusercontent.com/AS82mr/HyperGit/v1.1.5/assets/publish-and-organizer.png"
       ],
       "locales": {
         "zh-Hans": {
           "summary": "快速 Git 侧边栏，跟随 rustyfiles 当前文件夹：暂存、提交、推送、拉取、分支、历史与差异预览",
-          "description": "HyperGit 位于屏幕边缘（顶部、左侧、右侧或浮动气泡），跟踪 rustyfiles 中打开的 Git 仓库。可查看更改、暂存或放弃单个文件、提交、修订、推送、拉取、切换或新建分支、查看提交历史、从旧提交还原单个文件、按住 Diff 预览更改，以及将文件夹发布到新的远程仓库。使用 Git Credential Manager 登录账号，读取仓库时禁用 core.fsmonitor 与 ext-diff/textconv，仅在你显式触发 Git 操作时联网。可选通过 localhost 回环（127.0.0.1，设置中可开关）与 dcIslands 同步实时仓库徽标和通知。实时跟随 rustyfiles 的 look.json（浅色、深色、黑色、颜色、强调色、字体、字号，以及通过 rf-glass 实现的 Solid、Mica、Mica Alt、Acrylic 或 HyperGlass），单独打开时使用独立主题。无遥测、无自更新，由 rustyfiles 负责更新。",
-          "usage": "安装后点击“打开”。在 rustyfiles 中打开 Git 文件夹，或从顶栏选择仓库。按 Ctrl+Alt+G 可从任意位置切换显示，Esc 折叠，或拖动胶囊吸附到顶部、左侧、右侧或浮动。按住任意 Diff 按钮左键并滚动可在不移动指针的情况下预览。设置保存在 %APPDATA%\\hypergit\\config.json；可选“随 Windows 启动”会添加 HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\HyperGitNative，可通过 --uninstall 移除。"
+          "description": "HyperGit 位于屏幕边缘（顶部、左侧、右侧或浮动气泡），跟踪 rustyfiles 中打开的 Git 仓库。可查看更改、暂存或放弃单个文件、编写单行或可展开的多行提交（通过 git commit -F - 传递）、修订、推送、拉取、切换或新建分支、查看提交历史、从旧提交还原单个文件、悬停 Diff 固定并复制更改，以及将文件夹发布到新的远程仓库。支持 10 种界面语言（并可自动跟随 rustyfiles）。使用 Git Credential Manager 登录账号，读取仓库时禁用 core.fsmonitor 与 ext-diff/textconv，仅在你显式触发 Git 操作时联网。可选通过 localhost 回环（127.0.0.1，设置中可开关）与 dcIslands 同步实时仓库徽标和通知。实时跟随 rustyfiles 的 look.json（浅色、深色、黑色、颜色、强调色、字体、字号，以及通过 rf-glass 实现的 Solid、Mica、Mica Alt、Acrylic 或 HyperGlass），单独打开时使用独立主题。无遥测、无自更新，由 rustyfiles 负责更新。",
+          "usage": "安装后点击“打开”。在 rustyfiles 中打开 Git 文件夹，或从顶栏选择仓库。按 Ctrl+Alt+G 可从任意位置切换显示，Esc 折叠，或拖动胶囊吸附到顶部、左侧、右侧或浮动。点击提交框中的 Body 可编写多行提交信息；按住 Diff 预览，将鼠标移入弹窗可固定并复制内容。在 Settings › Language 中选择语言（默认 Auto）。设置保存在 %APPDATA%\\hypergit\\config.json；可选“随 Windows 启动”会添加 HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\HyperGitNative，可通过 --uninstall 移除。"
         }
       }
     },
