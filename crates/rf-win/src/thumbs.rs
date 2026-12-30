@@ -1025,7 +1025,8 @@ fn hbitmap_to_bgra(hbmp: HBITMAP, icon_or_folder: bool) -> anyhow::Result<Bgra> 
         let n = GetObjectW(HGDIOBJ(hbmp.0), std::mem::size_of::<DIBSECTION>() as i32, Some(&mut ds as *mut _ as *mut _));
         anyhow::ensure!(n as usize >= std::mem::size_of::<BITMAP>(), "GetObject failed");
         let bm = ds.dsBm;
-        anyhow::ensure!(!bm.bmBits.is_null() && bm.bmBitsPixel == 32, "unsupported bitmap");
+        // (`bmBits` is null for a bitmap that came from another process, issue 8080: `GetDIBits` below reads that one as well)
+        anyhow::ensure!(bm.bmBitsPixel == 32, "unsupported bitmap");
         let w = bm.bmWidth as u32;
         let h = bm.bmHeight.unsigned_abs();
         // Let GDI hand the rows over top-down: the DIB's own row order can't be trusted (for
@@ -2457,6 +2458,26 @@ mod tests {
         assert_eq!(icon_step(105), 128);
         assert_eq!(icon_step(168), 256);
         assert_eq!(icon_step(300), 300, "bigger than any step: as asked");
+    }
+
+    /// Issue 8080: a thumbnail handler that runs in a program of its own (Proton Drive) hands over a bitmap without a pointer to its
+    /// pixels, because COM copies it from one process to the other.
+    #[test]
+    fn a_bitmap_from_another_process_is_a_picture_too() {
+        use windows::Win32::Graphics::Gdi::{BITMAP, CreateBitmap, DeleteObject, GetObjectW, HGDIOBJ};
+        let pixels: Vec<u8> = (0..6u8).flat_map(|i| [i, 100 + i, 200 + i, 255]).collect();
+        // SAFETY: 2 x 3 pixels of 4 bytes are what `pixels` holds; the bitmap is deleted once it has been read.
+        let (bits, picture) = unsafe {
+            let hbmp = CreateBitmap(2, 3, 1, 32, Some(pixels.as_ptr() as *const _));
+            let mut bm = BITMAP::default();
+            GetObjectW(HGDIOBJ(hbmp.0), std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _));
+            let picture = super::hbitmap_to_bgra(hbmp, false);
+            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+            (bm.bmBits, picture)
+        };
+        assert!(bits.is_null(), "a bitmap like the one COM hands over");
+        let picture = picture.unwrap();
+        assert_eq!((picture.width, picture.height, picture.data), (2, 3, pixels));
     }
 
     #[test]
