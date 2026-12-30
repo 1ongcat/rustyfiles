@@ -821,7 +821,7 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
 
     // MARK: Hashes
 
-    private static let hashNames = ["MD5", "SHA-1", "SHA-256", "SHA-384", "SHA-512", "CRC32"]
+    private static let hashNames = ["MD5", "SHA-1", "SHA-256", "SHA-384", "SHA-512", "CRC32", "CRC32C"]
 
     /// As on Windows (hash_panel.rs): six hashes, worked out when asked, with progress and
     /// Stop; each has a Copy button, and a hash pasted in the box is checked against all of them.
@@ -945,7 +945,8 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
             }
         }
         func hex<D: Digest>(_ d: D) -> String { d.map { String(format: "%02x", $0) }.joined() }
-        return [hex(md5.finalize()), hex(sha1.finalize()), hex(sha256.finalize()), hex(sha384.finalize()), hex(sha512.finalize()), String(format: "%08x", crc.value)]
+        let crc32c = (try? fastCrc32cFile(path: u.path)).map { String(format: "%08x", $0) } ?? "—"
+        return [hex(md5.finalize()), hex(sha1.finalize()), hex(sha256.finalize()), hex(sha384.finalize()), hex(sha512.finalize()), String(format: "%08x", crc.value), crc32c]
     }
 }
 

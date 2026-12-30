@@ -387,6 +387,12 @@ final class PreviewPane: FlippedView {
                 let s = Int(seconds.rounded())
                 let text = s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60) : String(format: "%d:%02d", s / 60, s % 60)
                 out.append((String(localized: "Length"), text))
+            } else if !FileListController.isOnlineOnly(url.path),
+                let stats = try? inspectTextFileNeon(path: url.path, maxBytes: 1 << 20),
+                !stats.isLikelyBinary, stats.lineCount > 0
+            {
+                let suffix = stats.bytesScanned >= (1 << 20) ? "+" : ""
+                out.append((String(localized: "Lines"), "\(stats.lineCount)\(suffix)"))
             }
         }
         if let tags = try? url.resourceValues(forKeys: [.tagNamesKey]).tagNames, !tags.isEmpty {

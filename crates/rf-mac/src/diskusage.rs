@@ -347,14 +347,20 @@ impl Walk {
         let Listing { dirs, mut files } = listing;
         let size: u64 = files.iter().map(|f| f.1).sum();
         let count = files.len() as u64;
-        self.entries.fetch_add(count, Ordering::Relaxed);
-        self.folders.fetch_add(dirs.len() as u64, Ordering::Relaxed);
-        self.bytes.fetch_add(size, Ordering::Relaxed);
+        if count > 0 {
+            self.entries.fetch_add(count, Ordering::Relaxed);
+        }
+        if !dirs.is_empty() {
+            self.folders.fetch_add(dirs.len() as u64, Ordering::Relaxed);
+        }
+        if size > 0 {
+            self.bytes.fetch_add(size, Ordering::Relaxed);
+        }
 
         let subs: Vec<(PathBuf, Arc<Dir>)> = dirs.into_iter().map(|n| (path.join(&n), Dir::new(n))).collect();
         let mut rest = None;
         if files.len() > FILES_KEPT {
-            files.sort_by(|a, b| b.1.cmp(&a.1));
+            files.select_nth_unstable_by(FILES_KEPT - 1, |a, b| b.1.cmp(&a.1));
             let small = files.split_off(FILES_KEPT);
             rest = Some(Item::Rest { files: small.len() as u64, size: small.iter().map(|f| f.1).sum() });
         }
@@ -364,13 +370,21 @@ impl Walk {
         let _ = dir.items.set(items);
 
         let here = Chain { dir, up };
-        let mut link = Some(&here);
-        while let Some(c) = link {
-            c.dir.size.fetch_add(size, Ordering::Relaxed);
-            c.dir.files.fetch_add(count, Ordering::Relaxed);
-            link = c.up;
+        if size > 0 || count > 0 {
+            let mut link = Some(&here);
+            while let Some(c) = link {
+                c.dir.size.fetch_add(size, Ordering::Relaxed);
+                c.dir.files.fetch_add(count, Ordering::Relaxed);
+                link = c.up;
+            }
         }
-        subs.par_iter().for_each(|(p, d)| self.dir(p, d, Some(&here)));
+        if subs.len() <= 2 {
+            for (p, d) in &subs {
+                self.dir(p, d, Some(&here));
+            }
+        } else {
+            subs.par_iter().for_each(|(p, d)| self.dir(p, d, Some(&here)));
+        }
     }
 
     /// The folders and files directly in `path`. One `getattrlistbulk` call gives the names

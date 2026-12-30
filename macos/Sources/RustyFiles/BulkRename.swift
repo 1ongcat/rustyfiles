@@ -257,11 +257,37 @@ final class BulkRenameSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
 
     @objc private func applied() {
         let pairs = zip(inputs, outcomes).filter { $0.0.name != $0.1.name }.map { RenameStep(from: $0.0.name, to: $0.1.name) }
-        let steps = renamePlan(pairs: pairs)
         let dir = self.dir
-        let op = FileOp.moves(steps.map { (from: dir.appendingPathComponent($0.from), to: dir.appendingPathComponent($0.to)) })
         let names = pairs.map(\.to)
         let done = self.done
+        // Direct A <-> B swap: atomic RENAME_SWAP with no temporary file.
+        if pairs.count == 2 && pairs[0].from == pairs[1].to && pairs[0].to == pairs[1].from {
+            let a = dir.appendingPathComponent(pairs[0].from)
+            let b = dir.appendingPathComponent(pairs[0].to)
+            close()
+            Task.detached(priority: .userInitiated) {
+                let swapped = (try? atomicSwap(a: a.path, b: b.path)) != nil
+                if swapped {
+                    await MainActor.run {
+                        FileOps.notifyChanged([dir])
+                        done(names)
+                    }
+                    return
+                }
+                let steps = renamePlan(pairs: pairs)
+                let op = FileOp.moves(steps.map { (from: dir.appendingPathComponent($0.from), to: dir.appendingPathComponent($0.to)) })
+                let (undo, missed) = op.perform()
+                await MainActor.run {
+                    let title = String(localized: "Bulk Rename"), none = undo.affectedFolders.isEmpty
+                    if !none { FileUndo.shared.record(undo, title: title) }
+                    FileUndo.tell(missed, title: none ? String(localized: "No item was renamed.") : title)
+                    done(missed.isEmpty ? names : [])
+                }
+            }
+            return
+        }
+        let steps = renamePlan(pairs: pairs)
+        let op = FileOp.moves(steps.map { (from: dir.appendingPathComponent($0.from), to: dir.appendingPathComponent($0.to)) })
         close()
         Task.detached(priority: .userInitiated) {
             let (undo, missed) = op.perform()
