@@ -166,6 +166,7 @@ fn open_on_display(paths: Vec<PathBuf>, images: Entity<ImageCache>, locked: Lock
     match rf_ui::root::open(options, cx, move |window, cx| {
         // it often lies over a main window: with glass behind it, the glass must not bend its picture
         crate::glass::keep_out_of_capture(crate::look::window::hwnd_of(window));
+        rf_win::menu_theme::follow(crate::look::window::hwnd_of(window));
         cx.new(|cx| {
             let mut v = PropsView::new(paths, images, window, cx);
             v.locked = locked;

@@ -876,6 +876,7 @@ pub mod localized {
 
 pub mod menu_theme {
     pub fn set_wanted(_dark: Option<bool>) {}
+    pub fn follow(_hwnd: isize) {}
 }
 
 pub mod mft {}
