@@ -974,7 +974,7 @@ impl StartView {
     // ------------------------------------------------------------------ the search
 
     fn on_query_changed(&mut self, cx: &mut Context<Self>) {
-        let q = self.input.read(cx).value().to_string();
+        let q = self.input.read(cx).search_text().to_string();
         if q == self.query {
             return;
         }

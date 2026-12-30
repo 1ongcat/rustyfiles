@@ -3648,7 +3648,7 @@ impl Workspace {
         let filter_typed = |slot: usize| move |this: &mut Self, input: &Entity<InputState>, ev: &InputEvent, window: &mut Window, cx: &mut Context<Self>| match ev {
             InputEvent::Change | InputEvent::Composing => {
                 this.filter_arrow_used = false;
-                let q = input.read(cx).value().to_string();
+                let q = input.read(cx).search_text().to_string();
                 if let Some(tab) = this.filter_pane(slot, cx) {
                     // (the strip emptied because the tab's text is the search box's: that text stays)
                     if !q.is_empty() || tab.read(cx).query_by_filter {
@@ -3711,7 +3711,7 @@ impl Workspace {
             if ev.changes_search() {
                 // typing takes the list away, so its highlight goes with it
                 this.search_hist_sel = None;
-                let q = input.read(cx).value().to_string();
+                let q = input.read(cx).search_text().to_string();
                 if let Some(tab) = this.tabs.get(this.active).map(|t| t.view().clone()) {
                     // (the box emptied because the tab's text is the filter strip's: that text stays)
                     if !q.is_empty() || !tab.read(cx).query_by_filter {
@@ -7476,7 +7476,7 @@ impl Workspace {
                 if !this.search_mode || this.active_tab().entity_id() != tab.entity_id() {
                     return;
                 }
-                let q = this.search.read(cx).value().trim().to_string();
+                let q = this.search.read(cx).search_text().trim().to_string();
                 // (one letter would walk the whole folder for almost every name in it)
                 if q.chars().count() == 1 {
                     return;
