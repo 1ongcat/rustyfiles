@@ -1885,6 +1885,7 @@ pub fn any_main_window(cx: &App) -> bool {
 }
 
 pub(crate) const WIN_E_ARG: &str = "--win-e";
+pub(crate) const NO_SESSION_ARG: &str = "--no-session";
 pub(crate) const WIN_E_PLACE: &str = "shell:MyComputerFolder";
 
 /// Where Win+E opens: the place File Explorer's own "Open File Explorer to" names (`Explorer\Advanced\LaunchTo`).
@@ -2637,6 +2638,8 @@ pub(crate) fn has_browser_window(cx: &App) -> bool {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum WindowStart {
     Default,
+    /// Open Home once without reading or replacing the saved tabs (issue 8143).
+    WithoutSession,
     At(Location),
     RestoreAndAdd(Location),
     /// A window that was open when rustyfiles restarted itself, as it was.
@@ -2647,6 +2650,28 @@ impl From<Option<Location>> for WindowStart {
     fn from(start: Option<Location>) -> Self {
         start.map_or(Self::Default, Self::At)
     }
+}
+
+struct OpeningTabs {
+    start: Option<Location>,
+    extra_tab: Option<Location>,
+    saved: Option<crate::settings::NamedSession>,
+    may_save: bool,
+}
+
+fn opening_tabs(start: WindowStart, prefs: &crate::settings::Settings, named: impl FnOnce() -> Option<crate::settings::NamedSession>) -> OpeningTabs {
+    let (start, extra_tab, saved, restart) = match start {
+        WindowStart::WithoutSession => return OpeningTabs { start: Some(Location::Home), extra_tab: None, saved: None, may_save: false },
+        WindowStart::Default => (None, None, named(), false),
+        WindowStart::At(loc) => (Some(loc), None, None, false),
+        WindowStart::RestoreAndAdd(loc) => (None, Some(loc), named(), false),
+        WindowStart::Saved(w) => (None, None, Some(w.session), true),
+    };
+    // A named session and a single requested place must not replace the saved tabs (issue 7521).
+    let continues = prefs.startup == crate::settings::StartupPref::Continue;
+    let had_saved = !prefs.session_tabs.is_empty();
+    let restored = restart || (start.is_none() && saved.is_none() && (extra_tab.is_some() || (continues && had_saved)));
+    OpeningTabs { start, extra_tab, saved, may_save: may_save_session(restored, had_saved, continues) }
 }
 
 pub(crate) fn can_restore_win_e_session(prefs: &crate::settings::Settings) -> bool {
@@ -2975,6 +3000,9 @@ fn route_ipc_step(msg: String, cx: &mut App) -> RouteStep {
             crate::properties_view::open(paths, images, cx);
         }
         return RouteStep::Done(true);
+    }
+    if msg.trim() == NO_SESSION_ARG {
+        return RouteStep::Done(crate::open_main_window_in_front_with_start(WindowStart::WithoutSession, None, cx).is_some());
     }
     if msg.trim() == rf_win::jumplist::NEW_WINDOW_ARG {
         let start = untargeted_launch_tab(cx.global::<crate::settings::Settings>());
@@ -4008,30 +4036,8 @@ impl Workspace {
             _perf_badge_poll: perf_badge_poll,
             _subs: { let mut s = subs; s.push(shelf_sub); s },
         };
-        // (tabs to open as they were: a window from before a restart, or a session asked for by name, see `open_named_session`)
-        let mut saved = None;
-        let restart_window = matches!(start, WindowStart::Saved(_));
-        let restore_and_add = matches!(start, WindowStart::RestoreAndAdd(_));
-        let (start, extra_tab) = match start {
-            WindowStart::Default => (None, None),
-            WindowStart::At(loc) => (Some(loc), None),
-            WindowStart::RestoreAndAdd(loc) => (None, Some(loc)),
-            WindowStart::Saved(w) => {
-                saved = Some(w.session);
-                (None, None)
-            }
-        };
-        if start.is_none() && saved.is_none() {
-            saved = PENDING_NAMED.lock().unwrap().take();
-        }
-        // (issue 7521) a named session and a single asked place are not the saved session: neither may write over it
-        let restored_saved = restart_window
-            || (restore_and_add && saved.is_none())
-            || (start.is_none()
-                && saved.is_none()
-                && prefs.startup == crate::settings::StartupPref::Continue
-                && !prefs.session_tabs.is_empty());
-        this.may_save_session = may_save_session(restored_saved, !prefs.session_tabs.is_empty(), prefs.startup == crate::settings::StartupPref::Continue);
+        let OpeningTabs { start, extra_tab, saved, may_save } = opening_tabs(start, &prefs, || PENDING_NAMED.lock().unwrap().take());
+        this.may_save_session = may_save;
         match (start, saved) {
             (Some(loc), _) => {
                 let select = START_SELECT.lock().unwrap().take();
@@ -17918,6 +17924,43 @@ mod launch_tests {
             assert_eq!(super::parse_location(panel), Some(Location::Path(PathBuf::from(panel))));
         }
         assert_eq!(parse_launch(r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}").0, Location::this_pc());
+    }
+
+    #[test]
+    fn no_session_opens_home_and_leaves_the_saved_tabs_alone() {
+        use super::{WindowStart, opening_tabs};
+        use crate::settings::{Settings, StartupPref};
+
+        let mut prefs = Settings::default();
+        prefs.startup = StartupPref::Continue;
+        prefs.session_tabs = vec!["shell:RecycleBinFolder".into()];
+        let once = opening_tabs(WindowStart::WithoutSession, &prefs, || panic!("A pending session must stay available"));
+        assert_eq!(once.start, Some(Location::Home));
+        assert!(once.extra_tab.is_none() && once.saved.is_none() && !once.may_save);
+
+        let next = opening_tabs(WindowStart::Default, &prefs, || None);
+        assert!(next.start.is_none() && next.saved.is_none() && next.may_save);
+        let explicit = opening_tabs(WindowStart::At(Location::Home), &prefs, || None);
+        assert!(!explicit.may_save);
+        prefs.startup = StartupPref::Pages;
+        assert!(!opening_tabs(WindowStart::WithoutSession, &prefs, || None).may_save);
+    }
+
+    #[test]
+    fn a_named_session_stays_separate_from_the_tabs_restored_by_win_e_or_a_restart() {
+        use super::{WindowStart, opening_tabs};
+        let prefs = crate::settings::Settings {
+            startup: crate::settings::StartupPref::Continue,
+            session_tabs: vec![r"C:\Saved".into()],
+            ..Default::default()
+        };
+        let win_e = opening_tabs(WindowStart::RestoreAndAdd(Location::Home), &prefs, || None);
+        assert_eq!(win_e.extra_tab, Some(Location::Home));
+        assert!(win_e.start.is_none() && win_e.saved.is_none() && win_e.may_save);
+        let named = opening_tabs(WindowStart::Default, &prefs, || Some(Default::default()));
+        assert!(named.saved.is_some() && !named.may_save);
+        let restart = opening_tabs(WindowStart::Saved(Default::default()), &prefs, || panic!("Use the window saved at restart"));
+        assert!(restart.saved.is_some() && restart.may_save);
     }
 
     #[test]
