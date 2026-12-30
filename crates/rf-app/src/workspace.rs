@@ -588,14 +588,14 @@ fn show_tab_drag_popup(
                         cx.global_mut::<TabDragPopupHost>().snapped = Some(snap);
                         return (TabDragStep::Noop, hwnd_keep);
                     }
-                    // Dragged away from the target tab bar: remove the temporary tab and bring back the floating pill.
+                    // Dragged away from the target tab bar: remove the temporary tab, whose place stays open while the pointer is over
+                    // that window, and bring back the floating pill (below, `shown` is off).
+                    let left = snap.ws.upgrade().filter(|_| snap.added);
                     revert_snapped_tab(snap, cx);
-                    let mon_scale = rf_win::window::scale_at_screen(c.0, c.1);
-                    let h = cx.global_mut::<TabDragPopupHost>();
-                    h.shown = true;
-                    h.last_cursor = Some(c);
-                    h.last_move = Some(now);
-                    return (TabDragStep::ShowPill(tab_drag_popup_rect(c, h.cursor_offset, h.pill, mon_scale)), 0);
+                    if let Some(ws) = left {
+                        let title = cx.global::<TabDragPopupHost>().title.clone();
+                        ws.update(cx, |ws, _| ws.tab_pulled_out(title));
+                    }
                 }
                 // 2. Floating pill over another RustyFiles window: snap into its tab bar, or highlight its body as a drop target.
                 let mut hovered_ws: Option<WeakEntity<Workspace>> = None;
@@ -638,6 +638,10 @@ fn show_tab_drag_popup(
                                         // Snap in at full size: the new-tab grow-from-28px animation looks choppy while dragging across slots.
                                         ws.tab_anim = None;
                                         let added = ws.tabs.len() > before;
+                                        if added {
+                                            // (in the place held open for it: that one closing beside it showed the tab twice)
+                                            ws.tab_landed();
+                                        }
                                         let tab_ix = if added {
                                             let ix = ws.tabs.len() - 1;
                                             let slot = want_slot.min(ix);
