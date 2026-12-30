@@ -804,6 +804,10 @@ impl KeyLayer {
         }
         if self.shared.alt_on() && !stand_down && !self.given_up {
             let r = self.chord.feed(input);
+            // (a key swallowed under Alt+Shift: Windows must see one between them, or Shift's release changes the keyboard language)
+            if r.mask_alt {
+                self.send_mask(log_only);
+            }
             if let Some(e) = r.effect {
                 if matches!(e, Effect::Open { .. }) {
                     self.seq = self.shared.next_seq();
@@ -1137,6 +1141,23 @@ mod tests {
                 Posted::Chord { effect: Effect::Choose, seq: 1 },
             ]
         );
+    }
+
+    /// The mask key of Alt+Shift+Tab goes in with the swallowed Tab, before Shift comes up: with nothing between Alt+Shift's press and
+    /// release Windows changes the keyboard language. Alt+Shift alone sends nothing, so there it still does (issue 3569).
+    #[test]
+    fn stepping_back_masks_shift_and_a_plain_alt_shift_is_left_to_windows() {
+        let mut r = rig();
+        r.alt_down();
+        r.feed.push_raw(VK_LSHIFT, 0x2A, ALT_DOWN, true);
+        r.feed.push_raw(VK_LSHIFT, 0x2A, ALT_DOWN, false);
+        assert_eq!(r.mask.sent(), 0, "no switcher: the language is Windows' to change");
+        r.feed.push_raw(VK_LSHIFT, 0x2A, ALT_DOWN, true);
+        assert!(r.tab_down());
+        assert_eq!(r.mask.sent(), 1, "with the Tab");
+        r.tab_up();
+        assert!(!r.feed.push_raw(VK_LSHIFT, 0x2A, ALT_DOWN, false), "Shift's release is never swallowed");
+        assert_eq!(r.mask.sent(), 1);
     }
 
     #[test]
