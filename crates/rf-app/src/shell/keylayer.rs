@@ -114,7 +114,7 @@ fn backup_chords(shell: bool, search: bool, control_centre: bool, notifications:
     if !shell {
         return Vec::new();
     }
-    let mut v = vec![(m::VK_E, Combo::Explorer), (m::VK_D, Combo::Desktop), (m::VK_R, Combo::Run), (m::VK_I, Combo::Settings), (m::VK_X, Combo::SystemMenu), (m::VK_TAB, Combo::TaskView)];
+    let mut v = vec![(m::VK_E, Combo::Explorer), (m::VK_D, Combo::Desktop), (m::VK_R, Combo::Run), (m::VK_I, Combo::Settings), (m::VK_X, Combo::SystemMenu), (m::VK_TAB, Combo::TaskView), (m::VK_SPACE, Combo::NextLayout)];
     v.extend(search.then_some((m::VK_S, Combo::Search)));
     v.extend(control_centre.then_some((m::VK_A, Combo::ControlCentre)));
     v.extend(notifications.then_some((m::VK_N, Combo::Notifications)));
@@ -1719,7 +1719,7 @@ mod tests {
         assert!(backup_chords(false, true, true, true, true).is_empty(), "beside Explorer they are Explorer's");
         let has = |v: &[(u32, Combo)], c| v.iter().any(|x| x.1 == c);
         let some = backup_chords(true, false, true, false, false);
-        assert!(has(&some, Combo::ControlCentre) && has(&some, Combo::Explorer));
+        assert!(has(&some, Combo::ControlCentre) && has(&some, Combo::Explorer) && has(&some, Combo::NextLayout));
         assert!(!has(&some, Combo::Notifications) && !has(&some, Combo::Search) && !has(&some, Combo::App(0)));
         let all = backup_chords(true, true, true, true, true);
         assert!(all.contains(&(0x31, Combo::App(0))) && all.contains(&(0x39, Combo::App(8))) && all.contains(&(0x30, Combo::App(9))), "Win+0 is the tenth app");
