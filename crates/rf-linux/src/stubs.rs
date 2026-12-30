@@ -212,6 +212,9 @@ pub mod ctxmenu {
         pub deferred: Option<u8>,
     }
 
+    pub const MENU_NEW_FOLDER: u32 = 5;
+    pub const MENU_NEW_TEXT: u32 = 6;
+
     #[derive(Clone)]
     pub struct ExtraItem {
         pub id: u32,

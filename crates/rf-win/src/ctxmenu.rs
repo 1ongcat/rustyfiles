@@ -57,6 +57,10 @@ pub struct ExtraItem {
     pub enabled: bool,
 }
 
+/// Folder background commands that Windows also offers under New (issue 7936).
+pub const MENU_NEW_FOLDER: u32 = 5;
+pub const MENU_NEW_TEXT: u32 = 6;
+
 /// A row of a submenu of our own ([`ExtraSub`]).
 #[derive(Debug, Clone)]
 pub enum SubRow {
@@ -1595,7 +1599,8 @@ fn run_menu(
         if let Some(hide) = hidden {
             remove_hidden_labels(hmenu, hide);
         }
-        insert_extras(hmenu, extra);
+        let has_new = items.is_empty() && place == Place::Other && !extra.is_empty() && has_new_submenu(hmenu, |offset| verb_of(cm, offset));
+        insert_extras(hmenu, extra, has_new);
         insert_subs(hmenu, subs);
         // inalterm chosen as rustyfiles' terminal: Windows Terminal's own "Open in Terminal" goes, our row (named inalterm) stays
         // (user, 2026-12-23: "the old context menu should not show Terminal when inalterm is the default, inalterm instead")
@@ -1691,6 +1696,25 @@ fn remove_hidden_labels(hmenu: windows::Win32::UI::WindowsAndMessaging::HMENU, h
     }
 }
 
+/// Windows fills New only when it opens. Its verb is already available, whatever the menu language (issue 7936).
+fn has_new_submenu(hmenu: HMENU, verb: impl Fn(usize) -> String) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetMenuItemCount, GetMenuItemInfoW, MENUITEMINFOW, MFS_DISABLED, MIIM_ID, MIIM_STATE, MIIM_SUBMENU};
+    // SAFETY: the live menu belongs to this thread. Only the id, state and submenu handle are requested.
+    let n = unsafe { GetMenuItemCount(Some(hmenu)) };
+    (0..n).any(|i| {
+        let mut row = MENUITEMINFOW {
+            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_ID | MIIM_STATE | MIIM_SUBMENU,
+            ..Default::default()
+        };
+        unsafe { GetMenuItemInfoW(hmenu, i as u32, true, &mut row) }.is_ok()
+            && !row.hSubMenu.is_invalid()
+            && !row.fState.contains(MFS_DISABLED)
+            && (1..=0x7FFF).contains(&row.wID)
+            && verb((row.wID - 1) as usize).eq_ignore_ascii_case("New")
+    })
+}
+
 /// The words of every row of a menu, as [`plain_label`] gives them.
 fn labels_of(hmenu: windows::Win32::UI::WindowsAndMessaging::HMENU) -> Vec<String> {
     use windows::Win32::UI::WindowsAndMessaging::{GetMenuItemCount, GetMenuStringW, MF_BYPOSITION};
@@ -1706,8 +1730,11 @@ fn labels_of(hmenu: windows::Win32::UI::WindowsAndMessaging::HMENU) -> Vec<Strin
 }
 
 /// Puts our own entries into Windows' menu (see [`extras_place`] for where), less those it already has (see [`extras_not_in`]).
-fn insert_extras(hmenu: windows::Win32::UI::WindowsAndMessaging::HMENU, extra: &[ExtraItem]) {
-    let extra = extras_not_in(extra, &labels_of(hmenu));
+fn insert_extras(hmenu: HMENU, extra: &[ExtraItem], has_new: bool) {
+    let mut extra = extras_not_in(extra, &labels_of(hmenu));
+    if has_new {
+        extra.retain(|it| !matches!(it.id, MENU_NEW_FOLDER | MENU_NEW_TEXT));
+    }
     if extra.is_empty() {
         return;
     }
@@ -1993,6 +2020,48 @@ mod tests {
 
     use super::{ExtraItem, extras_not_in, plain_label};
 
+    #[test]
+    fn the_classic_menu_keeps_our_new_rows_only_without_a_usable_new_submenu() {
+        use windows::Win32::UI::WindowsAndMessaging::{InsertMenuItemW, MENUITEMINFOW, MFS_DISABLED, MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU};
+        use windows::core::PWSTR;
+
+        let row = |id, label: &str| ExtraItem { id, label: label.into(), enabled: true };
+        let ours = [row(MENU_NEW_FOLDER, "Yeni klasör\tCtrl+Shift+N"), row(MENU_NEW_TEXT, "Yeni metin belgesi"), row(3, "Yolu kopyala")];
+        for (verb, submenu, enabled, keep) in [("NeW", true, true, false), ("Other", true, true, true), ("New", false, true, true), ("New", true, false, true)] {
+            // SAFETY: the menu owns the submenu. The label lives until both are destroyed.
+            unsafe {
+                let menu = CreatePopupMenu().unwrap();
+                let mut label = wide("新建(&W)");
+                let mut item = MENUITEMINFOW {
+                    cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                    fMask: MIIM_ID | MIIM_STATE | MIIM_STRING | MIIM_SUBMENU,
+                    dwTypeData: PWSTR(label.as_mut_ptr()),
+                    wID: 18,
+                    ..Default::default()
+                };
+                if submenu {
+                    item.hSubMenu = CreatePopupMenu().unwrap();
+                    // The placeholder Windows puts there until the submenu opens.
+                    InsertMenuW(item.hSubMenu, 0, MF_BYPOSITION | MF_STRING, 21, PCWSTR(label.as_ptr())).unwrap();
+                }
+                if !enabled {
+                    item.fState = MFS_DISABLED;
+                }
+                InsertMenuItemW(menu, 0, true, &item).unwrap();
+                let has_new = has_new_submenu(menu, |offset| {
+                    assert_eq!(offset, 17);
+                    verb.into()
+                });
+                insert_extras(menu, &ours, has_new);
+                let labels = labels_of(menu);
+                DestroyMenu(menu).unwrap();
+                assert_eq!(labels.contains(&plain_label(&ours[0].label)), keep);
+                assert_eq!(labels.contains(&plain_label(&ours[1].label)), keep);
+                assert!(labels.contains(&plain_label(&ours[2].label)));
+            }
+        }
+    }
+
     /// Issue 446: Windows Terminal's "Open in &Terminal" is already in the menu, so ours ("Open in terminal") is not added again;
     /// the other rows are.
     #[test]
@@ -2109,7 +2178,7 @@ mod tests {
                 InsertMenuW(hmenu, i as u32, f, i + 1, PCWSTR(w.as_ptr())).unwrap();
             }
             let extra = [ExtraItem { id: 1, label: "Copy path".into(), enabled: true }, ExtraItem { id: 2, label: "Tag...".into(), enabled: true }];
-            insert_extras(hmenu, &extra);
+            insert_extras(hmenu, &extra, false);
             assert_eq!(rows(hmenu), ["Install", "Repair", "Uninstall", "-", "Copy path", "Tag...", "-", "Open with", "-", "Properties"]);
             // the desktop's own submenus: above all of it, and not a second one of a name that is there already
             let row = |id, label: &str, mark| SubRow::Item { id, label: label.into(), enabled: true, mark };
