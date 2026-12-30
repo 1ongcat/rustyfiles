@@ -1296,7 +1296,7 @@
     {
       "id": "rustyviewer",
       "name": "rustyviewer",
-      "version": "0.2.3",
+      "version": "0.2.4",
       "license": "MIT",
       "source": "https://github.com/imczars-exe/rustyviewer",
       "by": "community",
@@ -1304,12 +1304,12 @@
       "experimental": true,
       "files": {
         "x64": {
-          "url": "https://github.com/imczars-exe/rustyviewer/releases/download/v0.2.3/rustyviewer-0.2.3-x64.zip",
-          "sha256": "3791a526d53872008e5e487891c4fa93ddaa7aff81dd4d5a0727e9431962522a",
-          "size": 312259
+          "url": "https://github.com/imczars-exe/rustyviewer/releases/download/v0.2.4/rustyviewer-0.2.4-x64.zip",
+          "sha256": "f1cc441d27d134b4e7d147db828e5bddc644d366eb91a69f04f69dcd10be8daf",
+          "size": 312675
         }
       },
-      "icon": "https://raw.githubusercontent.com/imczars-exe/rustyviewer/v0.2.3/assets/icono.png",
+      "icon": "https://raw.githubusercontent.com/imczars-exe/rustyviewer/v0.2.4/assets/icono.png",
       "summary": "A small, fast photo and video viewer",
       "description": "Opens JPG, PNG, GIF, WebP, BMP, MP4, MKV, MOV, AVI and WebM with the codecs in Windows and follows the live appearance. Crops a photo and saves the copy where you choose. Moves a file to the Recycle Bin when you press Delete and confirm. No network requests, no settings, no registry changes. 10-bit H.264 and MKV with AC3 audio do not open.",
       "usage": "Open it to browse your Pictures folder, or drop a file on the window. Removing it leaves nothing behind.",
