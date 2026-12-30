@@ -519,7 +519,7 @@ fn zone_now(mon: MonId, cx: &App) -> Option<Zone> {
 /// next turn. It does not make the dock near by itself any more: a pointer that only crosses the thin dock is on the island for a
 /// moment too, and the dock grew for it (`rf_win::dock::thin::Intent`: it has to come to rest, or press).
 pub fn pointer_on_island(mon: MonId, cx: &mut App) {
-    if !ENABLED.load(Ordering::Relaxed) || window_titles() || host::is_fullscreen_on(mon, cx) {
+    if !ENABLED.load(Ordering::Relaxed) || window_titles() || host::dock_away_on(mon, cx) {
         return;
     }
     let Some(h) = me(cx) else { return };
@@ -642,18 +642,18 @@ fn apply_maximized(seen: Vec<(MonId, bool, bool, bool)>, cx: &mut App) -> bool {
 }
 
 /// Whether one monitor's dock needs the 60 ms cursor/popup poller: its model allows hover growth, task-button titles are off, and
-/// no full-screen window covers that monitor.
-fn should_poll(model: &Model, titles: bool, fullscreen: bool) -> bool {
-    model.needs_polling() && !titles && !fullscreen
+/// the dock is not away (hidden by auto-hide or covered by a full-screen window).
+fn should_poll(model: &Model, titles: bool, away: bool) -> bool {
+    model.needs_polling() && !titles && !away
 }
 
 /// The cursor is looked at while, and only while, a dock can grow on hover: a window stands on its band (`Model::needs_polling`),
-/// task-button titles are off, and the monitor is not covered by a full-screen window.
+/// task-button titles are off, and the dock is visible on that monitor (neither tucked by auto-hide nor hidden for full-screen).
 pub(super) fn sync_poller(cx: &mut App) {
     let titles = window_titles();
     let wanted = cx
         .try_global::<ThinHost>()
-        .is_some_and(|h| h.mons.iter().any(|m| should_poll(&m.model, titles, host::is_fullscreen_on(m.mon, cx))));
+        .is_some_and(|h| h.mons.iter().any(|m| should_poll(&m.model, titles, host::dock_away_on(m.mon, cx))));
     let Some(h) = me(cx) else { return };
     if !wanted {
         h.poller = None;
@@ -684,8 +684,12 @@ fn poll(cx: &mut App) -> Option<u64> {
     let pointer = zoomwatch::pointer().map(|(x, y, down)| { let (lx, ly) = host::logical_point((x, y), host::dock_edge(cx)); (lx, ly, down) });
     let open = open_anything(cx);
     let active = host::active(cx);
+    let away: Vec<MonId> = cx
+        .try_global::<ThinHost>()
+        .map(|h| h.mons.iter().map(|m| m.mon).filter(|&id| host::dock_away_on(id, cx)).collect())
+        .unwrap_or_default();
     let h = me(cx)?;
-    if !h.mons.iter().any(|m| m.model.needs_polling()) {
+    if !h.mons.iter().any(|m| m.model.needs_polling() && !away.contains(&m.mon)) {
         h.poll_alive = false;
         return None;
     }
@@ -694,7 +698,7 @@ fn poll(cx: &mut App) -> Option<u64> {
     let mut waiting = false;
     let mut changed = Vec::new();
     for m in &mut h.mons {
-        if !m.model.needs_polling() {
+        if !m.model.needs_polling() || away.contains(&m.mon) {
             continue;
         }
         // (no zone known: neither near nor away; no cursor position, as on a locked desktop: away)
@@ -1148,9 +1152,9 @@ mod tests {
         m.inputs.maximized = true;
         assert!(should_poll(&m, false, false));
         assert!(!should_poll(&m, true, false), "window titles mode never expands on hover");
-        assert!(!should_poll(&m, false, true), "a full-screen window covers this monitor");
-        // secondary monitor remains pollable while another monitor is full-screen
-        assert!([true, false].into_iter().any(|fs| should_poll(&m, false, fs)));
+        assert!(!should_poll(&m, false, true), "a full-screen window or auto-hide keeps this dock away");
+        // secondary monitor remains pollable while another monitor is away (full-screen or tucked)
+        assert!([true, false].into_iter().any(|away| should_poll(&m, false, away)));
         m.inputs.keep_thin_on_hover = true;
         assert!(!should_poll(&m, false, false), "keep_thin_on_hover / middle_low never expands");
     }

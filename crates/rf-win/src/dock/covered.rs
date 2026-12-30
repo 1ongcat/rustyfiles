@@ -27,29 +27,37 @@ fn is_desktop_class(class: &str) -> bool {
     matches!(class, "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
 }
 
-struct Walk<'a> {
-    areas: &'a [Rect],
+struct WalkMany<'a> {
+    groups: &'a [&'a [Rect]],
     own_pid: u32,
-    found: bool,
+    found: Vec<bool>,
+    remaining: usize,
 }
 
 /// Whether a window of another program lies over one of `areas` (screen device px: the dock's islands).
 pub fn window_over(areas: &[Rect]) -> bool {
-    if areas.is_empty() {
-        return false;
+    windows_over(&[areas])[0]
+}
+
+/// Whether a window of another program lies over each group of rectangles in a single `EnumWindows` pass.
+pub fn windows_over(groups: &[&[Rect]]) -> Vec<bool> {
+    let found = vec![false; groups.len()];
+    let remaining = groups.iter().filter(|g| !g.is_empty()).count();
+    if remaining == 0 {
+        return found;
     }
-    let mut walk = Walk { areas, own_pid: std::process::id(), found: false };
+    let mut walk = WalkMany { groups, own_pid: std::process::id(), found, remaining };
     // SAFETY: `walk` lives on this stack frame through EnumWindows, which calls back on this thread only.
     unsafe {
-        let _ = EnumWindows(Some(each), LPARAM(&mut walk as *mut Walk<'_> as isize));
+        let _ = EnumWindows(Some(each_many), LPARAM(&mut walk as *mut WalkMany<'_> as isize));
     }
     walk.found
 }
 
-unsafe extern "system" fn each(h: HWND, lparam: LPARAM) -> BOOL {
-    // SAFETY: lparam is the address of the `Walk` of `window_over`, alive during EnumWindows; the calls only read.
+unsafe extern "system" fn each_many(h: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: lparam is the address of the `WalkMany` of `windows_over`, alive during EnumWindows; the calls only read.
     unsafe {
-        let walk = &mut *(lparam.0 as *mut Walk<'_>);
+        let walk = &mut *(lparam.0 as *mut WalkMany<'_>);
         if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
             return BOOL(1);
         }
@@ -77,9 +85,14 @@ unsafe extern "system" fn each(h: HWND, lparam: LPARAM) -> BOOL {
             return BOOL(1);
         }
         let frame = Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
-        if walk.areas.iter().any(|a| meets(frame, *a)) {
-            walk.found = true;
-            // (stops the walk)
+        for (i, areas) in walk.groups.iter().enumerate() {
+            if !walk.found[i] && areas.iter().any(|a| meets(frame, *a)) {
+                walk.found[i] = true;
+                walk.remaining -= 1;
+            }
+        }
+        // (stops the walk once every group has a covering window)
+        if walk.remaining == 0 {
             return BOOL(0);
         }
         BOOL(1)
@@ -97,5 +110,11 @@ mod tests {
         assert!(!meets(Rect { left: 100, top: 100, right: 900, bottom: 1380 }, dock), "a window ending at its top edge");
         assert!(!meets(Rect { left: 2560, top: 1300, right: 3000, bottom: 1440 }, dock), "a window on the next monitor");
         assert!(is_desktop_class("WorkerW") && !is_desktop_class("Chrome_WidgetWin_1"));
+    }
+
+    #[test]
+    fn windows_over_returns_false_for_empty_groups() {
+        assert_eq!(windows_over(&[]), Vec::<bool>::new());
+        assert_eq!(windows_over(&[&[], &[]]), vec![false, false]);
     }
 }

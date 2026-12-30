@@ -529,6 +529,8 @@ struct Dock {
     slide_each: Vec<(isize, f32)>,
     /// Auto-hide: since when the pointer has been at the screen's edge without leaving it (`Settings::dock_reveal_delay`).
     edge_since: Option<Instant>,
+    /// Auto-hide (for windows): cached result of the last `covered` walk and when it was taken.
+    covered_cache: Option<(Instant, bool)>,
     /// Live screen-space glass rect reported by `MiddleIsland` (used by One island to track thin/compact/hover frames).
     live_middle_glass: Option<Rect>,
     /// Live `(dx, dy)` pixel shift applied to `RightIsland` in One island compact mini mode so the whole pill stays centred.
@@ -2555,6 +2557,7 @@ fn open_dock(d: &monitors::Display, cx: &mut App) {
         slide_each: Vec::new(),
         inside_at: None,
         edge_since: None,
+        covered_cache: None,
         live_middle_glass: None,
         right_shift: (0, 0),
         lead_shift: 0,
@@ -2832,6 +2835,9 @@ const PEEK_FOR: Duration = Duration::from_millis(1500);
 const AUTOHIDE_AFTER: Duration = Duration::from_millis(900);
 /// Auto-hide: how often the pointer is looked at (only while the setting is on).
 const AUTOHIDE_EVERY: Duration = Duration::from_millis(80);
+/// Auto-hide (for windows): how often the window list is walked to check whether a window covers the dock.
+/// Pointer edge detection still runs at [`AUTOHIDE_EVERY`].
+const COVERED_EVERY: Duration = Duration::from_millis(320);
 
 /// The key of `monitor`'s screen in `Settings::dock_autohide_shown_on`.
 pub(super) fn screen_key(mon: MonId, cx: &App) -> Option<String> {
@@ -2852,6 +2858,7 @@ fn sync_autohide(cx: &mut App) {
             d.tucked = false;
             d.inside_at = None;
             d.edge_since = None;
+            d.covered_cache = None;
         }
     }
     for id in back {
@@ -2870,6 +2877,7 @@ fn sync_autohide(cx: &mut App) {
                 d.tucked = false;
                 d.inside_at = None;
                 d.edge_since = None;
+                d.covered_cache = None;
             }
         }
         for id in tucked {
@@ -2909,6 +2917,16 @@ fn autohide_decision(tucked: bool, at_edge: bool, near: bool, kept: bool, covere
         return None;
     }
     (now.duration_since(away_since) >= after).then_some(true)
+}
+
+/// Whether [`autohide_decision`] depends on `covered` right now: when the pointer or an open panel already decides the outcome,
+/// walking the window list can be skipped.
+fn autohide_needs_cover(tucked: bool, at_edge: bool, near: bool, kept: bool, away_since: Instant, now: Instant, after: Duration) -> bool {
+    if tucked {
+        !(at_edge || kept)
+    } else {
+        !(near || kept) && now.duration_since(away_since) >= after
+    }
 }
 
 /// Auto-hide's slide (`Settings::dock_autohide_slide`): how long going away takes, how long the spring that brings the dock up runs
@@ -3071,6 +3089,7 @@ fn slide_tuck(mon: MonId, cx: &mut App) {
     // The one bar follows the dock: one that always stands slides with it, another goes as the dock tucks away and stands again as the
     // dock comes up.
     super::band_backdrop::refresh(cx);
+    super::thin::sync_poller(cx);
     // (the minimize targets follow the dock's away state at once, slide or no slide (issue 2759))
     let middle = host_mut(cx).and_then(|h| h.dock_mut(mon)).and_then(|d| d.middle.take());
     if let Some(middle) = middle {
@@ -3216,7 +3235,7 @@ fn autohide_step(cx: &mut App) -> bool {
     let search = if with_search { rf_win::dock::searchmark::open_at() } else { None };
     let after = cx.try_global::<Settings>().map_or(AUTOHIDE_AFTER, |s| Duration::from_millis(u64::from(s.dock_autohide_delay) * 100));
     let reveal_after = Duration::from_millis(cx.try_global::<Settings>().map_or(0, |s| s.dock_reveal_delay as u64 * 10));
-    let looks: Vec<(MonId, rf_win::dock::layout::Rect, i32, bool, bool)> = host
+    let looks: Vec<(MonId, rf_win::dock::layout::Rect, i32, Option<([Rect; 3], usize)>, bool)> = host
         .docks
         .iter()
         .filter(|d| host.prefs.hides_on(d.name.as_deref()))
@@ -3228,35 +3247,36 @@ fn autohide_step(cx: &mut App) -> bool {
             // Only the glass counts, not the whole placement window: the halo margin around the glass
             // is transparent and lets the pointer through, so a window merely touching it must not hide the dock.
             // A dock without geometry counts as not covered: it must not tuck itself, let alone all docks.)
-            let covered = !for_windows
-                || d.geo.as_ref().is_some_and(|g| {
-                    let islands = [g.islands.left, g.islands.middle, g.islands.right];
-                    rf_win::dock::covered::window_over(&islands[g.merged as usize..])
-                });
+            let islands = if for_windows {
+                d.geo.as_ref().map(|g| ([g.islands.left, g.islands.middle, g.islands.right], g.merged as usize))
+            } else {
+                None
+            };
             // (only the dock of the monitor the search is on comes up with it)
             let searching = search.is_some_and(|(x, y)| x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom);
-            (d.id, rect, band_thickness_for(unit, side_unit, host.prefs.position.is_vertical(), false), covered, searching)
+            (d.id, rect, band_thickness_for(unit, side_unit, host.prefs.position.is_vertical(), false), islands, searching)
         })
         .collect();
     // Each dock answers for its own monitor: with hiding only for windows a window over one dock
     // tucks that dock alone and the dock on the next monitor stays up while nothing covers it
-    // (issue 4667). Without that setting every dock already counts as covered above.
+    // (issue 4667). Without that setting every dock already counts as covered below.
     let now = Instant::now();
-    let mut changed = Vec::new();
+    let mut prepared: Vec<(MonId, bool, bool, bool, Instant, Option<([Rect; 3], usize)>, bool)> = Vec::with_capacity(looks.len());
+    let mut to_check: Vec<usize> = Vec::new();
     let Some(h) = host_mut(cx) else { return false };
-    for (id, r, band, covered, searching) in looks {
+    let edge = h.prefs.position;
+    let (lx, ly) = logical_point((x, y), edge);
+    for (id, r, band, islands, searching) in looks {
         let Some(d) = h.docks.iter_mut().find(|d| d.id == id) else { continue };
-        let edge = h.prefs.position;
         let r = layout::edge_axes(r, edge);
-        let (x, y) = logical_point((x, y), edge);
-        let in_x = x >= r.left && x < r.right;
+        let in_x = lx >= r.left && lx < r.right;
         // (the inward coordinate must still be inside this monitor: on stacked monitors a bare
         // `y >= bottom - band` also matches every point of the next monitor below, so the upper
         // dock would think the pointer is at its own edge while the user works underneath it)
-        let in_y = y < r.bottom;
+        let in_y = ly < r.bottom;
         let (at_edge, near, kept) = (
-            in_x && in_y && y >= r.bottom - 2,
-            in_x && in_y && y >= r.bottom - band - 16,
+            in_x && in_y && ly >= r.bottom - 2,
+            in_x && in_y && ly >= r.bottom - band - 16,
             (busy && id == active) || wanting || searching,
         );
         // Only the pointer is made to wait: the Start panel opened by the Windows key (`kept`) still brings the dock up at once.
@@ -3265,7 +3285,38 @@ fn autohide_step(cx: &mut App) -> bool {
         if !d.tucked && (near || kept) {
             d.inside_at = Some(now);
         }
-        match autohide_decision(d.tucked, at_edge, near, kept, covered, *d.inside_at.get_or_insert(now), now, after) {
+        let away_since = *d.inside_at.get_or_insert(now);
+        let needs_cover = for_windows && autohide_needs_cover(d.tucked, at_edge, near, kept, away_since, now, after);
+        let stale = d.covered_cache.is_none_or(|(at, _)| now.duration_since(at) >= COVERED_EVERY);
+        if needs_cover && stale && islands.is_some() {
+            to_check.push(prepared.len());
+        }
+        prepared.push((id, at_edge, near, kept, away_since, islands, needs_cover));
+    }
+    if !to_check.is_empty() {
+        let groups: Vec<&[Rect]> = to_check
+            .iter()
+            .filter_map(|&idx| prepared[idx].5.as_ref().map(|(arr, start)| &arr[*start..]))
+            .collect();
+        let results = rf_win::dock::covered::windows_over(&groups);
+        for (&idx, covered) in to_check.iter().zip(results) {
+            let id = prepared[idx].0;
+            if let Some(d) = h.docks.iter_mut().find(|d| d.id == id) {
+                d.covered_cache = Some((now, covered));
+            }
+        }
+    }
+    let mut changed = Vec::new();
+    for (id, at_edge, near, kept, away_since, islands, needs_cover) in prepared {
+        let Some(d) = h.docks.iter_mut().find(|d| d.id == id) else { continue };
+        let covered = if !for_windows || !needs_cover {
+            true
+        } else if islands.is_none() {
+            false
+        } else {
+            d.covered_cache.is_some_and(|(_, c)| c)
+        };
+        match autohide_decision(d.tucked, at_edge, near, kept, covered, away_since, now, after) {
             Some(down) => {
                 d.tucked = down;
                 d.inside_at = Some(now);
@@ -4188,6 +4239,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         slide_each: Vec::new(),
         inside_at: None,
         edge_since: None,
+        covered_cache: None,
         live_middle_glass: None,
         right_shift: (0, 0),
         lead_shift: 0,
@@ -4942,6 +4994,28 @@ mod tests {
         p.shown_on = vec!["main".into()];
         assert!(!p.hides_on(None), "the main screen's dock stays shown");
         assert!(p.hides_on(Some("other")), "the other screens still hide theirs");
+    }
+
+    #[test]
+    fn auto_hide_skips_window_cover_walk_when_outcome_does_not_depend_on_it() {
+        use super::{AUTOHIDE_AFTER, autohide_decision, autohide_needs_cover};
+        use std::time::Instant;
+        let t0 = Instant::now();
+        for tucked in [false, true] {
+            for at_edge in [false, true] {
+                for near in [false, true] {
+                    for kept in [false, true] {
+                        for dt in [Duration::ZERO, AUTOHIDE_AFTER / 2, AUTOHIDE_AFTER] {
+                            let now = t0 + dt;
+                            let needs = autohide_needs_cover(tucked, at_edge, near, kept, t0, now, AUTOHIDE_AFTER);
+                            let when_true = autohide_decision(tucked, at_edge, near, kept, true, t0, now, AUTOHIDE_AFTER);
+                            let when_false = autohide_decision(tucked, at_edge, near, kept, false, t0, now, AUTOHIDE_AFTER);
+                            assert_eq!(needs, when_true != when_false, "tucked={tucked} at_edge={at_edge} near={near} kept={kept} dt={dt:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
