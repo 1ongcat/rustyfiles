@@ -392,6 +392,24 @@
       }
     },
     {
+      "id": "finder-sea-glass",
+      "name": "Finder Sea Glass",
+      "author": "tomwang-ai",
+      "by": "community",
+      "version": "1.0.0",
+      "appearance": "light",
+      "description": "Mist green and teal in light mode, deep sea greens in dark mode, with matching folder and document icons.",
+      "colors": [
+        "#E5F1EE",
+        "#FCFEFD",
+        "#006E68"
+      ],
+      "file": {
+        "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/zed/finder-sea-glass/finder-sea-glass.zip",
+        "sha256": "d3ca524c788424f69a1259378f557e267d1023105a74a4d6b95fa071b85b54a6"
+      }
+    },
+    {
       "id": "0-protan-prism-theme--0-protan-prism",
       "name": "0 Protan Prism",
       "author": "Brian Ortega",
