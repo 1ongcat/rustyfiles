@@ -1310,15 +1310,15 @@
         }
       },
       "icon": "https://raw.githubusercontent.com/imczars-exe/rustyviewer/v0.2.3/assets/icono.png",
-      "summary": "Open photos up to 4× faster than Windows Photos",
+      "summary": "A small, fast photo and video viewer",
       "description": "Opens JPG, PNG, GIF, WebP, BMP, MP4, MKV, MOV, AVI and WebM with the codecs in Windows and follows the live appearance. Crops a photo and saves the copy where you choose. Moves a file to the Recycle Bin when you press Delete and confirm. No network requests, no settings, no registry changes. 10-bit H.264 and MKV with AC3 audio do not open.",
       "usage": "Open it to browse your Pictures folder, or drop a file on the window. Removing it leaves nothing behind.",
       "locales": {
         "es-419": {
-          "summary": "Abre fotos hasta 4 veces más rápido que Fotos de Windows"
+          "summary": "Visor de fotos y videos pequeño y rápido"
         },
         "es-ES": {
-          "summary": "Abre fotos hasta 4 veces más rápido que Fotos de Windows"
+          "summary": "Visor de fotos y vídeos pequeño y rápido"
         }
       }
     },
