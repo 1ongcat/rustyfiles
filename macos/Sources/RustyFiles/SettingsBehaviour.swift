@@ -417,7 +417,7 @@ enum Sessions {
 
     /// A place in a tab's history: not looked up on the disk, which many of them on a slow share would hold up the
     /// start for. One that is gone says so when it is gone back to.
-    static func past(_ s: String) -> URL? { s.hasPrefix("rustyfiles:") ? URL(string: s) : URL(fileURLWithPath: s, isDirectory: true) }
+    nonisolated static func past(_ s: String) -> URL? { s.hasPrefix("rustyfiles:") ? URL(string: s) : URL(fileURLWithPath: s, isDirectory: true) }
 
     static func string(_ u: URL) -> String { u.isFileURL ? u.path : u.absoluteString }
 }
