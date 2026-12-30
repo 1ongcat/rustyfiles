@@ -1274,8 +1274,8 @@
       "files": {
         "x64": {
           "url": "https://github.com/UCursor/toolbx-plus/releases/download/v0.6.0/toolbx-plus-0.6.0-x64.zip",
-          "sha256": "788cdb12a5de04e4c7038cd3bacc456d014f102a129d86c879842784cd553399",
-          "size": 600473
+          "sha256": "c36ac7156395198ffdd75765163cb703092ce74e72b8fe2024b097e67bc66123",
+          "size": 536291
         }
       },
       "uninstall": "--uninstall",
