@@ -3612,18 +3612,8 @@ impl Workspace {
                     None => input.read(cx).value().to_string(),
                 };
                 this.finish_address_edit();
-                if text.trim().to_lowercase().starts_with("shell:") {
-                    // resolve in the background (shell namespace), then navigate
-                    let t = text.trim().to_string();
-                    let work = cx.background_spawn(async move { rf_win::shell::resolve_shell_path(&t) });
-                    cx.spawn_in(window, async move |this, cx| {
-                        if let Some(p) = work.await {
-                            let _ = this.update_in(cx, |ws, window, cx| ws.navigate(Location::Path(p), window, cx));
-                        }
-                    })
-                    .detach();
-                    this.focus_active(window, cx);
-                    cx.notify();
+                if address_cmd::is_shell_name(&text) {
+                    this.enter_shell_name(text.trim().to_string(), window, cx);
                     return;
                 }
                 // a place as always; with the setting on, text that names no place is tried as a program (address_cmd.rs)
