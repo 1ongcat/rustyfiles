@@ -588,14 +588,14 @@ fn show_tab_drag_popup(
                         cx.global_mut::<TabDragPopupHost>().snapped = Some(snap);
                         return (TabDragStep::Noop, hwnd_keep);
                     }
-                    // Dragged away from the target tab bar: remove the temporary tab and bring back the floating pill.
+                    // Dragged away from the target tab bar: remove the temporary tab, whose place stays open while the pointer is over
+                    // that window, and bring back the floating pill (below, `shown` is off).
+                    let left = snap.ws.upgrade().filter(|_| snap.added);
                     revert_snapped_tab(snap, cx);
-                    let mon_scale = rf_win::window::scale_at_screen(c.0, c.1);
-                    let h = cx.global_mut::<TabDragPopupHost>();
-                    h.shown = true;
-                    h.last_cursor = Some(c);
-                    h.last_move = Some(now);
-                    return (TabDragStep::ShowPill(tab_drag_popup_rect(c, h.cursor_offset, h.pill, mon_scale)), 0);
+                    if let Some(ws) = left {
+                        let title = cx.global::<TabDragPopupHost>().title.clone();
+                        ws.update(cx, |ws, _| ws.tab_pulled_out(title));
+                    }
                 }
                 // 2. Floating pill over another RustyFiles window: snap into its tab bar, or highlight its body as a drop target.
                 let mut hovered_ws: Option<WeakEntity<Workspace>> = None;
@@ -638,6 +638,10 @@ fn show_tab_drag_popup(
                                         // Snap in at full size: the new-tab grow-from-28px animation looks choppy while dragging across slots.
                                         ws.tab_anim = None;
                                         let added = ws.tabs.len() > before;
+                                        if added {
+                                            // (in the place held open for it: that one closing beside it showed the tab twice)
+                                            ws.tab_landed();
+                                        }
                                         let tab_ix = if added {
                                             let ix = ws.tabs.len() - 1;
                                             let slot = want_slot.min(ix);
@@ -2974,7 +2978,8 @@ fn route_ipc_step(msg: String, cx: &mut App) -> RouteStep {
     }
     if msg.trim() == rf_win::jumplist::NEW_WINDOW_ARG {
         let start = untargeted_launch_tab(cx.global::<crate::settings::Settings>());
-        return RouteStep::Done(crate::open_main_window_made(Some(start), None, None, cx));
+        // (in front: the taskbar's "New window" is asked while the other windows are minimized or behind another program, issue 8224)
+        return RouteStep::Done(crate::open_main_window_in_front(Some(start), cx).is_some());
     }
     // `rustyfiles --snip` while this one runs and no dock does (issue 2810): no window of ours comes forward for it
     if crate::snip::is_arg(Some(msg.trim())) {
@@ -3612,18 +3617,8 @@ impl Workspace {
                     None => input.read(cx).value().to_string(),
                 };
                 this.finish_address_edit();
-                if text.trim().to_lowercase().starts_with("shell:") {
-                    // resolve in the background (shell namespace), then navigate
-                    let t = text.trim().to_string();
-                    let work = cx.background_spawn(async move { rf_win::shell::resolve_shell_path(&t) });
-                    cx.spawn_in(window, async move |this, cx| {
-                        if let Some(p) = work.await {
-                            let _ = this.update_in(cx, |ws, window, cx| ws.navigate(Location::Path(p), window, cx));
-                        }
-                    })
-                    .detach();
-                    this.focus_active(window, cx);
-                    cx.notify();
+                if address_cmd::is_shell_name(&text) {
+                    this.enter_shell_name(text.trim().to_string(), window, cx);
                     return;
                 }
                 // a place as always; with the setting on, text that names no place is tried as a program (address_cmd.rs)
@@ -3648,7 +3643,7 @@ impl Workspace {
         let filter_typed = |slot: usize| move |this: &mut Self, input: &Entity<InputState>, ev: &InputEvent, window: &mut Window, cx: &mut Context<Self>| match ev {
             InputEvent::Change | InputEvent::Composing => {
                 this.filter_arrow_used = false;
-                let q = input.read(cx).value().to_string();
+                let q = input.read(cx).search_text().to_string();
                 if let Some(tab) = this.filter_pane(slot, cx) {
                     // (the strip emptied because the tab's text is the search box's: that text stays)
                     if !q.is_empty() || tab.read(cx).query_by_filter {
@@ -3711,7 +3706,7 @@ impl Workspace {
             if ev.changes_search() {
                 // typing takes the list away, so its highlight goes with it
                 this.search_hist_sel = None;
-                let q = input.read(cx).value().to_string();
+                let q = input.read(cx).search_text().to_string();
                 if let Some(tab) = this.tabs.get(this.active).map(|t| t.view().clone()) {
                     // (the box emptied because the tab's text is the filter strip's: that text stays)
                     if !q.is_empty() || !tab.read(cx).query_by_filter {
@@ -6431,7 +6426,25 @@ impl Workspace {
         };
         // (the terminal commands are offered only where a terminal can start)
         let terminal = self.active_tab().read(cx).location().path().is_some_and(crate::ctx_menu::can_open_terminal);
+        let past = folders.clone();
         let pal = cx.new(|cx| CommandPalette::new(mode, folders, tabs, terminal, window, cx));
+        // The list opens at once with what is remembered; a folder moved or deleted since leaves it a moment later.
+        if !past.is_empty() {
+            let pal = pal.downgrade();
+            cx.spawn(async move |_, cx| {
+                let gone = cx
+                    .background_spawn(async move {
+                        let gone = crate::folder_history::gone(&past);
+                        crate::folder_history::forget_gone(&gone);
+                        gone
+                    })
+                    .await;
+                if !gone.is_empty() {
+                    let _ = pal.update(cx, |p, cx| p.leave_out(&gone, cx));
+                }
+            })
+            .detach();
+        }
         self._palette_sub = Some(cx.subscribe_in(&pal, window, |this, _, ev: &PaletteEvent, window, cx| {
             this.palette = None;
             this._palette_sub = None;
@@ -7476,7 +7489,7 @@ impl Workspace {
                 if !this.search_mode || this.active_tab().entity_id() != tab.entity_id() {
                     return;
                 }
-                let q = this.search.read(cx).value().trim().to_string();
+                let q = this.search.read(cx).search_text().trim().to_string();
                 // (one letter would walk the whole folder for almost every name in it)
                 if q.chars().count() == 1 {
                     return;
@@ -10690,9 +10703,7 @@ impl Workspace {
                 "extensions" => extra("extensions").then(|| {
                     // (the picture says which: a file with its type while extensions show, a plain one while they do not, issue 443)
                     toggle("cb-extensions", if ext_shown { L::FileType } else { L::File }, t!("Dosya uzantıları"), "", ext_shown, true, look("extensions"), cx, |_, w, cx| {
-                        let v = !cx.global::<crate::settings::Settings>().show_extensions;
-                        crate::settings::update(cx, |s| s.show_extensions = v);
-                        w.refresh();
+                        crate::layout_panel::toggle_extensions(w, cx);
                     })
                     .flex_shrink_0()
                     .into_any_element()
@@ -17025,6 +17036,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &GoHome, window, cx| this.navigate(Location::Home, window, cx)))
             .on_action(cx.listener(|this, _: &Refresh, _, cx| this.with_tab(cx, |v, cx| v.refresh(cx))))
             .on_action(cx.listener(|this, _: &ToggleHidden, _, cx| this.with_tab(cx, |v, cx| v.toggle_hidden(cx))))
+            .on_action(cx.listener(|_, _: &ToggleFileExtensions, window, cx| crate::layout_panel::toggle_extensions(window, cx)))
+            .on_action(cx.listener(|_, _: &ToggleThumbnails, window, cx| crate::layout_panel::toggle_thumbnails(window, cx)))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| this.open_new_tab(window, cx)))
             .on_action(cx.listener(|this, _: &NewWindow, window, cx| {
                 // New window at the current folder, offset from this one.

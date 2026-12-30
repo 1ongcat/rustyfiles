@@ -610,6 +610,8 @@ pub mod dock {
         pub fn launch_as_admin(_app: &crate::apps::App) -> anyhow::Result<()> {
             anyhow::bail!("not supported on Linux")
         }
+        pub fn can_run_as_admin(_aumid: &str) -> bool { true }
+        pub fn can_run_as_admin_known(_aumid: &str) -> Option<bool> { None }
         pub fn launch_file_as_admin(_path: &Path) -> anyhow::Result<()> {
             anyhow::bail!("not supported on Linux")
         }
@@ -1325,6 +1327,7 @@ pub mod shellfolder {
     }
     pub fn is_namespace_name(_s: &str) -> bool { false }
     pub fn browsable(_s: &str) -> Option<Place> { None }
+    pub fn is_folder(_s: &str) -> bool { false }
     pub fn display_name(_parsing: &str) -> Option<String> { None }
     pub fn parent(_parsing: &str) -> Option<Place> { None }
     pub fn devices() -> Vec<ShellChild> { Vec::new() }
@@ -1353,6 +1356,7 @@ pub mod shellhost {
     pub mod mode {
         use super::ShellMode;
         pub fn detect() -> ShellMode { ShellMode::Explorer }
+        pub fn end_last() -> bool { true }
     }
     pub mod ready {
         pub const VAR: &str = "RUSTYFILES_SHELL_READY_EVENT";

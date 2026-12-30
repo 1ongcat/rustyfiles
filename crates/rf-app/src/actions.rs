@@ -50,6 +50,8 @@ gpui::actions!(
         FocusAddress,
         FocusSearch,
         ToggleHidden,
+        ToggleFileExtensions,
+        ToggleThumbnails,
         OpenTerminal,
         /// The selected files in the chosen text editor (Settings › Developer tools; Notepad when none), F4 as in Total Commander.
         EditFiles,
