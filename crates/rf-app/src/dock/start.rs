@@ -97,6 +97,8 @@ struct AppMenu {
     location: Option<PathBuf>,
     /// Whether the app can be pinned to the dock (starts true until the background check says otherwise).
     can_pin_dock: bool,
+    /// Whether the app can be started as administrator (starts true, as above; issue 8108).
+    can_admin: bool,
     /// Whether the app is currently pinned on the dock (middle island or left island launchers).
     pinned_dock: bool,
     /// The menu of an app in the open folder (it can be taken out of it).
@@ -178,7 +180,9 @@ impl AppMenu {
         if self.in_folder {
             v.push(AppMenuItem::OutOfFolder);
         }
-        v.push(AppMenuItem::Admin);
+        if self.can_admin {
+            v.push(AppMenuItem::Admin);
+        }
         if self.location.is_some() {
             v.push(AppMenuItem::Location);
         }
@@ -1299,11 +1303,11 @@ impl StartView {
                 Some(Entry::Item(Item { target: Target::App { id: sel, .. }, .. })) if sel.eq_ignore_ascii_case(&id)
             )
             && self.detail.pinned_dock;
-        self.app_menu = Some(AppMenu { app, at, location: None, can_pin_dock: true, pinned_dock, in_folder, file: None });
+        self.app_menu = Some(AppMenu { app, at, location: None, can_pin_dock: true, can_admin: true, pinned_dock, in_folder, file: None });
         cx.spawn(async move |this, cx| {
-            let (loc, (can_pin_dock, pinned_dock)) = cx
+            let (loc, (can_pin_dock, pinned_dock), can_admin) = cx
                 .background_executor()
-                .spawn(async move { (startapps::location(&a), crate::dock::own_pins::start_app_dock_state(&a)) })
+                .spawn(async move { (startapps::location(&a), crate::dock::own_pins::start_app_dock_state(&a), startapps::can_run_as_admin(&a.id)) })
                 .await;
             let _ = this.update(cx, |me, cx| {
                 if let Some(m) = me.app_menu.as_mut()
@@ -1311,6 +1315,7 @@ impl StartView {
                 {
                     m.location = loc;
                     m.can_pin_dock = can_pin_dock;
+                    m.can_admin = can_admin;
                     m.pinned_dock = pinned_dock;
                     cx.notify();
                 }
@@ -2629,7 +2634,7 @@ mod tests {
     }
 
     fn menu(location: Option<&str>) -> AppMenu {
-        AppMenu { app: rf_win::apps::App { name: "Paint".into(), id: "p!App".into() }, at: gpui::point(gpui::px(0.), gpui::px(0.)), location: location.map(Into::into), can_pin_dock: true, pinned_dock: false, in_folder: false, file: None }
+        AppMenu { app: rf_win::apps::App { name: "Paint".into(), id: "p!App".into() }, at: gpui::point(gpui::px(0.), gpui::px(0.)), location: location.map(Into::into), can_pin_dock: true, can_admin: true, pinned_dock: false, in_folder: false, file: None }
     }
 
     /// The field in the island's row shows the word the island's own field shows (a long sentence was cut mid-word in the 220 unit pill:
@@ -2654,6 +2659,9 @@ mod tests {
         let mut unpinnable = menu(None);
         unpinnable.can_pin_dock = false;
         assert_eq!(unpinnable.items(), [AppMenuItem::Pin, AppMenuItem::Admin, AppMenuItem::DesktopShortcut], "an app that cannot be pinned hides PinDock");
+        let mut boxed = menu(None);
+        boxed.can_admin = false;
+        assert_eq!(boxed.items(), [AppMenuItem::Pin, AppMenuItem::PinDock, AppMenuItem::DesktopShortcut], "Calculator cannot run as administrator");
     }
 
     #[test]

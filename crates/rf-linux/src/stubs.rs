@@ -610,6 +610,8 @@ pub mod dock {
         pub fn launch_as_admin(_app: &crate::apps::App) -> anyhow::Result<()> {
             anyhow::bail!("not supported on Linux")
         }
+        pub fn can_run_as_admin(_aumid: &str) -> bool { true }
+        pub fn can_run_as_admin_known(_aumid: &str) -> Option<bool> { None }
         pub fn launch_file_as_admin(_path: &Path) -> anyhow::Result<()> {
             anyhow::bail!("not supported on Linux")
         }
