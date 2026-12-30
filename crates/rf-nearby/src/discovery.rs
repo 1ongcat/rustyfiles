@@ -2,14 +2,26 @@
 //! `<device id>._rustyfiles._udp.local.` and browses for the others. No server, no account. The port is shared with the system's own
 //! responder where there is one (mDNSResponder on macOS, Windows' own on Windows): the library binds 5353 with address reuse.
 
+#[cfg(not(target_os = "macos"))]
 use std::collections::HashMap;
 use std::net::IpAddr;
+#[cfg(not(target_os = "macos"))]
 use std::sync::{Mutex, Weak};
 
+#[cfg(not(target_os = "macos"))]
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 
-use crate::{Inner, LinkKind};
+#[cfg(not(target_os = "macos"))]
+use crate::Inner;
+use crate::LinkKind;
 
+#[cfg(target_os = "macos")]
+#[path = "discovery_mac.rs"]
+mod mac;
+#[cfg(target_os = "macos")]
+pub use mac::Discovery;
+
+#[cfg(not(target_os = "macos"))]
 pub const SERVICE: &str = "_rustyfiles._udp.local.";
 
 /// What a peer's advertisement says.
@@ -28,11 +40,13 @@ pub struct Seen {
     pub link_mbps: u32,
 }
 
+#[cfg(not(target_os = "macos"))]
 pub struct Discovery {
     daemon: ServiceDaemon,
     registered: Mutex<Option<String>>,
 }
 
+#[cfg(not(target_os = "macos"))]
 impl Discovery {
     /// Starts browsing; what is found goes to `inner` (`peer_seen` / `peer_gone`) from a thread of its own.
     pub fn start(inner: Weak<Inner>) -> anyhow::Result<Discovery> {
@@ -83,6 +97,7 @@ impl Discovery {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn listen(rx: mdns_sd::Receiver<ServiceEvent>, inner: Weak<Inner>) -> anyhow::Result<()> {
     std::thread::Builder::new().name("rf-nearby-mdns".into()).spawn(move || {
         while let Ok(event) = rx.recv() {
@@ -128,6 +143,7 @@ pub fn link_text(kind: LinkKind, mbps: u32) -> Option<String> {
     (mbps > 0).then(|| format!("{k}:{mbps}"))
 }
 
+#[cfg(not(target_os = "macos"))]
 fn parse(info: &ServiceInfo) -> Option<Seen> {
     let get = |k: &str| info.get_property_val_str(k).map(str::to_string);
     let id = get("id")?;

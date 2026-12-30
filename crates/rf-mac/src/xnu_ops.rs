@@ -185,6 +185,7 @@ impl VolumeWatcher {
 
 // ---------------------------------------------------------------------------
 // P2-1: Kernel memory pressure monitor (DISPATCH_SOURCE_TYPE_MEMORYPRESSURE)
+//       + VM_PURGEABLE byte cache (aapl_darwin::mem::purgeable_cache)
 // ---------------------------------------------------------------------------
 
 /// Receives macOS kernel memory-pressure transitions: `0` = Normal, `1` = Warn, `2` = Critical.
@@ -213,6 +214,112 @@ impl PressureGuard {
         .ok_or_else(|| FsError::Other { path: String::new(), message: "MemoryPressureMonitor unavailable".into() })?;
         Ok(Arc::new(Self { _inner: inner }))
     }
+}
+
+/// Kernel-reclaimable `VM_PURGEABLE` byte cache wired to `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`.
+#[derive(uniffi::Object)]
+pub struct PurgeableByteCache {
+    inner: aapl_darwin::mem::purgeable_cache::PurgeableCache,
+}
+
+#[uniffi::export]
+impl PurgeableByteCache {
+    #[uniffi::constructor]
+    pub fn new(max_bytes: u64) -> Arc<Self> {
+        let cfg = aapl_darwin::mem::purgeable_cache::PurgeableCacheConfig {
+            max_bytes: max_bytes as usize,
+            ..Default::default()
+        };
+        Arc::new(Self {
+            inner: aapl_darwin::mem::purgeable_cache::PurgeableCache::with_pressure_monitor(cfg),
+        })
+    }
+
+    pub fn store(&self, key: String, data: Vec<u8>) -> bool {
+        self.inner.store_bytes(key, &data).is_ok()
+    }
+
+    pub fn get(&self, key: String) -> Option<Vec<u8>> {
+        self.inner.get_bytes(&key)
+    }
+
+    pub fn remove(&self, key: String) -> bool {
+        self.inner.remove(&key)
+    }
+
+    pub fn clear(&self) -> u64 {
+        self.inner.clear() as u64
+    }
+
+    pub fn demote_cold(&self) -> u64 {
+        self.inner.demote_cold_volatile().unwrap_or(0) as u64
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.inner.total_bytes() as u64
+    }
+
+    pub fn len(&self) -> u64 {
+        self.inner.len() as u64
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    /// Current kernel memory pressure level: `0` = Normal, `1` = Warn, `2` = Critical.
+    pub fn pressure_level(&self) -> u8 {
+        match self.inner.pressure_level() {
+            aapl_darwin::mem::memory_pressure::MemoryPressureLevel::Normal => 0,
+            aapl_darwin::mem::memory_pressure::MemoryPressureLevel::Warning => 1,
+            aapl_darwin::mem::memory_pressure::MemoryPressureLevel::Critical => 2,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P2-2: Apple `libcompression` streaming (LZFSE / LZ4 / ZLIB / LZMA)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum AppleCompression {
+    Lzfse,
+    Lz4,
+    Zlib,
+    Lzma,
+}
+
+impl From<AppleCompression> for aapl_io::storage::compression::CompressionAlgorithm {
+    fn from(a: AppleCompression) -> Self {
+        match a {
+            AppleCompression::Lzfse => Self::Lzfse,
+            AppleCompression::Lz4 => Self::Lz4,
+            AppleCompression::Zlib => Self::Zlib,
+            AppleCompression::Lzma => Self::Lzma,
+        }
+    }
+}
+
+/// Compresses `src` into `dst` using Apple's system `libcompression` streaming API.
+#[uniffi::export]
+pub fn compress_file_native(src: String, dst: String, algorithm: AppleCompression) -> Result<u64, FsError> {
+    let sp = Path::new(&src);
+    let dp = Path::new(&dst);
+    let mut reader = std::fs::File::open(sp).map_err(|e| FsError::from_io(sp, e))?;
+    let mut writer = std::fs::File::create(dp).map_err(|e| FsError::from_io(dp, e))?;
+    aapl_io::storage::compression::compress_stream(&mut reader, &mut writer, algorithm.into())
+        .map_err(|e| FsError::from_io(dp, e))
+}
+
+/// Decompresses `src` into `dst` using Apple's system `libcompression` streaming API.
+#[uniffi::export]
+pub fn decompress_file_native(src: String, dst: String, algorithm: AppleCompression) -> Result<u64, FsError> {
+    let sp = Path::new(&src);
+    let dp = Path::new(&dst);
+    let mut reader = std::fs::File::open(sp).map_err(|e| FsError::from_io(sp, e))?;
+    let mut writer = std::fs::File::create(dp).map_err(|e| FsError::from_io(dp, e))?;
+    aapl_io::storage::compression::decompress_stream(&mut reader, &mut writer, algorithm.into())
+        .map_err(|e| FsError::from_io(dp, e))
 }
 
 // ---------------------------------------------------------------------------
@@ -459,6 +566,32 @@ mod tests {
         assert!(remove_xattr_named(f.display().to_string(), "user.rf.note".into()).unwrap());
         assert_eq!(get_xattr_utf8(f.display().to_string(), "user.rf.note".into()), None);
 
+        let _ = remove_path_slim(d.display().to_string());
+    }
+
+    #[test]
+    fn purgeable_cache_and_libcompression_stream_round_trip() {
+        let cache = PurgeableByteCache::new(1024 * 1024);
+        assert!(cache.store("thumb:1".into(), vec![42u8; 4096]));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.get("thumb:1".into()).unwrap().len(), 4096);
+        let _ = cache.demote_cold();
+        assert_eq!(cache.clear(), 1);
+        assert!(cache.is_empty());
+
+        let d = scratch("libcomp");
+        let src = d.join("in.txt");
+        let raw: Vec<u8> = b"rustyfiles libcompression streaming test\n".repeat(256);
+        std::fs::write(&src, &raw).unwrap();
+        for algo in [AppleCompression::Lzfse, AppleCompression::Lz4] {
+            let enc = d.join(format!("out.{algo:?}"));
+            let dec = d.join(format!("dec.{algo:?}"));
+            let written = compress_file_native(src.display().to_string(), enc.display().to_string(), algo).unwrap();
+            assert!(written > 0 && (written as usize) < raw.len());
+            let restored = decompress_file_native(enc.display().to_string(), dec.display().to_string(), algo).unwrap();
+            assert_eq!(restored as usize, raw.len());
+            assert_eq!(std::fs::read(&dec).unwrap(), raw);
+        }
         let _ = remove_path_slim(d.display().to_string());
     }
 }
