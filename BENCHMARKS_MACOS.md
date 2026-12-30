@@ -1,0 +1,93 @@
+# `rustyfiles` macOS (`crates/rf-mac`) — `hyperfine` Baseline
+
+起跑線基準數據（**未修改任何 `forks/rustyfiles` 原始碼前**），供後續 XNU / Darwin 原生化改造（`getattrlistbulk` 統一引擎、`clonefile` / `renamex_np`、`searchfs` / `MDQuery` 等）前後對比。
+
+## 測試環境與方式
+
+- **日期**：2026-12-30
+- **Commit**：`de8dbd7d` (`main`, upstream `rustyfiles 1.3.6-beta.1` / `rf-mac 0.8.9`)
+- **硬體**：Apple M4 Max / 48 GiB RAM（`/` APFS、`/Volumes/XG6` APFS）
+- **系統**：macOS 27.3 (`26C62`)
+- **工具鏈**：`rustc 1.100.1`、`Apple Swift 6.4.4`、`hyperfine 2.0.0`
+- **量測 harness**：獨立 Swift CLI（`swiftc -O` 直連 `target/mac/release/librf_mac.a` + `Generated/RustCore.swift`，量測真實 **Swift ↔ UniFFI ↔ Rust** 邊界）
+- **模式**：`hyperfine -N`（直接 spawn，含 PMU `cpu_cycles` / `instructions` / `ipc` 與 `energy`）
+
+## Fixtures
+
+| Fixture | 規格 |
+| :--- | :--- |
+| `$FIX/flat_1k` | 1,000 個平面空檔（`.txt/.jpg/.pdf/.swift/.mov`） |
+| `$FIX/flat_10k` | 10,000 個平面空檔 |
+| `$FIX/flat_100k` | 100,000 個平面空檔（對應 `SpeedTest.swift`） |
+| `$FIX/tree_2k` | 40 目錄 × 50 檔 = 2,000 檔（`.rs/.md/.txt`，每檔 256 B） |
+| `/Volumes/XG6/handmade/tools` | 真實工具原始碼目錄 |
+| `/Volumes/XG6/handmade` | 真實 monorepo 根目錄（含 `forks/`、`target/`） |
+
+---
+
+## 1. 平面目錄列舉（`Folder::open` vs Foundation）
+
+*(warmup 2 / runs 10；100k 為 warmup 1 / runs 5)*
+
+| 指令 | Wall Time (mean ± σ) | Min … Max (ms) | Sys (ms) | Peak RSS (MiB) | Cycles (M) | Insts (M) | IPC | Energy (mJ) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `folder-open $FIX/flat_1k` | **`6.95 ± 0.85 ms`** | `6.1 … 9.0` | `17.4` | `6.9` | `76.5` | `90.0` | `1.22` | `32.6` |
+| `foundation-list $FIX/flat_1k` | `32.44 ± 1.96 ms` | `30.8 … 37.8` | `2.8` | `12.7` | `127.8` | `558.8` | `4.38` | `177.5` |
+| `folder-open $FIX/flat_10k` | **`24.24 ± 0.88 ms`** | `23.3 … 26.4` | **`188.5`** | `10.3` | `800.1` | `496.3` | **`0.62`** | `251.4` |
+| `foundation-list $FIX/flat_10k` | `245.52 ± 2.15 ms` | `243.1 … 250.0` | `13.2` | `20.3` | `1040.3` | `4854.3` | `4.67` | `1654.3` |
+| `folder-open $FIX/flat_100k` | **`179.17 ± 1.77 ms`** | `177.6 … 182.0` | **`1803.5`** | `36.0` | `7254.4` | `4911.9` | **`0.68`** | `2228.8` |
+| `foundation-list $FIX/flat_100k` | `2412.43 ± 22.10 ms` | `2383.1 … 2445.3` | `110.1` | `96.1` | `10230.6` | `49448.9` | `4.83` | `16402.0` |
+
+> **瓶頸訊號**：`folder-open` 雖比 Foundation 快 **13.5×**，但在 10k/100k 檔案時 **`sys` 總 CPU 時間暴衝到 `1,803.5 ms`、`IPC` 掉到 `0.62–0.68`**——典型 `rayon` 多執行緒逐檔 `lstat` syscall storm。換成單趟 `getattrlistbulk(2)` 預期改善最明顯。
+
+---
+
+## 2. 巢狀目錄樹 `$FIX/tree_2k`（2,000 檔）
+
+*(warmup 2 / runs 10)*
+
+| 指令 | Wall Time (mean ± σ) | Min … Max (ms) | Sys (ms) | Peak RSS (MiB) | Cycles (M) | Insts (M) | IPC | Energy (mJ) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `folder-size $FIX/tree_2k 0` *(logical)* | `6.42 ± 0.87 ms` | `5.5 … 8.3` | `4.1` | `5.6` | `24.6` | `84.4` | `3.45` | `23.5` |
+| `folder-size $FIX/tree_2k 1` *(on-disk)* | **`11.25 ± 1.00 ms`** | `10.0 … 13.2` | `13.1` | `5.7` | `63.6` | `212.3` | `3.34` | `76.1` |
+| `diskusage $FIX/tree_2k` | `6.62 ± 0.48 ms` | `5.8 … 7.6` | `21.3` | `6.3` | `86.7` | `73.6` | `0.90` | `32.4` |
+| `search $FIX/tree_2k ext:rs` | `7.38 ± 1.26 ms` | `6.1 … 10.0` | `22.0` | `6.8` | `145.3` | `86.3` | `0.60` | `43.5` |
+| `fd -e rs . $FIX/tree_2k` *(參考)* | `7.59 ± 1.61 ms` | `6.1 … 11.0` | `3.7` | `8.2` | `30.2` | `72.8` | `2.58` | `18.9` |
+
+> **瓶頸訊號**：`on_disk = 1` 比 `logical` 慢 **75%**（每檔多一次 `getattrlist` 查 APFS clone），對應 PR `#7939` 的目標。
+
+---
+
+## 3. 真實工作區 `/Volumes/XG6/handmade`
+
+*(warmup 1 / runs 7)*
+
+| 指令 | Wall Time (mean ± σ) | Min … Max (ms) | Sys (ms) | Peak RSS (MiB) | Cycles (M) | Insts (M) | IPC | Energy (mJ) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `folder-size .../handmade/tools 0` *(logical)* | `37.81 ± 2.54 ms` | `35.7 … 43.4` | `32.4` | `5.9` | `157.7` | `590.5` | `3.75` | `246.0` |
+| `folder-size .../handmade/tools 1` *(on-disk)* | **`59.25 ± 2.39 ms`** | `57.1 … 64.2` | `52.6` | `6.0` | `251.1` | `940.6` | `3.75` | `391.6` |
+| `diskusage /Volumes/XG6/handmade` | **`488.79 ± 16.76 ms`** | `458.7 … 506.3` | `5599.0` | **`26.2`** | `22003.0` | `15558.7` | `0.71` | `9818.7` |
+| `dust -b -c -P /Volumes/XG6/handmade` *(參考)* | `534.63 ± 11.01 ms` | `514.0 … 543.6` | `7706.6` | `72.4` | `28272.5` | `16137.6` | `0.57` | `8505.8` |
+| `search /Volumes/XG6/handmade Cargo.toml` | **`460.83 ± 2.16 ms`** | `457.9 … 464.1` | **`6808.5`** | `8.5` | **`25189.6`** | `12910.0` | **`0.51`** | **`6644.5`** |
+| `fd Cargo.toml /Volumes/XG6/handmade` *(參考)* | `8.42 ± 1.02 ms` | `7.6 … 10.5` | `3.5` | `8.2` | `20.4` | `57.6` | `2.83` | `15.5` |
+
+> **觀察**：
+> - `diskusage`（`Roman8255` 的 `getattrlistbulk` 版）**已經贏過 `dust`**（`488.8 ms` vs `534.6 ms`，且 Peak RSS 少 **2.8×**：`26.2 MiB` vs `72.4 MiB`）。
+> - `search` 則是最大災區：`460.8 ms`、`sys 6,808.5 ms`、`IPC 0.51`、`6.64 J`（註：`fd` 有遵守 `.gitignore`，但即使考量走訪範圍差異，純 `rayon + std::fs::metadata` 的 kernel/energy 開銷依然極高，接 `searchfs(2)` / `MDQuery` / `getattrlistbulk` 會是降維打擊）。
+
+---
+
+## 4. 實驗對比：`exp/pr-7939-7968`（`main` + PR #7939 + PR #7968）
+
+*(合併 commit `735bff96`，零衝突；重編耗時 `59s`)*
+
+| 指令 | `main` (ms) | `exp` (ms) | Wall Δ | Sys Δ | Energy Δ | IPC |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `folder-size $FIX/tree_2k 0` *(logical)* | `6.42` | `6.25` | `-2.6%` | `4.1 → 3.2 ms` (`-21.3%`) | `23.5 → 17.7 mJ` (`-24.8%`) | `3.45 → 3.19` |
+| `folder-size $FIX/tree_2k 1` *(on-disk)* | **`11.25`** | **`6.53`** | **`-41.9%`** | `13.1 → 4.1 ms` (**`-68.9%`**) | `76.1 → 19.3 mJ` (**`-74.6%`**) | `3.34 → 3.32` |
+| `diskusage $FIX/tree_2k` | `6.62` | `6.57` | `-0.7%` | `21.3 → 20.4 ms` (`-4.2%`) | `32.4 → 30.2 mJ` (`-6.8%`) | `0.90 → 1.00` |
+| `folder-size .../handmade/tools 0` *(logical)* | `37.81` | `34.86` | `-7.8%` | `32.4 → 30.6 ms` (`-5.6%`) | `246.0 → 204.0 mJ` (`-17.1%`) | `3.75 → 3.60` |
+| `folder-size .../handmade/tools 1` *(on-disk)* | **`59.25`** | **`36.94`** | **`-37.7%`** | `52.6 → 32.8 ms` (**`-37.6%`**) | `391.6 → 220.7 mJ` (**`-43.6%`**) | `3.75 → 3.58` |
+| `diskusage /Volumes/XG6/handmade` | `488.79` | `482.31` | `-1.3%` | `5599.0 → 5519.4 ms` (`-1.4%`) | `9818.7 → 9881.1 mJ` (`+0.6%`) | `0.71 → 0.73` |
+
+> **結論**：PR `#7939` 把 `folder_size_with` 改用 `getattrlistbulk` + 批次 clone 判斷後，**on-disk 計算幾乎完全消除了原本多出的 +57%～75% 額外開銷**，能耗直接砍掉 **43.6%～74.6%**。而 `Folder::open`（100k 檔 `sys 1,803.5 ms`）和 `search`（`460.8 ms` / `sys 6,808.5 ms`）仍是接下來最大塊的肥肉。
