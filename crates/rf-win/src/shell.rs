@@ -189,6 +189,8 @@ pub fn note_recent(path: &Path) {
 /// Writes the recent-items shortcut of `target` into `dir`, as Explorer does: `name.ext.lnk`, and `name.ext (2).lnk` for another file of
 /// the same name. A shortcut that is there for the same target is written again, which makes it the newest.
 fn write_recent_link(dir: &Path, target: &Path) -> anyhow::Result<()> {
+    // (Windows keeps the long names in a shortcut: a file named with a short one, `RUNNER~1`, would not be found again and got a second)
+    let target = &crate::wide::long_names(&[target.to_path_buf()]).pop().unwrap_or_else(|| target.to_path_buf());
     // (two files opened together must not both take the same free name)
     static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = WRITING.lock().unwrap_or_else(|p| p.into_inner());
@@ -1688,8 +1690,10 @@ mod recent_tests {
         let first = crate::shortcut::resolve(&recent.join("plan çizim.pdf.lnk")).unwrap().target;
         let second = crate::shortcut::resolve(&recent.join("plan çizim.pdf (2).lnk")).unwrap().target;
         let count = std::fs::read_dir(&recent).unwrap().count();
+        // (the temporary folder can be given with a short name, as on GitHub's machines)
+        let long = crate::wide::long_names(&[one, two]);
         let _ = std::fs::remove_dir_all(&root);
-        assert_eq!((first, second, count), (one, two, 2));
+        assert_eq!((vec![first, second], count), (long, 2));
     }
 
     /// Live: one shortcut is written to this PC's recent items and taken out again. Windows leaves out files in the temporary
