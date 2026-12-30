@@ -1200,7 +1200,7 @@ fn recent_files(req: &Request, paths: &[PathBuf]) -> Vec<PathBuf> {
     if req.not_recent || req.mode == Mode::Folder { Vec::new() } else { paths.to_vec() }
 }
 
-/// The longest the picker stays for writing the recent items, its window gone already.
+/// The longest the picker stays for writing the recent items, its window off the screen already.
 const RECENT_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 fn finish(ws: &mut Workspace, paths: Vec<PathBuf>, window: &mut Window, cx: &mut App) {
@@ -1217,12 +1217,22 @@ fn finish(ws: &mut Workspace, paths: Vec<PathBuf>, window: &mut Window, cx: &mut
     }
     Workspace::hide_window(window);
     Workspace::release_preview_host(window);
-    window.remove_window();
-    // Windows' own dialog puts the file in the recent items itself; ours did not, so a browser's download saved outside Downloads was
-    // nowhere in Home's Recent. Waited for (briefly): a rustyfiles started only for this dialog ends with its window.
-    if !recent.is_empty() {
-        rf_win::sta::call(RECENT_LIMIT, move || recent.iter().for_each(|p| rf_win::shell::note_recent(p)));
+    if recent.is_empty() {
+        window.remove_window();
+        return;
     }
+    // Windows' own dialog puts the file in the recent items itself; ours did not, so a browser's download saved outside Downloads was
+    // nowhere in Home's Recent. The window, off the screen already, is taken away only after that (it waits briefly): a rustyfiles
+    // started only for this dialog ends with its window. Not waited for here: the other windows are drawn by this thread.
+    let noted = cx.background_spawn(async move {
+        rf_win::sta::call(RECENT_LIMIT, move || recent.iter().for_each(|p| rf_win::shell::note_recent(p)));
+    });
+    window
+        .spawn(cx, async move |cx| {
+            noted.await;
+            let _ = cx.update(|window, _| window.remove_window());
+        })
+        .detach();
 }
 
 pub(crate) fn cancel(ws: &mut Workspace, window: &mut Window) {
