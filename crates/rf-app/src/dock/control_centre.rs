@@ -1248,10 +1248,14 @@ impl CcView {
                     self.open_settings(page, cx);
                     return;
                 }
-                if let Some(next) = self.power.map(toggles::next_mode)
-                    && toggles::set_power_mode(next)
-                {
-                    self.power = Some(next);
+                if let Some(next) = self.power.map(toggles::next_mode) {
+                    if toggles::set_power_mode(next) {
+                        self.power = Some(next);
+                    } else {
+                        // (nothing to switch here: Windows' page of power, where the plan is, instead of a press that does nothing)
+                        self.open_settings("ms-settings:powersleep", cx);
+                        return;
+                    }
                 }
             }
             // (Windows' own "project" panel is a program of Windows: started, and ours gets out of its way)
