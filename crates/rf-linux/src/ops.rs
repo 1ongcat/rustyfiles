@@ -258,27 +258,89 @@ fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<bool> {
     result
 }
 
+/// Whether the file system `new` is on can hold a file with gaps: parts nothing was written to, which read as zeros and take no
+/// space. Asked by making a gap in the still empty file. FAT and exFAT say no, and would write the zeros out themselves.
+fn can_hold_gaps(new: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: a plain call on a file that stays open.
+    unsafe { libc::fallocate(new.as_raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, 0, 4096) == 0 }
+}
+
+/// The next part of `from` with data in it, at or after `at`: where it starts and ends. `None`: only a gap is left. An error means
+/// that the file system cannot tell.
+fn next_data(from: &std::fs::File, at: u64) -> std::io::Result<Option<(u64, u64)>> {
+    use std::os::fd::AsRawFd;
+    let seek = |at: u64, to: libc::c_int| {
+        // SAFETY: a plain call on a file that stays open.
+        let found = unsafe { libc::lseek64(from.as_raw_fd(), at as libc::off64_t, to) };
+        if found < 0 { Err(std::io::Error::last_os_error()) } else { Ok(found as u64) }
+    };
+    match seek(at, libc::SEEK_DATA) {
+        Ok(start) => match seek(start, libc::SEEK_HOLE)? {
+            end if start >= at && end > start => Ok(Some((start, end))),
+            // (the file changed between the two questions: a part with nothing in it would pass for the end of the file)
+            _ => Err(std::io::Error::other("the data moved")),
+        },
+        Err(e) if e.raw_os_error() == Some(libc::ENXIO) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn write_part(src: &Path, mut from: std::fs::File, mut to: std::fs::File, md: &std::fs::Metadata, run: &mut Run) -> std::io::Result<bool> {
+    use std::io::{Seek, SeekFrom};
     let mut buf = vec![0u8; 1 << 20];
     let limit = run.tracker.limit.load(Ordering::Relaxed);
     let started = std::time::Instant::now();
     let mut copied: u64 = 0;
+    // A file that takes less space than it is long has gaps, as the disk image of a virtual machine does. Written out as zeros they
+    // made a 100 GB image with 5 GB in it fill the disk.
+    let mut gaps = md.blocks() * 512 < md.len() && can_hold_gaps(&to);
+    // (`copied` is how far into the file the copy is, gaps included)
+    let mut data_end: u64 = 0;
+    let mut written: u64 = 0;
     let mut behind = WriteBehind::new();
     loop {
         if run.cancelled() {
             return Ok(false);
         }
-        let n = from.read(&mut buf)?;
+        if gaps && copied == data_end {
+            let next = match next_data(&from, copied) {
+                Ok(Some((start, end))) => {
+                    data_end = end;
+                    start
+                }
+                Ok(None) => {
+                    gaps = false;
+                    from.seek(SeekFrom::End(0))?.max(copied)
+                }
+                // (read it all, as a file without gaps)
+                Err(_) => {
+                    gaps = false;
+                    copied
+                }
+            };
+            from.seek(SeekFrom::Start(next))?;
+            if next > copied {
+                // (the length first: a gap at the end has nothing written after it)
+                to.set_len(next)?;
+                to.seek(SeekFrom::Start(next))?;
+                run.drop_bytes(next - copied);
+                copied = next;
+            }
+        }
+        let want = if gaps { (data_end - copied).min(buf.len() as u64) as usize } else { buf.len() };
+        let n = from.read(&mut buf[..want])?;
         if n == 0 {
             break;
         }
         to.write_all(&buf[..n])?;
         copied += n as u64;
+        written += n as u64;
         behind.follow(&to, copied)?;
         run.add_chunk(n as u64, src);
         // the speed limit from Settings (bytes per second, 0 = none)
         if limit > 0 {
-            let should = Duration::from_secs_f64(copied as f64 / limit as f64);
+            let should = Duration::from_secs_f64(written as f64 / limit as f64);
             if let Some(wait) = should.checked_sub(started.elapsed()) {
                 std::thread::sleep(wait);
             }
@@ -789,6 +851,68 @@ mod tests {
         let mut behind = WriteBehind::new();
         behind.follow(&null, WriteBehind::WINDOW * 3).unwrap();
         assert!(!behind.works);
+    }
+
+    /// 64 MB long with 2 MB of data in it: at the start, across the end of a read, and followed by a gap up to the end.
+    fn file_with_gaps(path: &Path) -> Vec<u8> {
+        use std::io::{Seek, SeekFrom};
+        let mut data = vec![0u8; 64 << 20];
+        let mut f = std::fs::File::create(path).unwrap();
+        for (at, len) in [(0, 1 << 20), ((20 << 20) + 4096, 512 << 10), ((40 << 20) - (256 << 10), 512 << 10)] {
+            for (i, b) in data[at..at + len].iter_mut().enumerate() {
+                *b = (i % 251) as u8 + 1;
+            }
+            f.seek(SeekFrom::Start(at as u64)).unwrap();
+            f.write_all(&data[at..at + len]).unwrap();
+        }
+        f.set_len(data.len() as u64).unwrap();
+        f.sync_all().unwrap();
+        data
+    }
+
+    fn space_taken(path: &Path) -> u64 {
+        std::fs::metadata(path).unwrap().blocks() * 512
+    }
+
+    #[test]
+    fn a_copied_disk_image_takes_no_more_space_than_the_original() {
+        let d = scratch("gaps-copy");
+        std::fs::create_dir(d.join("out")).unwrap();
+        let data = file_with_gaps(&d.join("disk.img"));
+        let t = tracker();
+        assert!(transfer(Transfer::Copy, &[d.join("disk.img")], &d.join("out"), &t).unwrap());
+        assert!(std::fs::read(d.join("out/disk.img")).unwrap() == data, "the copy reads the same");
+        // (a temp folder that cannot hold gaps has none to keep)
+        if space_taken(&d.join("disk.img")) < 8 << 20 {
+            let space = space_taken(&d.join("out/disk.img"));
+            assert!(space < 8 << 20, "2 MB of data took {space} bytes");
+            let (done, total) = t.bytes.get();
+            assert!(done == total && done < 8 << 20, "gaps count as copied bytes: {done} of {total}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A folder merged into one of the same name is copied and then removed, as a move to another drive is.
+    #[test]
+    fn a_moved_disk_image_arrives_whole_before_the_original_goes() {
+        let d = scratch("gaps-move");
+        std::fs::create_dir_all(d.join("vm")).unwrap();
+        std::fs::create_dir_all(d.join("out/vm")).unwrap();
+        let data = file_with_gaps(&d.join("vm/disk.img"));
+        assert!(transfer(Transfer::Move, &[d.join("vm")], &d.join("out"), &tracker()).unwrap());
+        assert!(std::fs::read(d.join("out/vm/disk.img")).unwrap() == data);
+        assert!(!d.join("vm").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_empty_disk_image_keeps_its_length() {
+        let d = scratch("gaps-only");
+        std::fs::create_dir(d.join("out")).unwrap();
+        std::fs::File::create(d.join("new.img")).unwrap().set_len(5 << 20).unwrap();
+        assert!(transfer(Transfer::Copy, &[d.join("new.img")], &d.join("out"), &tracker()).unwrap());
+        assert!(std::fs::read(d.join("out/new.img")).unwrap() == vec![0u8; 5 << 20]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
