@@ -106,6 +106,33 @@ impl Value {
     }
 }
 
+/// Where an edit without an explicit platform range lands: the active preedit, or the selection.
+fn target_range(value: &Value, composition: Option<&Composition>, range: Option<Range<usize>>) -> Range<usize> {
+    range.map(|r| bytes(&value.text, r))
+        .or_else(|| composition.map(|c| c.marked.clone()))
+        .unwrap_or_else(|| value.range())
+}
+
+/// Applies an IME preedit update. Returns the pre-composition value when an empty preedit
+/// ends the composition, or `None` while marked text stays active.
+fn apply_preedit(
+    value: &mut Value,
+    composition: &mut Option<Composition>,
+    range: Option<Range<usize>>,
+    text: &str,
+    selection: Option<Range<usize>>,
+) -> Option<Value> {
+    let target = target_range(value, composition.as_ref(), range);
+    let before = composition.take().map_or_else(|| value.clone(), |c| c.before);
+    let marked = value.preedit(target, text, selection);
+    if marked.is_empty() {
+        Some(before)
+    } else {
+        *composition = Some(Composition { before, marked });
+        None
+    }
+}
+
 impl InputState {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle().tab_stop(true);
@@ -320,9 +347,7 @@ impl InputState {
     }
 
     fn target(&self, range: Option<Range<usize>>) -> Range<usize> {
-        range.map(|r| bytes(&self.value.text, r))
-            .or_else(|| self.composition.as_ref().map(|c| c.marked.clone()))
-            .unwrap_or_else(|| self.selected_range())
+        target_range(&self.value, self.composition.as_ref(), range)
     }
 
     fn units(&self, r: Range<usize>) -> Range<usize> {
@@ -382,12 +407,18 @@ impl EntityInputHandler for InputState {
     }
 
     fn replace_and_mark_text_in_range(&mut self, range: Option<Range<usize>>, text: &str, selection: Option<Range<usize>>, window: &mut Window, cx: &mut Context<Self>) {
-        let target = self.target(range);
-        let before = self.composition.take().map_or_else(|| self.value.clone(), |c| c.before);
-        let marked = self.value.preedit(target, &plain(text, self.rows, false), selection);
-        self.composition = Some(Composition { before, marked });
-        self.tell_composing(cx);
-        self.changed(window, cx);
+        let text = plain(text, self.rows, false);
+        if let Some(before) = apply_preedit(&mut self.value, &mut self.composition, range, &text, selection) {
+            // An empty preedit (for example after backspacing all Pinyin letters) ends
+            // the composition instead of leaving an invisible mark behind.
+            if before.text != self.value.text {
+                self.replaced = Some(before.text[before.range()].to_owned().into());
+            }
+            self.commit(before, false, window, cx);
+        } else {
+            self.tell_composing(cx);
+            self.changed(window, cx);
+        }
     }
 
     fn bounds_for_range(&mut self, range: Range<usize>, _: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
@@ -482,5 +513,52 @@ mod tests {
         assert_eq!(v.text.as_str(), "a文b");
         assert_eq!(v.range(), 4..4);
         assert_eq!(original.range(), 1..5);
+    }
+
+    #[test]
+    fn clearing_preedit_ends_composition_and_inserts_at_the_moved_caret() {
+        let mut v = Value { text: "hello.txt".into(), anchor: 5, head: 5, extra: None };
+        let mut composition = None;
+        assert!(apply_preedit(&mut v, &mut composition, None, "a", None).is_none());
+        assert_eq!(v.text.as_str(), "helloa.txt");
+        assert!(composition.is_some());
+
+        let before = apply_preedit(&mut v, &mut composition, None, "", None)
+            .expect("An empty preedit ends the composition");
+        assert_eq!(before.text.as_str(), "hello.txt");
+        assert_eq!(v.text.as_str(), "hello.txt");
+        assert!(composition.is_none());
+
+        v.select(0..0, false);
+        let target = target_range(&v, composition.as_ref(), None);
+        assert_eq!(target, 0..0);
+        v.replace(target, "X");
+        assert_eq!(v.text.as_str(), "Xhello.txt");
+    }
+
+    #[test]
+    fn clearing_preedit_over_a_selection_returns_the_original_text_for_undo() {
+        let mut v = Value { text: "hello.txt".into(), anchor: 0, head: 5, extra: None };
+        let mut composition = None;
+        assert!(apply_preedit(&mut v, &mut composition, None, "a", None).is_none());
+        assert_eq!(v.text.as_str(), "a.txt");
+
+        let before = apply_preedit(&mut v, &mut composition, None, "", None)
+            .expect("An empty preedit ends the composition");
+        assert!(composition.is_none());
+        assert_eq!(v.text.as_str(), ".txt");
+        assert_eq!(before.text.as_str(), "hello.txt");
+        assert_eq!(before.range(), 0..5);
+    }
+
+    #[test]
+    fn filtered_empty_preedit_also_ends_composition() {
+        let mut v = Value { text: "hello".into(), anchor: 5, head: 5, extra: None };
+        let mut composition = None;
+        assert!(apply_preedit(&mut v, &mut composition, None, "ni", None).is_none());
+        let filtered = plain("\r\n", None, false);
+        assert!(apply_preedit(&mut v, &mut composition, None, &filtered, None).is_some());
+        assert!(composition.is_none());
+        assert_eq!(v.text.as_str(), "hello");
     }
 }
