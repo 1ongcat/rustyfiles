@@ -4648,12 +4648,12 @@ pub const EN: &[(&str, &str)] = &[
     ("Boş masaüstüne tıklayınca masaüstünü göster", "Click wallpaper to reveal desktop"),
     ("Masaüstünün boş bir yerine tek tıklamak açık pencereleri gizler; tekrar tıklamak pencereleri geri getirir.", "Clicking empty space on the desktop hides open windows; clicking again restores them."),
 
-    // Linux executable permission (issue 4512); English in both columns, the Turkish is left to the maintainer
-    ("Executable", "Executable"),
-    ("Make executable", "Make executable"),
-    ("Remove executable", "Remove executable"),
-    ("Could not change executable permission", "Could not change executable permission"),
-    ("Turning it on lets the owner, and everyone who can read the file, run it. Turning it off removes the execute bits.", "Turning it on lets the owner, and everyone who can read the file, run it. Turning it off removes the execute bits."),
+    // Linux executable permission (issue 4512)
+    ("Çalıştırılabilir", "Executable"),
+    ("Çalıştırılabilir yap", "Make executable"),
+    ("Çalıştırma iznini kaldır", "Remove executable"),
+    ("Çalıştırma izni değiştirilemedi", "Could not change executable permission"),
+    ("Açınca dosyayı sahibi ve onu okuyabilen herkes çalıştırabilir. Kapatınca çalıştırma izinleri kaldırılır.", "Turning it on lets the owner, and everyone who can read the file, run it. Turning it off removes the execute bits."),
 ];
 
 

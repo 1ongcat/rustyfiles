@@ -1034,7 +1034,7 @@ impl FolderView {
         #[cfg(target_os = "linux")]
         if !in_archive && let Some(all_exec) = self.selection_all_executable(items, cx) {
             let paths = items.to_vec();
-            let label = if all_exec { t!("Remove executable") } else { t!("Make executable") };
+            let label = if all_exec { t!("Çalıştırma iznini kaldır") } else { t!("Çalıştırılabilir yap") };
             v.push(
                 Item::action(label, icon(L::Play), act(me, move |v, w, cx| v.toggle_executable(paths.clone(), !all_exec, w, cx)))
                     .checked(all_exec),

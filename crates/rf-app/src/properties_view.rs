@@ -1935,11 +1935,11 @@ impl PropsView {
             out.push(card(
                 p,
                 vec![
-                    check_row(p, "sec-exec", t!("Executable"), Some(on), cx.listener(move |v, _, _, cx| {
+                    check_row(p, "sec-exec", t!("Çalıştırılabilir"), Some(on), cx.listener(move |v, _, _, cx| {
                         v.executable = Some(!on);
                         cx.notify();
                     })),
-                    note(p, t!("Turning it on lets the owner, and everyone who can read the file, run it. Turning it off removes the execute bits.")),
+                    note(p, t!("Açınca dosyayı sahibi ve onu okuyabilen herkes çalıştırabilir. Kapatınca çalıştırma izinleri kaldırılır.")),
                 ],
             ));
         }

@@ -798,10 +798,10 @@ impl FolderView {
     /// Linux: marks the selected files executable or removes their execute bits (issue 4512).
     #[cfg(target_os = "linux")]
     pub fn toggle_executable(&mut self, paths: Vec<PathBuf>, make: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let changed = paths.clone();
         let task = cx.background_spawn(async move {
             use std::os::unix::fs::PermissionsExt as _;
             let mut errors = Vec::new();
+            let mut changed = Vec::new();
             for p in &paths {
                 let current = match std::fs::metadata(p) {
                     Ok(m) => m.permissions().mode(),
@@ -811,21 +811,25 @@ impl FolderView {
                     }
                 };
                 let mode = rf_win::security::executable_mode(current, make);
-                if let Err(e) = rf_win::security::set_mode(p, mode) {
-                    errors.push(format!("{}: {e:#}", p.file_name().unwrap_or_default().to_string_lossy()));
+                match rf_win::security::set_mode(p, mode) {
+                    Ok(()) => changed.push(p.clone()),
+                    Err(e) => errors.push(format!("{}: {e:#}", p.file_name().unwrap_or_default().to_string_lossy())),
                 }
             }
-            errors
+            (changed, errors)
         });
         cx.spawn_in(window, async move |this, cx| {
-            let errors = task.await;
+            let (changed, errors) = task.await;
             let _ = this.update_in(cx, |v, window, cx| {
-                if errors.is_empty() {
+                // (the ones that were changed are shown so even when others were refused)
+                if !changed.is_empty() {
                     v.executable_changed(&changed, make, cx);
+                }
+                if errors.is_empty() {
                     return;
                 }
                 log::warn!("executable: {}", errors.join("; "));
-                crate::prompt::notice(t!("Could not change executable permission"), errors.join("\n"), window, cx);
+                crate::prompt::notice(t!("Çalıştırma izni değiştirilemedi"), errors.join("\n"), window, cx);
             });
         })
         .detach();
