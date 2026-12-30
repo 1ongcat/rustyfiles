@@ -16975,6 +16975,11 @@ impl Render for Workspace {
             // between the filter and list do not lose the press state.
             .capture_key_up(cx.listener(|this, ev: &KeyUpEvent, _, _| this.parent_backspace.release(&ev.keystroke)))
             .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, window, cx| {
+                // a key pressed or let go while the pointer rests over the target counts too (issue 5326)
+                #[cfg(not(windows))]
+                if cx.has_active_drag() {
+                    note_drag_keys(ev.modifiers.control, ev.modifiers.shift, ev.modifiers.alt);
+                }
                 if !ev.modifiers.modified() {
                     this.recent_keys_let_go(window, cx);
                 }
