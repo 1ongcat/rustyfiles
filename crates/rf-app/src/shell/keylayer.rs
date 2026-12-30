@@ -116,7 +116,7 @@ fn backup_chords(shell: bool, search: bool, control_centre: bool, notifications:
     if !shell {
         return Vec::new();
     }
-    let mut v = vec![(m::VK_E, Combo::Explorer), (m::VK_D, Combo::Desktop), (m::VK_R, Combo::Run), (m::VK_I, Combo::Settings), (m::VK_X, Combo::SystemMenu), (m::VK_TAB, Combo::TaskView), (m::VK_OEM_PERIOD, Combo::InputPanel(View::Emoji)), (m::VK_H, Combo::InputPanel(View::Dictation))];
+    let mut v = vec![(m::VK_E, Combo::Explorer), (m::VK_D, Combo::Desktop), (m::VK_R, Combo::Run), (m::VK_I, Combo::Settings), (m::VK_X, Combo::SystemMenu), (m::VK_TAB, Combo::TaskView), (m::VK_OEM_PERIOD, Combo::InputPanel(View::Emoji)), (m::VK_H, Combo::InputPanel(View::Dictation)), (m::VK_SPACE, Combo::NextLayout)];
     v.extend(win_v.then_some((m::VK_V, Combo::InputPanel(View::Clipboard))));
     v.extend(search.then_some((m::VK_S, Combo::Search)));
     v.extend(control_centre.then_some((m::VK_A, Combo::ControlCentre)));
@@ -1748,7 +1748,7 @@ mod tests {
         let has = |v: &[(u32, Combo)], c| v.iter().any(|x| x.1 == c);
         let some = backup_chords(true, false, true, false, false, false);
         assert!(has(&some, Combo::InputPanel(View::Emoji)) && !has(&some, Combo::InputPanel(View::Clipboard)), "Win+V can be left to another program");
-        assert!(has(&some, Combo::ControlCentre) && has(&some, Combo::Explorer));
+        assert!(has(&some, Combo::ControlCentre) && has(&some, Combo::Explorer) && has(&some, Combo::NextLayout));
         assert!(!has(&some, Combo::Notifications) && !has(&some, Combo::Search) && !has(&some, Combo::App(0)));
         let all = backup_chords(true, true, true, true, true, true);
         assert!(all.contains(&(m::VK_OEM_PERIOD, Combo::InputPanel(View::Emoji))) && all.contains(&(m::VK_V, Combo::InputPanel(View::Clipboard))));
