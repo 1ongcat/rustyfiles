@@ -116,7 +116,7 @@ fn backup_chords(shell: bool, search: bool, control_centre: bool, notifications:
     if !shell {
         return Vec::new();
     }
-    let mut v = vec![(m::VK_E, Combo::Explorer), (m::VK_D, Combo::Desktop), (m::VK_R, Combo::Run), (m::VK_I, Combo::Settings), (m::VK_X, Combo::SystemMenu), (m::VK_TAB, Combo::TaskView), (m::VK_OEM_PERIOD, Combo::InputPanel(View::Emoji))];
+    let mut v = vec![(m::VK_E, Combo::Explorer), (m::VK_D, Combo::Desktop), (m::VK_R, Combo::Run), (m::VK_I, Combo::Settings), (m::VK_X, Combo::SystemMenu), (m::VK_TAB, Combo::TaskView), (m::VK_OEM_PERIOD, Combo::InputPanel(View::Emoji)), (m::VK_H, Combo::InputPanel(View::Dictation))];
     v.extend(win_v.then_some((m::VK_V, Combo::InputPanel(View::Clipboard))));
     v.extend(search.then_some((m::VK_S, Combo::Search)));
     v.extend(control_centre.then_some((m::VK_A, Combo::ControlCentre)));
@@ -611,6 +611,8 @@ impl Actions for GpuiActions<'_> {
     fn show_input_panel(&mut self, view: View) {
         let ours = match view {
             View::Emoji => emoji_enabled(self.cx),
+            // voice typing is Windows' own panel: there is no panel of ours for it (issue 8314)
+            View::Dictation => false,
             View::Clipboard => crate::clip_panel::status(self.cx) == crate::clip_panel::Status::Ready,
         };
         crate::emoji_panel::toggle(view, ours, self.shared.clone(), self.cx);
@@ -1750,6 +1752,7 @@ mod tests {
         assert!(!has(&some, Combo::Notifications) && !has(&some, Combo::Search) && !has(&some, Combo::App(0)));
         let all = backup_chords(true, true, true, true, true, true);
         assert!(all.contains(&(m::VK_OEM_PERIOD, Combo::InputPanel(View::Emoji))) && all.contains(&(m::VK_V, Combo::InputPanel(View::Clipboard))));
+        assert!(all.contains(&(m::VK_H, Combo::InputPanel(View::Dictation))), "Win+H is held too: voice typing with no Explorer");
         assert!(all.contains(&(0x31, Combo::App(0))) && all.contains(&(0x39, Combo::App(8))) && all.contains(&(0x30, Combo::App(9))), "Win+0 is the tenth app");
         let mut keys: Vec<u32> = all.iter().map(|c| c.0).collect();
         keys.sort();

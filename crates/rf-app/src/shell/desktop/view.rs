@@ -1604,7 +1604,7 @@ impl Render for DesktopView {
             cx.on_blur(&self.focus, window, |_, _, cx| cx.notify()).detach();
             cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
-                    this.cancel_pointer(cx);
+                    this.on_window_deactivated(window, cx);
                 }
                 cx.notify();
             })
