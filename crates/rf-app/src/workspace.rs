@@ -3812,7 +3812,7 @@ impl Workspace {
                 crate::settings::system_appearance_changed(dark);
                 crate::settings::follow_system_appearance(cx);
                 crate::icon_theme::clear_caches();
-                crate::image_cache::clear_for_pack_change(cx);
+                // (the pictures made stay, as with another theme in Settings: an icon pack's are kept per appearance)
                 crate::settings::prewarm_icon_pack(cx);
             }
             window.refresh();
