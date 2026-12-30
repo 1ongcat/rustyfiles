@@ -555,7 +555,13 @@ impl CcView {
         let audio = sysstate::audio(cx);
         let tiles = self.tiles_now(cx).len();
         let (wifi, bt) = (self.wifi_now(), self.bt_now());
+        // (a connected Bluetooth device, or one that is on its way, says so under its name)
+        let tall_rows = match (self.detail_now(), &bt) {
+            (Some(Detail::Bluetooth), Some(b)) if b.power == RadioPower::On => b.devices.iter().filter(|d| d.connected || self.bt_busy_on(d).is_some()).count(),
+            _ => 0,
+        };
         Shown {
+            tall_rows,
             in_use: self.in_use.any() && !hidden("inuse", cx),
             tiles,
             media: self.media.as_ref().is_some_and(|m| m.session.is_some()) && !hidden("media", cx),
@@ -570,6 +576,16 @@ impl CcView {
                 (d, cc_model::detail_rows(d, audio.as_ref(), self.mic.as_ref(), wifi.as_ref(), bt.as_ref(), net.as_ref()) + mixer + asking)
             }),
         }
+    }
+
+    /// What was asked of this device's sound a moment ago (connect or let go), while Bluetooth has not yet said so.
+    fn bt_busy_on(&self, d: &bluetooth::Device) -> Option<bool> {
+        cc_model::bt_busy_for(
+            self.bt_busy.as_ref().map(|(a, c, at)| (a.as_str(), *c, at.elapsed().as_millis() as u64)),
+            d.address.as_deref(),
+            d.connected,
+            BT_WAIT.as_millis() as u64,
+        )
     }
 
     fn now_ms(&self) -> u64 {
@@ -980,6 +996,8 @@ impl CcView {
         let started = Instant::now();
         self.bt_busy = Some((address.clone(), connect, started));
         self.redraw_in(BT_WAIT + Duration::from_millis(100), cx);
+        // (its row has a second line now)
+        self.refit(cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let asked = address.clone();
@@ -994,6 +1012,7 @@ impl CcView {
                 if let Some(live) = &me.live {
                     live.bluetooth.refresh();
                 }
+                me.refit(cx);
                 cx.notify();
             });
         })
@@ -2373,12 +2392,7 @@ impl CcView {
                         L::Bluetooth
                     };
                     // what was asked of its sound a moment ago, while Bluetooth has not yet said so
-                    let busy = cc_model::bt_busy_for(
-                        self.bt_busy.as_ref().map(|(a, c, at)| (a.as_str(), *c, at.elapsed().as_millis() as u64)),
-                        d.address.as_deref(),
-                        d.connected,
-                        BT_WAIT.as_millis() as u64,
-                    );
+                    let busy = self.bt_busy_on(d);
                     let state = match busy {
                         Some(true) => Some(t!("Bağlanıyor…")),
                         Some(false) => Some(t!("Bağlantı kesiliyor…")),

@@ -153,6 +153,8 @@ pub struct Shown {
     pub brightness: usize,
     /// What is opened out, and how many rows it has; `None` while nothing is.
     pub detail: Option<(Detail, usize)>,
+    /// How many of those rows have a second line ([`DETAIL_TWO_LINE_ROW_H`]).
+    pub tall_rows: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -269,7 +271,9 @@ pub fn layout(s: &Shown) -> Layout {
     let (before, covered, mut after) = if upwards { (Vec::new(), all, tail) } else { (all, tail, Vec::new()) };
     after.push(Section::Bottom);
     let room = covered.iter().map(section_height).sum::<f32>() + GAP * covered.len().saturating_sub(1) as f32;
-    let area = Area { kind, height: room.max(detail_height(rows.min(DETAIL_USABLE_ROWS))), covered, room, upwards };
+    // (two-line rows make a short list taller, up to what the most rows shown without scrolling take)
+    let wants = detail_height(rows.min(DETAIL_USABLE_ROWS)) + s.tall_rows as f32 * (DETAIL_TWO_LINE_ROW_H - DETAIL_ROW_H);
+    let area = Area { kind, height: room.max(wants.min(detail_height(DETAIL_USABLE_ROWS))), covered, room, upwards };
     Layout { before, area: Some(area), after }
 }
 
@@ -1506,10 +1510,18 @@ mod tests {
     /// a machine has and has not, a detail has a place, a folded detail is the panel without one, and an open one never makes the
     /// panel shorter.
     #[test]
+    fn two_line_rows_make_a_short_list_taller_and_a_long_one_scrolls() {
+        let list = |rows, tall_rows| Shown { tiles: 2, detail: Some((Detail::Bluetooth, rows)), tall_rows, ..Default::default() };
+        let tall = |s: &Shown| layout(s).area.unwrap().height;
+        assert_eq!(tall(&list(3, 1)), detail_height(3) + DETAIL_TWO_LINE_ROW_H - DETAIL_ROW_H);
+        assert_eq!(tall(&list(6, 2)), detail_height(DETAIL_USABLE_ROWS));
+    }
+
+    #[test]
     fn a_detail_has_its_place_on_every_machine() {
         for bits in 0u32..(1 << 8) {
             let on = |bit: u32| bits & (1 << bit) != 0;
-            let base = Shown { tiles: [0, 1, 2, 3][(bits & 3) as usize], media: on(2), sound: on(3), brightness: [0, 1, 2, 4][((bits >> 6) & 3) as usize] * usize::from(on(4)), in_use: on(5), detail: None };
+            let base = Shown { tiles: [0, 1, 2, 3][(bits & 3) as usize], media: on(2), sound: on(3), brightness: [0, 1, 2, 4][((bits >> 6) & 3) as usize] * usize::from(on(4)), in_use: on(5), ..Default::default() };
             for d in [Detail::Outputs, Detail::Inputs, Detail::Wifi, Detail::Bluetooth, Detail::Network] {
                 for rows in [1usize, 2, 6, 30] {
                     let open = Shown { detail: Some((d, rows)), ..base };
@@ -1685,7 +1697,7 @@ mod tests {
 
     #[test]
     fn the_sections_stand_in_their_order_and_a_list_of_devices_covers_all_that_is_above_the_sound_card() {
-        let all = Shown { in_use: true, tiles: 3, media: true, sound: true, brightness: 4, detail: None };
+        let all = Shown { in_use: true, tiles: 3, media: true, sound: true, brightness: 4, ..Default::default() };
         assert_eq!(sections(&all), vec![Section::InUse, Section::Tiles(2), Section::Media, Section::Sound, Section::Brightness(4), Section::Bottom]);
         // one card for the speaker and the microphone, one for the displays however many: the panel is no taller for them
         assert_eq!(height(&all), 2.0 * PAD + IN_USE_H + 2.0 * TILE_H + GAP + MEDIA_H + SOUND_H + BRIGHTNESS_H + BOTTOM_H + 5.0 * GAP);
