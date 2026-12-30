@@ -1354,6 +1354,7 @@ pub mod shellhost {
     pub mod mode {
         use super::ShellMode;
         pub fn detect() -> ShellMode { ShellMode::Explorer }
+        pub fn end_last() -> bool { true }
     }
     pub mod ready {
         pub const VAR: &str = "RUSTYFILES_SHELL_READY_EVENT";
