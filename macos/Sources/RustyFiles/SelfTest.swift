@@ -1585,8 +1585,48 @@ enum SelfTest {
                 after(1) {
                     check(wc.list.displayedFolder?.rowOf(name: "a.txt") != nil, "a folder that got access shows its files when the app comes to the front")
                     wc.close()
-                    done()
+                    sharedSort(root, then: done)
                 }
+            }
+        }
+    }
+
+    /// With "Remember the sort order" on, a sort chosen in one pane shows in the other one at once.
+    private static func sharedSort(_ root: URL, then done: @escaping () -> Void) {
+        let dirs = ["sort-one", "sort-two"].map { root.appendingPathComponent($0) }
+        for d in dirs {
+            try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+            for f in ["a.txt", "b.txt"] { FileManager.default.createFile(atPath: d.appendingPathComponent(f).path, contents: Data("1".utf8)) }
+        }
+        let d = UserDefaults.standard, keys = ["rememberSort", "sortScope", "syncLayout", "folderSorts", "sortKey", "descending"], was = keys.map { d.object(forKey: $0) }
+        let grouped = withoutGroups()
+        for k in keys { d.removeObject(forKey: k) }
+        let wc = BrowserWindowController(url: dirs[0])
+        wc.toggleDualPane(nil)
+        wc.navigate(to: dirs[0])
+        let left = wc.leftList, right = wc.rightList
+        func firsts() -> [String?] { [left, right].map { $0.folder?.item(row: 0)?.name } }
+        func later(_ next: @escaping @MainActor () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { MainActor.assumeIsolated(next) } }
+        later {
+            left.sort(by: .name, ascending: false)
+            check(firsts() == ["b.txt", "a.txt"], "a sort that is not remembered stays in its pane (got \(firsts()))")
+            left.sort(by: .name, ascending: true)
+            d.set(true, forKey: "rememberSort")
+            left.sort(by: .name, ascending: false)
+            check(firsts() == ["b.txt", "b.txt"] && !right.ascending, "a sort remembered for the folder shows in both panes (got \(firsts()))")
+            right.sort(by: .name, ascending: true)
+            check(firsts() == ["a.txt", "a.txt"] && left.ascending, "and from the other pane too (got \(firsts()))")
+            wc.navigate(to: dirs[1])
+            later {
+                left.sort(by: .name, ascending: false)
+                check(firsts() == ["b.txt", "a.txt"], "a pane with another folder keeps that folder's sort (got \(firsts()))")
+                d.set("all", forKey: "sortScope")
+                left.sort(by: .name, ascending: false)
+                check(firsts() == ["b.txt", "b.txt"], "a sort remembered for every folder shows in a pane with another folder (got \(firsts()))")
+                wc.close()
+                for (k, v) in zip(keys, was) { if let v { d.set(v, forKey: k) } else { d.removeObject(forKey: k) } }
+                grouped()
+                done()
             }
         }
     }
