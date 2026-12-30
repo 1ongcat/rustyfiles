@@ -920,7 +920,7 @@ const ENOENT: u32 = 2;
 const ENOTDIR: u32 = 20;
 
 /// `UF_HIDDEN` from `<sys/stat.h>`: hidden in Finder without a leading dot (`chflags hidden`).
-const UF_HIDDEN: u32 = 0x8000;
+pub(crate) const UF_HIDDEN: u32 = 0x8000;
 
 /// Among an entry's attributes, above the ones Windows has: its stat failed.
 const UNREAD: u32 = 1 << 31;

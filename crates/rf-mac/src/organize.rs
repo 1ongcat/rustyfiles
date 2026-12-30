@@ -3,13 +3,21 @@
 //! (serde), so the Swift side can edit them as plain values; the plan comes back as JSON too.
 //! Running the plan (moves, renames, the Trash) and undoing it are the app's: it has the undo.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use aapl_darwin::sys::iopolicy::{DiskIoPolicy, ScopedDiskIoPolicy, ScopedVfsIoPolicy};
 use rf_core::organize::{self, Dest, FileFact, FileKind, PlanContext, ProtectedPaths, Rule, Unusable};
 use serde::Serialize;
+
+use crate::diskusage::{
+    AttrList, CMN_CRTIME, CMN_ERROR, CMN_FLAGS, CMN_MODTIME, CMN_NAME, CMN_OBJTYPE,
+    CMN_RETURNED_ATTRS, EINVAL, ENOTSUP, FILE_DATALENGTH, SF_DATALESS, VDIR, next_batch,
+};
 
 static ENGLISH: AtomicBool = AtomicBool::new(true);
 
@@ -89,40 +97,101 @@ struct OutPlan {
 }
 
 /// The files rules look at: each enabled rule's folder (and the folders below it when the rule
-/// says so), one stat per file. Hidden files are marked: the engine leaves them alone.
+/// says so). Uses `getattrlistbulk(2)` to avoid per-file `lstat` storms and skips `SF_DATALESS`
+/// cloud-only directories during deep walks; runs under scoped `IOPOL_UTILITY` so the caller's
+/// thread policy is restored when planning finishes.
 fn facts(rules: &[Rule]) -> Vec<FileFact> {
-    let mut seen = std::collections::HashSet::new();
+    let _io = ScopedDiskIoPolicy::enter(DiskIoPolicy::Utility);
+    let _no_cloud = ScopedVfsIoPolicy::no_cloud_download();
+    let _no_atime = ScopedVfsIoPolicy::no_atime_updates();
+    let mut seen = HashSet::new();
     let mut out = Vec::new();
-    fn ms(t: std::io::Result<std::time::SystemTime>) -> i64 {
-        t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64)
-    }
-    fn walk(dir: &Path, deep: bool, out: &mut Vec<FileFact>, seen: &mut std::collections::HashSet<PathBuf>) {
-        let Ok(rd) = std::fs::read_dir(dir) else { return };
-        for e in rd.flatten() {
-            let p = e.path();
-            let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
-            let name = e.file_name().to_string_lossy().into_owned();
-            // a package (an app, a bundle) is one file to the user
-            let package = meta.is_dir() && name.contains('.') && !name.starts_with('.');
-            if meta.is_dir() && !package {
-                if deep && !name.starts_with('.') {
-                    walk(&p, deep, out, seen);
-                }
-                continue;
-            }
-            if !seen.insert(p.clone()) {
-                continue;
-            }
-            let ext = name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
-            let mut f = FileFact::new(&p, if package { 0 } else { meta.len() }, ms(meta.modified()), ms(meta.created()), classify(&ext));
-            f.hidden = name.starts_with('.');
-            out.push(f);
-        }
-    }
     for r in rules.iter().filter(|r| r.enabled) {
         walk(&r.folder, r.subfolders, &mut out, &mut seen);
     }
     out
+}
+
+fn walk(dir: &Path, deep: bool, out: &mut Vec<FileFact>, seen: &mut HashSet<PathBuf>) {
+    match walk_bulk(dir, deep, out, seen) {
+        Ok(()) => {}
+        Err(e) if matches!(e.raw_os_error(), Some(ENOTSUP | EINVAL)) => {
+            walk_fallback(dir, deep, out, seen);
+        }
+        Err(_) => {}
+    }
+}
+
+fn walk_bulk(dir: &Path, deep: bool, out: &mut Vec<FileFact>, seen: &mut HashSet<PathBuf>) -> std::io::Result<()> {
+    let folder = std::fs::File::open(dir)?;
+    let mut want = AttrList {
+        bitmapcount: 5,
+        reserved: 0,
+        commonattr: CMN_RETURNED_ATTRS | CMN_ERROR | CMN_NAME | CMN_OBJTYPE | CMN_CRTIME | CMN_MODTIME | CMN_FLAGS,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: FILE_DATALENGTH,
+        forkattr: 0,
+    };
+    let mut subdirs = Vec::new();
+    while next_batch(&folder, &mut want, 0, |e| {
+        if e.error != 0 || e.name.is_empty() || e.name == b"." || e.name == b".." {
+            return;
+        }
+        let os_name = OsStr::from_bytes(e.name);
+        let name = os_name.to_string_lossy();
+        let p = dir.join(os_name);
+        let is_dir = e.kind == VDIR;
+        // a package (an app, a bundle) is one file to the user
+        let package = is_dir && name.contains('.') && !name.starts_with('.');
+        if is_dir && !package {
+            if deep && !name.starts_with('.') && e.flags & SF_DATALESS == 0 {
+                subdirs.push(p);
+            }
+            return;
+        }
+        if !seen.insert(p.clone()) {
+            return;
+        }
+        let ext = name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
+        let size = if package { 0 } else { e.bytes };
+        let mut f = FileFact::new(&p, size, e.mtime_ms, e.crtime_ms, classify(&ext));
+        f.hidden = name.starts_with('.') || e.flags & crate::UF_HIDDEN != 0;
+        out.push(f);
+    })? {}
+    drop(folder);
+    for sub in subdirs {
+        walk(&sub, deep, out, seen);
+    }
+    Ok(())
+}
+
+/// Fallback for mounts that do not support `getattrlistbulk(2)`.
+fn walk_fallback(dir: &Path, deep: bool, out: &mut Vec<FileFact>, seen: &mut HashSet<PathBuf>) {
+    fn ms(t: std::io::Result<std::time::SystemTime>) -> i64 {
+        t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64)
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+        let name = e.file_name().to_string_lossy().into_owned();
+        // a package (an app, a bundle) is one file to the user
+        let package = meta.is_dir() && name.contains('.') && !name.starts_with('.');
+        if meta.is_dir() && !package {
+            if deep && !name.starts_with('.') {
+                walk_fallback(&p, deep, out, seen);
+            }
+            continue;
+        }
+        if !seen.insert(p.clone()) {
+            continue;
+        }
+        let ext = name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
+        let mut f = FileFact::new(&p, if package { 0 } else { meta.len() }, ms(meta.modified()), ms(meta.created()), classify(&ext));
+        f.hidden = name.starts_with('.');
+        out.push(f);
+    }
 }
 
 /// The plan for these rules (JSON array of `organize::Rule`); `only`: just the rule with this id.
@@ -231,6 +300,45 @@ mod tests {
             let dest = s["dest"].as_str().unwrap();
             assert!(dest.starts_with(&d.join("Pictures").display().to_string()), "{dest}");
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn bulk_walk_recurses_skips_hidden_dirs_and_treats_packages_as_files() {
+        let d = std::env::temp_dir().join(format!("rf-mac-organize-deep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let src = d.join("src");
+        let dest = d.join("out");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::create_dir_all(src.join(".hidden_dir")).unwrap();
+        std::fs::create_dir_all(src.join("Demo.app/Contents")).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(src.join("top.jpg"), b"a").unwrap();
+        std::fs::write(src.join("sub/nested.jpg"), b"bb").unwrap();
+        std::fs::write(src.join(".hidden_dir/skip.jpg"), b"ccc").unwrap();
+        std::fs::write(src.join("Demo.app/Contents/inside.jpg"), b"dddd").unwrap();
+
+        let rules = format!(
+            r#"[{{"id":1,"name":"DeepPics","enabled":true,"folder":"{}","subfolders":true,"conditions":[{{"type":"extension","list":["jpg"]}}],"action":{{"type":"move_to","folder":"{}"}}}}]"#,
+            src.display(),
+            dest.display()
+        );
+        let plan: serde_json::Value = serde_json::from_str(&organize_plan(rules, None)).unwrap();
+        let mut sources: Vec<String> = plan["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["source"].as_str().unwrap().to_string())
+            .collect();
+        sources.sort();
+        assert_eq!(
+            sources,
+            vec![
+                src.join("sub/nested.jpg").display().to_string(),
+                src.join("top.jpg").display().to_string(),
+            ],
+            "{plan}"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
