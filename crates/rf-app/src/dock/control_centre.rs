@@ -196,7 +196,7 @@ struct Live {
     media: Media,
     _mic: Subscription,
     wifi: wifi::Wifi,
-    _bluetooth: Subscription,
+    bluetooth: bluetooth::Bluetooth,
     _toggles: Subscription,
     _battery: Option<Subscription>,
     brightness: brightness::Screens,
@@ -670,6 +670,9 @@ impl CcView {
         self.shown = true;
         self.closing = false;
         self.anim = None;
+        if let Some(live) = &self.live {
+            live.bluetooth.refresh();
+        }
         if self.take_detail_ask(cx) {
             self.refit(cx);
         }
@@ -771,6 +774,12 @@ impl CcView {
             && let Some(live) = &self.live
         {
             live.wifi.scan();
+        }
+        // and Bluetooth is read afresh when its list opens
+        if self.is_open(Detail::Bluetooth)
+            && let Some(live) = &self.live
+        {
+            live.bluetooth.refresh();
         }
         // and the mixer is read when it opens out
         if self.is_open(Detail::Mixer) {
@@ -965,15 +974,30 @@ impl CcView {
             return;
         }
         let (address, connect) = (address.to_string(), !connected);
-        let asked = address.clone();
-        std::thread::spawn(move || {
-            if let Err(e) = btaudio::set_connected(&asked, connect) {
-                log::warn!("control centre: the Bluetooth device's sound was not {}: {e}", if connect { "connected" } else { "let go" });
-            }
-        });
-        self.bt_busy = Some((address, connect, Instant::now()));
+        if self.bt_busy.as_ref().is_some_and(|(a, c, at)| a.eq_ignore_ascii_case(&address) && *c == connect && at.elapsed() < BT_WAIT) {
+            return;
+        }
+        let started = Instant::now();
+        self.bt_busy = Some((address.clone(), connect, started));
         self.redraw_in(BT_WAIT + Duration::from_millis(100), cx);
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            let asked = address.clone();
+            let result = cx.background_executor().spawn(async move { btaudio::set_connected(&asked, connect) }).await;
+            if let Err(e) = &result {
+                log::warn!("control centre: the Bluetooth device's sound was not {}: {e}", if connect { "connected" } else { "let go" });
+            }
+            let _ = this.update(cx, |me, cx| {
+                if result.is_err() && me.bt_busy.as_ref().is_some_and(|(_, _, at)| *at == started) {
+                    me.bt_busy = None;
+                }
+                if let Some(live) = &me.live {
+                    live.bluetooth.refresh();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Starts what runs while the panel is open: the media session, Wi-Fi, Bluetooth, the battery (if there is one), the brightness,
@@ -1011,7 +1035,7 @@ impl CcView {
         let brightness = brightness::open_all(external, move |list| {
             let _ = t_br.unbounded_send(Ev::Brightness(list.to_vec()));
         });
-        self.live = Some(Live { media, _mic: mic, wifi, _bluetooth: bluetooth, _toggles: toggles_sub, _battery: battery, brightness });
+        self.live = Some(Live { media, _mic: mic, wifi, bluetooth, _toggles: toggles_sub, _battery: battery, brightness });
         network::refresh();
         let events = cx.spawn(async move |this, cx| {
             while let Some(ev) = rx.next().await {
@@ -1145,6 +1169,9 @@ impl CcView {
             Ev::Bluetooth(b) => {
                 if self.bt_ask.is_some_and(|(on, _)| (b.power == RadioPower::On) == on) {
                     self.bt_ask = None;
+                }
+                if self.bt_busy.as_ref().is_some_and(|(addr, want, at)| cc_model::bt_busy_done((addr, *want, at.elapsed().as_millis() as u64), &b, BT_WAIT.as_millis() as u64)) {
+                    self.bt_busy = None;
                 }
                 self.bluetooth = Some(b);
             }
@@ -1601,7 +1628,10 @@ impl CcView {
                 },
                 Tile::Bluetooth => {
                     let b = self.bt_now().unwrap_or_default();
-                    self.tile("cc-bluetooth", cc_model::bluetooth_icon(&b), cc_model::bluetooth_text(&b, words), None, look, act, Some(Switch::Radio(RadioKind::Bluetooth)), cx)
+                    let connecting = self.bt_busy.as_ref().is_some_and(|(addr, want, at)| {
+                        *want && at.elapsed() < BT_WAIT && b.devices.iter().any(|d| d.address.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(addr)) && !d.connected)
+                    });
+                    self.tile("cc-bluetooth", cc_model::bluetooth_icon(&b), cc_model::bluetooth_tile_text(&b, connecting, words), None, look, act, Some(Switch::Radio(RadioKind::Bluetooth)), cx)
                 }
                 Tile::Battery => {
                     let b = self.battery.unwrap_or_default();
@@ -1978,12 +2008,17 @@ impl CcView {
     /// A [`Self::detail_row`] whose middle is `body` (it takes the room that is left).
     #[allow(clippy::too_many_arguments)]
     fn detail_row_body(&self, id: (&'static str, usize), icon: Option<L>, body: impl IntoElement, note: Option<String>, mark: Option<L>, look: &Look, click: Option<RowClick>, cx: &mut Context<Self>) -> AnyElement {
+        self.detail_row_sized(id, cc_model::DETAIL_ROW_H, icon, body, note, mark, look, click, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn detail_row_sized(&self, id: (&'static str, usize), height: f32, icon: Option<L>, body: impl IntoElement, note: Option<String>, mark: Option<L>, look: &Look, click: Option<RowClick>, cx: &mut Context<Self>) -> AnyElement {
         let (hover, pressed) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla());
         let secondary = look.pal.text_secondary().hsla();
         let ring = look.accent;
         let row = h_flex()
             .id(id)
-            .h(px(cc_model::DETAIL_ROW_H))
+            .h(px(height))
             .flex_shrink_0()
             .px(px(8.))
             .gap(px(8.))
@@ -2338,7 +2373,12 @@ impl CcView {
                         L::Bluetooth
                     };
                     // what was asked of its sound a moment ago, while Bluetooth has not yet said so
-                    let busy = self.bt_busy.as_ref().filter(|(a, connect, at)| d.address.as_deref() == Some(a.as_str()) && at.elapsed() < BT_WAIT && *connect != d.connected).map(|(_, connect, _)| *connect);
+                    let busy = cc_model::bt_busy_for(
+                        self.bt_busy.as_ref().map(|(a, c, at)| (a.as_str(), *c, at.elapsed().as_millis() as u64)),
+                        d.address.as_deref(),
+                        d.connected,
+                        BT_WAIT.as_millis() as u64,
+                    );
                     let state = match busy {
                         Some(true) => Some(t!("Bağlanıyor…")),
                         Some(false) => Some(t!("Bağlantı kesiliyor…")),
@@ -2353,13 +2393,14 @@ impl CcView {
                     });
                     let row = match state {
                         Some(state) => {
-                            // (two lines in the height of one row, so that the card's height stays what `cc_model` counts)
                             let body = v_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .child(div().line_height(px(15.)).truncate().child(d.name.clone()))
-                                .child(div().text_size(px(11.)).line_height(px(13.)).text_color(look.pal.text_secondary().hsla()).truncate().child(state));
-                            self.detail_row_body(("cc-bt-device", i), Some(icon), body, battery, None, look, click, cx)
+                                .justify_center()
+                                .gap(px(1.))
+                                .child(div().line_height(px(18.)).truncate().child(d.name.clone()))
+                                .child(div().text_xs().line_height(px(16.)).text_color(look.pal.text_secondary().hsla()).truncate().child(state));
+                            self.detail_row_sized(("cc-bt-device", i), cc_model::DETAIL_TWO_LINE_ROW_H, Some(icon), body, battery, None, look, click, cx)
                         }
                         None => self.detail_row(("cc-bt-device", i), Some(icon), d.name.clone(), battery, None, look, click, cx),
                     };
