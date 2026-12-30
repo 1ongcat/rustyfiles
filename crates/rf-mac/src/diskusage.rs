@@ -116,13 +116,19 @@ impl DiskScan {
         if std::thread::Builder::new()
             .name("rf-diskusage".into())
             .spawn(move || {
+                crate::apply_background_io_policy();
                 let dev = std::fs::metadata(&path).map(|m| m.dev()).unwrap_or(0);
                 let firmlinks = std::fs::read_to_string("/usr/share/firmlinks").unwrap_or_default();
                 let skip = data_copies(&firmlinks, &path);
                 let w = Walk { dev, skip, cancelled, entries, bytes, unreadable, folders, linked: Mutex::new(HashSet::new()) };
                 // the walk's threads wait on the disk more than they compute, and it must not
                 // take the threads the rest of the app uses
-                match rayon::ThreadPoolBuilder::new().num_threads(THREADS).thread_name(|i| format!("rf-diskusage-{i}")).build() {
+                match rayon::ThreadPoolBuilder::new()
+                    .num_threads(THREADS)
+                    .thread_name(|i| format!("rf-diskusage-{i}"))
+                    .start_handler(|_| crate::apply_background_io_policy())
+                    .build()
+                {
                     Ok(pool) => pool.install(|| w.dir(&path, &top, None)),
                     Err(_) => w.dir(&path, &top, None),
                 }
@@ -484,6 +490,9 @@ pub(crate) fn next_batch(
 
 pub(crate) const CMN_NAME: u32 = 0x0000_0001;
 pub(crate) const CMN_OBJTYPE: u32 = 0x0000_0008;
+pub(crate) const CMN_CRTIME: u32 = 0x0000_0200;
+pub(crate) const CMN_MODTIME: u32 = 0x0000_0400;
+pub(crate) const CMN_ACCESSMASK: u32 = 0x0002_0000;
 pub(crate) const CMN_FLAGS: u32 = 0x0004_0000;
 pub(crate) const CMN_FILEID: u32 = 0x0200_0000;
 pub(crate) const CMN_ERROR: u32 = 0x2000_0000;
@@ -492,9 +501,10 @@ pub(crate) const DIR_MOUNTSTATUS: u32 = 0x0000_0004;
 pub(crate) const FILE_LINKCOUNT: u32 = 0x0000_0001;
 pub(crate) const FILE_ALLOCSIZE: u32 = 0x0000_0004;
 pub(crate) const FILE_DATALENGTH: u32 = 0x0000_0200;
-const MNTSTATUS_MNTPOINT: u32 = 0x0000_0001;
+pub(crate) const MNTSTATUS_MNTPOINT: u32 = 0x0000_0001;
 pub(crate) const VREG: u32 = 1;
 pub(crate) const VDIR: u32 = 2;
+pub(crate) const VLNK: u32 = 5;
 pub(crate) const EINVAL: i32 = 22;
 pub(crate) const ENOTSUP: i32 = 45;
 
@@ -505,6 +515,9 @@ pub(crate) struct Entry<'a> {
     pub(crate) error: u32,
     pub(crate) name: &'a [u8],
     pub(crate) kind: u32,
+    pub(crate) crtime_ms: i64,
+    pub(crate) mtime_ms: i64,
+    pub(crate) access_mask: u32,
     pub(crate) flags: u32,
     pub(crate) inode: u64,
     pub(crate) mount_status: u32,
@@ -516,11 +529,19 @@ pub(crate) struct Entry<'a> {
     pub(crate) clones: u32,
 }
 
+fn timespec_to_ms(sec: i64, nsec: i64) -> i64 {
+    if sec < 0 || nsec < 0 {
+        return 0;
+    }
+    sec.saturating_mul(1000).saturating_add(nsec / 1_000_000)
+}
+
 /// Reads the record at the start of `b`: its length, the bits of what it holds, then those
 /// attributes in the order of their bits (the error first), packed at 4 bytes.
 fn parse(b: &[u8]) -> Option<Entry<'_>> {
     let u32_at = |at: usize| Some(u32::from_ne_bytes(b.get(at..at + 4)?.try_into().ok()?));
     let u64_at = |at: usize| Some(u64::from_ne_bytes(b.get(at..at + 8)?.try_into().ok()?));
+    let i64_at = |at: usize| Some(i64::from_ne_bytes(b.get(at..at + 8)?.try_into().ok()?));
     let mut e = Entry { length: u32_at(0)? as usize, ..Entry::default() };
     if e.length < 24 || e.length > b.len() {
         return None;
@@ -544,6 +565,17 @@ fn parse(b: &[u8]) -> Option<Entry<'_>> {
     }
     if common & CMN_OBJTYPE != 0 {
         e.kind = u32_at(next(4))?;
+    }
+    if common & CMN_CRTIME != 0 {
+        let ts = next(16);
+        e.crtime_ms = timespec_to_ms(i64_at(ts)?, i64_at(ts + 8)?);
+    }
+    if common & CMN_MODTIME != 0 {
+        let ts = next(16);
+        e.mtime_ms = timespec_to_ms(i64_at(ts)?, i64_at(ts + 8)?);
+    }
+    if common & CMN_ACCESSMASK != 0 {
+        e.access_mask = u32_at(next(4))?;
     }
     if common & CMN_FLAGS != 0 {
         e.flags = u32_at(next(4))?;

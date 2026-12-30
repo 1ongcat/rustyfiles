@@ -33,6 +33,9 @@ serde_json = "1"
 # updates, as on Windows: the same Velopack (with its one change, see vendor/velopack/VENDORED.md),
 # reading the osx channel of the same GitHub releases
 velopack = { path = "../../vendor/velopack" }
+# XNU / Darwin native primitives (zero third-party dylibs, 100% macOS system libraries)
+aapl_darwin = { path = "../../../../../aapl_kit/crates/aapl_darwin" }
+aapl_io = { path = "../../../../../aapl_kit/crates/aapl_io", features = ["storage"] }
 
 [dev-dependencies]
 zip = { version = "9.3", default-features = false, features = ["deflate-flate2-zlib-rs", "deflate64", "aes-crypto"] }

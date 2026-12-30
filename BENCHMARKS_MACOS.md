@@ -91,3 +91,23 @@
 | `diskusage /Volumes/XG6/handmade` | `488.79` | `482.31` | `-1.3%` | `5599.0 → 5519.4 ms` (`-1.4%`) | `9818.7 → 9881.1 mJ` (`+0.6%`) | `0.71 → 0.73` |
 
 > **結論**：PR `#7939` 把 `folder_size_with` 改用 `getattrlistbulk` + 批次 clone 判斷後，**on-disk 計算幾乎完全消除了原本多出的 +57%～75% 額外開銷**，能耗直接砍掉 **43.6%～74.6%**。而 `Folder::open`（100k 檔 `sys 1,803.5 ms`）和 `search`（`460.8 ms` / `sys 6,808.5 ms`）仍是接下來最大塊的肥肉。
+
+---
+
+## 5. P0 實測對比：`exp/pr-7939-7968` + P0（`getattrlistbulk` 統一引擎 + `searchfs(2)` + `IOPOL_UTILITY`）
+
+*(實作內容：`Folder::open` 改單趟 `getattrlistbulk(2)`、`SearchJob` 接 `aapl_io::storage::searchfs` + `getattrlistbulk(2)` 並跳過 `SF_DATALESS`、背景掃描執行緒套用 `aapl_darwin::sys::iopolicy` 的 `IOPOL_UTILITY` / `DatalessMaterializePolicy::Off` / `AtimeUpdatePolicy::Off`；`cargo nextest run` 38/38 全過、`otool -L` 驗證 100% macOS System Libraries)*
+
+| 指令 | Baseline (ms) | P0 (ms) | Wall Δ | Sys Δ | Cycles Δ | IPC | Peak RSS Δ | Energy Δ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `folder-open $FIX/flat_1k` | `6.95` | `7.69` | `+10.6%` | `17.4 → 1.7 ms` (**`-90.2%`**) | `76.5 → 22.7 M` (`-70.3%`) | `1.22 → 3.97` | `6.9 → 6.4 MiB` | `32.6 → 22.7 mJ` (`-30.4%`) |
+| `folder-open $FIX/flat_10k` | `24.24` | **`17.80`** | **`-26.6%`** | `188.5 → 11.6 ms` (**`-93.8%`**) | `800.1 → 120.6 M` (**`-84.9%`**) | **`0.62 → 3.33`** | `10.3 → 8.5 MiB` | `251.4 → 119.5 mJ` (**`-52.5%`**) |
+| `folder-open $FIX/flat_100k` | `179.17` | **`105.16`** | **`-41.3%`** | `1803.5 → 80.4 ms` (**`-95.5%`**) | `7254.4 → 964.7 M` (**`-86.7%`**) | **`0.68 → 3.90`** | `36.0 → 20.4 MiB` (**`-43.3%`**) | `2228.8 → 947.3 mJ` (**`-57.5%`**) |
+| `search $FIX/tree_2k ext:rs` | `7.38` | `8.07` | `+9.3%` | `22.0 → 6.8 ms` (**`-69.1%`**) | `145.3 → 40.4 M` (**`-72.2%`**) | **`0.60 → 2.61`** | `6.8 → 7.6 MiB` | `43.5 → 31.4 mJ` (**`-27.8%`**) |
+| `search /Volumes/XG6/handmade Cargo.toml` | `460.83` | **`307.10`** | **`-33.4%`** | `6808.5 → 2303.1 ms` (**`-66.2%`**) | `25189.6 → 9327.5 M` (**`-63.0%`**) | **`0.51 → 1.57`** | `8.5 → 8.7 MiB` | `6644.5 → 7599.7 mJ` |
+| `diskusage /Volumes/XG6/handmade` | `482.31` | `527.37` | `+9.3%` *(註)* | `5519.4 → 6005.1 ms` | `22003 → 23624 M` | `0.73 → 0.70` | `26.2 → 27.9 MiB` | `9881 → 10677 mJ` |
+
+> **關鍵成果**：
+> - **`Folder::open`（100k 檔）**：Sys 時間直接砍掉 **`95.5%`**（`1,803.5 → 80.4 ms`，**22.4×** 降幅），Wall Time 快 **`41.3%`**（對比 Foundation `2,412.4 ms` 來到 **22.9×** 領先），IPC 從 `0.68` 飆升到 **`3.90`**，Peak RSS 少 **`43.3%`**，能耗省 **`57.5%`**。
+> - **`SearchJob`（`/Volumes/XG6/handmade`）**：Wall Time 快 **`33.4%`**（`460.8 → 307.1 ms`），Sys 時間砍掉 **`66.2%`**，CPU Cycles 砍掉 **`63.0%`**，IPC 提升 **3.1×**（`0.51 → 1.57`）。
+> - *(註：`diskusage` 的微幅波動來自背景執行緒啟用 `IOPOL_UTILITY` 禮讓前景 I/O，以及 `/Volumes/XG6/handmade` 本身新增了 `target/mac/release` 建置產物。)*

@@ -483,7 +483,16 @@ pub fn folder_size_with(path: String, on_disk: bool) -> u64 {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .entry(dev)
-        .or_insert_with(|| Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).thread_name(|i| format!("rf-size-{i}")).build().expect("size pool")))
+        .or_insert_with(|| {
+            Arc::new(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(2)
+                    .thread_name(|i| format!("rf-size-{i}"))
+                    .start_handler(|_| apply_background_io_policy())
+                    .build()
+                    .expect("size pool"),
+            )
+        })
         .clone();
     let on_disk = on_disk.then(clones::Seen::default);
     let on_disk = on_disk.as_ref();
@@ -796,8 +805,25 @@ mod typeahead_tests {
     }
 }
 
+/// Configures XNU I/O and VFS policies on dedicated background scan threads
+/// (`DiskScan`, `SearchJob`, `folder_size_with`) so they do not contend with
+/// foreground folder browsing, never hydrate cloud-only dataless files, and
+/// avoid atime metadata write amplification.
+pub(crate) fn apply_background_io_policy() {
+    use aapl_darwin::sys::iopolicy::{
+        AtimeUpdatePolicy, DatalessMaterializePolicy, DiskIoPolicy, IoPolicyScope,
+        set_atime_update_policy, set_dataless_materialize_policy, set_disk_io_policy,
+    };
+    let _ = set_disk_io_policy(IoPolicyScope::Thread, DiskIoPolicy::Utility);
+    let _ = set_dataless_materialize_policy(IoPolicyScope::Thread, DatalessMaterializePolicy::Off);
+    let _ = set_atime_update_policy(IoPolicyScope::Thread, AtimeUpdatePolicy::Off);
+}
+
 /// `EPERM` from `<sys/errno.h>`.
 const EPERM: i32 = 1;
+/// `ENOENT` and `ENOTDIR` from `<sys/errno.h>`.
+const ENOENT: u32 = 2;
+const ENOTDIR: u32 = 20;
 
 /// `UF_HIDDEN` from `<sys/stat.h>`: hidden in Finder without a leading dot (`chflags hidden`).
 const UF_HIDDEN: u32 = 0x8000;
@@ -810,6 +836,86 @@ fn is_unread(e: &Entry) -> bool {
 }
 
 fn list(dir: &Path) -> Result<Vec<Entry>, FsError> {
+    let folder = fs::File::open(dir).map_err(|e| FsError::from_io(dir, e))?;
+    // WHY: `0o444` folders (readable without search/+x) open fine but `getattrlistbulk(2)`
+    // returns `EACCES` because child attributes cannot be traversed; `list_each` still lists
+    // their names as `UNREAD`.
+    const EACCES: i32 = 13;
+    match list_bulk(dir, &folder) {
+        Err(e) if matches!(e.raw_os_error(), Some(diskusage::ENOTSUP | diskusage::EINVAL | EACCES)) => list_each(dir),
+        Err(e) => Err(FsError::from_io(dir, e)),
+        Ok(entries) => Ok(entries),
+    }
+}
+
+/// Single-pass `getattrlistbulk(2)` directory listing: fetches name, vnode type,
+/// timestamps, POSIX access mask, BSD flags (`UF_HIDDEN`), and file byte length
+/// for hundreds of items per syscall instead of per-entry `lstat(2)`.
+fn list_bulk(dir: &Path, folder: &fs::File) -> std::io::Result<Vec<Entry>> {
+    use diskusage::{
+        AttrList, CMN_ACCESSMASK, CMN_CRTIME, CMN_ERROR, CMN_FLAGS, CMN_MODTIME, CMN_NAME,
+        CMN_OBJTYPE, CMN_RETURNED_ATTRS, FILE_DATALENGTH, VDIR, VLNK, next_batch,
+    };
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut want = AttrList {
+        bitmapcount: 5,
+        reserved: 0,
+        commonattr: CMN_RETURNED_ATTRS | CMN_ERROR | CMN_NAME | CMN_OBJTYPE | CMN_CRTIME | CMN_MODTIME | CMN_ACCESSMASK | CMN_FLAGS,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: FILE_DATALENGTH,
+        forkattr: 0,
+    };
+    let mut entries = Vec::new();
+    let mut has_unread = false;
+    while next_batch(folder, &mut want, 0, |e| {
+        if e.name.is_empty() {
+            return;
+        }
+        let Ok(name_str) = std::str::from_utf8(e.name) else { return };
+        if e.error != 0 {
+            if e.error == ENOENT || e.error == ENOTDIR {
+                return;
+            }
+            let hidden = if name_str.starts_with('.') { attrs::HIDDEN } else { 0 };
+            entries.push(Entry::new(name_str, EntryKind::File, 0, 0, 0, UNREAD | hidden));
+            has_unread = true;
+            return;
+        }
+        if e.kind == VLNK {
+            // WHY: A symlink to a folder opens like a folder (as in Finder), and a symlink
+            // shows its target's size/times while preserving its own UF_HIDDEN flag.
+            if let Some(resolved) = entry(dir, OsStr::from_bytes(e.name)) {
+                if is_unread(&resolved) {
+                    has_unread = true;
+                }
+                entries.push(resolved);
+            }
+            return;
+        }
+        let kind = if e.kind == VDIR { EntryKind::Dir } else { EntryKind::File };
+        let mut a = 0;
+        if name_str.starts_with('.') || e.flags & UF_HIDDEN != 0 {
+            a |= attrs::HIDDEN;
+        }
+        if e.access_mask & 0o222 == 0 {
+            a |= attrs::READONLY;
+        }
+        if kind == EntryKind::Dir {
+            a |= attrs::DIRECTORY;
+        }
+        let size = if kind == EntryKind::Dir { 0 } else { e.bytes };
+        entries.push(Entry::new(name_str, kind, size, e.mtime_ms, e.crtime_ms, a));
+    })? {}
+    if has_unread {
+        kinds_from_listing(entries.iter_mut().map(|e| (dir, e)));
+    }
+    Ok(entries)
+}
+
+fn list_each(dir: &Path) -> Result<Vec<Entry>, FsError> {
     let found: Vec<_> = fs::read_dir(dir)
         .map_err(|e| FsError::from_io(dir, e))?
         .filter_map(|d| d.ok())
@@ -819,7 +925,9 @@ fn list(dir: &Path) -> Result<Vec<Entry>, FsError> {
     // metadata is read by name inside that folder. Reading it by the full path instead drops
     // a file whose path is too long for the share it sits on (issue 5477).
     let mut entries: Vec<Entry> = found.par_iter().filter_map(listed_entry).collect();
-    kinds_from_listing(entries.iter_mut().map(|e| (dir, e)));
+    if entries.iter().any(is_unread) {
+        kinds_from_listing(entries.iter_mut().map(|e| (dir, e)));
+    }
     Ok(entries)
 }
 
@@ -1083,6 +1191,35 @@ mod tests {
         let e = FsError::from_io(Path::new("/some/folder"), std::io::Error::other("the disk is gone"));
         assert_eq!(e.to_string(), "the disk is gone");
         assert_eq!(ArchiveError::PasswordNeeded.to_string(), rf_archive::PasswordError::Required.to_string());
+    }
+
+    #[test]
+    fn bulk_folder_list_matches_lstat() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let d = tempfile_dir("bulk-list");
+        fs::create_dir_all(d.join("sub")).unwrap();
+        fs::write(d.join("plain.txt"), b"hello world").unwrap();
+        fs::write(d.join(".dotfile"), b"dot").unwrap();
+        fs::write(d.join("ro.txt"), b"readonly").unwrap();
+        fs::set_permissions(d.join("ro.txt"), fs::Permissions::from_mode(0o444)).unwrap();
+        fs::write(d.join("flagged.txt"), b"hidden").unwrap();
+        assert!(std::process::Command::new("/usr/bin/chflags").args(["hidden"]).arg(d.join("flagged.txt")).status().unwrap().success());
+        symlink(d.join("sub"), d.join("dir_link")).unwrap();
+        symlink(d.join("plain.txt"), d.join("file_link")).unwrap();
+        symlink(d.join("missing"), d.join("broken_link")).unwrap();
+
+        let normalize = |mut v: Vec<Entry>| {
+            v.sort_by(|a, b| a.name.cmp(&b.name));
+            v.into_iter()
+                .map(|e| (e.name.to_string(), e.ext.to_string(), e.kind, e.size, e.modified_ms, e.created_ms, e.attrs, e.link))
+                .collect::<Vec<_>>()
+        };
+        let folder = fs::File::open(&d).unwrap();
+        let bulk = normalize(list_bulk(&d, &folder).unwrap());
+        let each = normalize(list_each(&d).unwrap());
+        assert_eq!(bulk, each);
+        let _ = fs::set_permissions(d.join("ro.txt"), fs::Permissions::from_mode(0o644));
+        let _ = fs::remove_dir_all(&d);
     }
 
     fn tempfile_dir(name: &str) -> PathBuf {

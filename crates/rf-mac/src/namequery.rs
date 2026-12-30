@@ -93,6 +93,22 @@ impl NameQuery {
             None => self.words.iter().all(|w| contains_ignore_case(name, w)),
         }
     }
+
+    /// Returns a safe ASCII substring that `searchfs(2)` can use as a kernel
+    /// catalog pre-filter without risking Turkish `I`/`ı` case-folding misses.
+    pub(crate) fn searchfs_needle(&self) -> Option<String> {
+        let safe = |s: &str| s.len() >= 2 && s.is_ascii() && !s.contains(['i', 'I']);
+        if let Some(word) = self.words.iter().filter(|w| safe(w)).max_by_key(|w| w.len()) {
+            return Some(word.clone());
+        }
+        if self.pattern.is_none() && self.words.is_empty() && self.exts.exts.len() == 1 && self.exts.not_exts.is_empty() {
+            let ext = self.exts.exts.first()?;
+            if safe(ext) {
+                return Some(format!(".{ext}"));
+            }
+        }
+        None
+    }
 }
 
 #[cfg(test)]
