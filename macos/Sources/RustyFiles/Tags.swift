@@ -1,4 +1,5 @@
 import AppKit
+import CoreServices
 
 /// Tags (settings_view.rs `tags`): Finder's own tags, which every Mac app shares. rustyfiles
 /// keeps the list it offers (names and colours), finds tagged files with Spotlight, and renames
@@ -44,18 +45,26 @@ enum TagStore {
     ]
 
     /// The files that carry `name`, from Spotlight (only what it indexes).
+    /// Uses CoreServices `MDQuery` synchronously in-process instead of spawning `/usr/bin/mdfind`.
     nonisolated static func files(tagged name: String) -> [String] {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/mdfind")
-        let safe = name.replacingOccurrences(of: "\"", with: "").replacingOccurrences(of: "\\", with: "")
-        p.arguments = ["kMDItemUserTags == \"\(safe)\""]
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return [] }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        return String(decoding: data, as: UTF8.self).split(separator: "\n").map(String.init)
+        let escaped = name
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let expr = "kMDItemUserTags == \"\(escaped)\"" as CFString
+        guard let query = MDQueryCreate(kCFAllocatorDefault, expr, nil, nil) else { return [] }
+        MDQuerySetSearchScope(query, [kMDQueryScopeComputer] as CFArray, 0)
+        guard MDQueryExecute(query, CFOptionFlags(kMDQuerySynchronous.rawValue)) else { return [] }
+        let count = MDQueryGetResultCount(query)
+        var paths: [String] = []
+        paths.reserveCapacity(count)
+        for i in 0..<count {
+            guard let raw = MDQueryGetResultAtIndex(query, i) else { continue }
+            let item = Unmanaged<MDItem>.fromOpaque(raw).takeUnretainedValue()
+            if let path = MDItemCopyAttribute(item, kMDItemPath) as? String {
+                paths.append(path)
+            }
+        }
+        return paths
     }
 
     /// Gives `new` in place of `old` (nil: takes it away) on every file that has `old`.
