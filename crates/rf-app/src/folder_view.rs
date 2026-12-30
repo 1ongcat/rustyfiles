@@ -4739,6 +4739,25 @@ impl FolderView {
         .detach();
     }
 
+    /// A second pane at the folder `other` already shows begins with the list read there, not with an empty one and "0 items ·
+    /// Loading…" until the disk has answered. The folder is read all the same, and what it says takes the list's place.
+    pub(crate) fn start_from(&mut self, other: &Entity<Self>, cx: &mut Context<Self>) {
+        let entries = {
+            let o = other.read(cx);
+            let ready = !o.loading && o.error.is_none() && o.location().cloud_address().is_none() && same_folder(o.location(), self.location());
+            if !ready || !self.loading || o.entries.len() > STREAM_SORT_MAX {
+                return;
+            }
+            o.entries.clone()
+        };
+        let n = entries.len();
+        self.entries = entries;
+        self.entries_gen += 1;
+        // (as if its own listing had come to its end: the layout, the order and the marks of the folder follow from there)
+        self.apply(self.generation, vec![Msg::Done(Ok(n))], cx);
+        self.soft_reload(cx);
+    }
+
     /// Re-lists the current folder in the background and swaps the result in, keeping
     /// selection and scroll position (used by the folder watcher and after file operations).
     pub fn soft_reload(&mut self, cx: &mut Context<Self>) {
@@ -5930,7 +5949,7 @@ impl FolderView {
         // Small folders: keep fully sorted while streaming. Huge folders: append now, sort once at the end.
         if done && self.try_install_view(view) {
             // sorted on the listing thread
-        } else if done || self.entries.len() <= 20_000 {
+        } else if done || self.entries.len() <= STREAM_SORT_MAX {
             self.rebuild_visible();
         } else if self.group != GroupBy::None {
             // A rebuild sorts and groups everything, so one per batch would freeze the window: rebuild when the count has
@@ -17027,6 +17046,14 @@ const DEFAULT_ROW_SIZE: u8 = 1;
 /// What a listing that Windows refused says (`rf_win::listing::ListError::AccessDenied`).
 const ACCESS_DENIED: &str = "Erişim reddedildi";
 
+/// The longest list that is sorted on the interface thread while it is being read.
+const STREAM_SORT_MAX: usize = 20_000;
+
+/// Whether two views show the same folder on the disk (not a search, a tag or a place of the shell: what those list is not the folder's).
+fn same_folder(a: &Location, b: &Location) -> bool {
+    matches!((a, b), (Location::Path(a), Location::Path(b)) if a == b)
+}
+
 const SLOW_LOAD: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// Whether `path` is the drive root `root` ("D:\"), written with or without its backslash, in either case. Pure.
@@ -18266,6 +18293,17 @@ mod row_press_tests {
         for fills in [false, true] {
             assert_eq!(name_own_width(Some(250.), fills, 300, true, 1000.), Some(250.));
         }
+    }
+
+    /// The second pane takes the first one's list only when both show one folder on the disk.
+    #[test]
+    fn only_the_same_folder_lends_its_list() {
+        use super::{Location, same_folder};
+        let path = |p: &str| Location::Path(p.into());
+        assert!(same_folder(&path(r"C:\Demo"), &path(r"C:\Demo")));
+        assert!(!same_folder(&path(r"C:\Demo"), &path(r"C:\Demo\Photos")));
+        let search = Location::Search { root: r"C:\Demo".into(), query: "a".into() };
+        assert!(!same_folder(&search, &search) && !same_folder(&Location::Home, &Location::Home), "their lists are made another way");
     }
 
     /// Issue 5929: a box that starts only inside the columns of the Details view.
