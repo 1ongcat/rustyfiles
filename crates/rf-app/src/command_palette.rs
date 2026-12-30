@@ -93,6 +93,9 @@ fn commands() -> Vec<Cmd> {
         cmd!("Ara", "Ctrl+F", L::Search, FocusSearch),
         cmd!("Bu klasörü filtrele", "Ctrl+Shift+F", L::ListFilter, ToggleFilter),
         cmd!("Gizli öğeleri göster/gizle", "Ctrl+H", L::Eye, ToggleHidden),
+        // The View menu's switches can be given keys in Settings (issue 8033).
+        cmd!("Dosya uzantıları", "", L::FileType, ToggleFileExtensions),
+        cmd!("Küçük resimler", "", L::Image, ToggleThumbnails),
         cmd!("Detay görünümü", "Ctrl+Shift+1", L::List, ViewDetails),
         cmd!("Izgara görünümü", "Ctrl+Shift+2", L::LayoutGrid, ViewGrid),
         cmd!("Sütun görünümü", "Ctrl+Shift+3", L::Columns3, ViewColumns),
@@ -658,6 +661,19 @@ mod tests {
             let keys: Vec<_> = shortcuts.iter().filter(|row| row.2 == name).map(|row| row.1).collect();
             assert_eq!(keys, [""], "{name} in Keyboard shortcuts");
             assert!(!super::english_name(name).is_empty(), "{name} has an English search term");
+        }
+    }
+
+    #[test]
+    fn file_extensions_and_thumbnails_can_have_shortcuts_but_start_without_keys() {
+        let palette = commands();
+        let shortcuts = super::shortcut_entries();
+        for (name, label) in [("ToggleFileExtensions", "File extensions"), ("ToggleThumbnails", "Thumbnails")] {
+            let count = palette.iter().filter(|c| (c.action)().name().rsplit("::").next() == Some(name)).count();
+            assert_eq!(count, 1, "{name} in the palette");
+            let keys: Vec<_> = shortcuts.iter().filter(|row| row.2 == name).map(|row| row.1).collect();
+            assert_eq!(keys, [""], "{name} in Keyboard shortcuts");
+            assert_eq!(super::english_name(name), label);
         }
     }
 
