@@ -1739,9 +1739,44 @@ enum SelfTest {
                 check(!menu(atX: col.minX + 40).contains(String(localized: "Disk usage")),
                       "a right-click on a name opens the item's menu")
                 wc.close()
+                tabHistory(root)
                 done()
             }
         }
+    }
+
+    /// "Continue where you left off" keeps where each tab was before and the tabs closed.
+    private static func tabHistory(_ root: URL) {
+        let dirs = ["a", "b", "c"].map { root.appendingPathComponent("tab-history").appendingPathComponent($0, isDirectory: true) }
+        for d in dirs { try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true) }
+        func name(_ w: BrowserWindowController) -> String { w.current.lastPathComponent }
+        let wc = BrowserWindowController(url: dirs[0])
+        wc.navigate(to: dirs[1])
+        wc.navigate(to: dirs[2])
+        wc.goBack(nil)
+        wc.openTab(dirs[0], activate: true)
+        wc.closeTab(nil)
+        let saved = (try? JSONEncoder().encode(wc.session)).flatMap { try? JSONDecoder().decode(Sessions.Window.self, from: $0) }
+        wc.close()
+        guard let saved else { return check(false, "a session with its history is written and read") }
+        let again = BrowserWindowController(url: root)
+        again.restore(saved.tabs, active: saved.active, history: saved)
+        let opened = name(again)
+        again.goBack(nil)
+        let before = name(again)
+        again.goForward(nil)
+        again.goForward(nil)
+        check([opened, before, name(again)] == ["b", "a", "c"], "a tab opened again goes Back and Forward to where it was (got \(opened), \(before), \(name(again)))")
+        again.reopenClosedTab(nil)
+        check(again.tabURLs.count == 2 && again.tabURLs.last?.lastPathComponent == "a", "⇧⌘T brings back a tab closed before the start")
+        // the first tab's folder is gone: the second keeps its own history
+        let gone = Sessions.Window(tabs: [dirs[0].path + "-gone", dirs[1].path], active: 0, back: [[dirs[0].path], [dirs[2].path]])
+        again.restore(gone.tabs, active: 0, history: gone)
+        again.goBack(nil)
+        check(name(again) == "c", "a tab left out takes its own history with it (got \(name(again)))")
+        again.close()
+        let old = try? JSONDecoder().decode([Sessions.Window].self, from: Data(#"[{"tabs":["/"],"active":0}]"#.utf8))
+        check(old?.first?.tabs == ["/"], "a session written before there was a history still opens")
     }
 
     /// tags show as dots beside the name while the Tags column is off, at once when given from the
