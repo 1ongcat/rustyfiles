@@ -1661,6 +1661,25 @@ pub fn extras_not_in(extra: &[ExtraItem], existing: &[String]) -> Vec<ExtraItem>
     extra.iter().filter(|it| !existing.contains(&plain_label(&it.label))).cloned().collect()
 }
 
+/// Windows fills New only when it opens. Its verb is already available, whatever the menu language (issue 7936).
+fn has_new_submenu(hmenu: HMENU, verb: impl Fn(usize) -> String) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetMenuItemCount, GetMenuItemInfoW, MENUITEMINFOW, MFS_DISABLED, MIIM_ID, MIIM_STATE, MIIM_SUBMENU};
+    // SAFETY: the live menu belongs to this thread. Only the id, state and submenu handle are requested.
+    let n = unsafe { GetMenuItemCount(Some(hmenu)) };
+    (0..n).any(|i| {
+        let mut row = MENUITEMINFOW {
+            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_ID | MIIM_STATE | MIIM_SUBMENU,
+            ..Default::default()
+        };
+        unsafe { GetMenuItemInfoW(hmenu, i as u32, true, &mut row) }.is_ok()
+            && !row.hSubMenu.is_invalid()
+            && !row.fState.contains(MFS_DISABLED)
+            && (1..=0x7FFF).contains(&row.wID)
+            && verb((row.wID - 1) as usize).eq_ignore_ascii_case("New")
+    })
+}
+
 /// Remove only matching, readable top-level shell rows. Unnamed/owner-drawn rows and submenus
 /// without a readable caption stay intact rather than guessing what a handler meant.
 /// The hidden-command list is likewise populated from top-level rows in the Fluent menu.
@@ -1694,25 +1713,6 @@ fn remove_hidden_labels(hmenu: windows::Win32::UI::WindowsAndMessaging::HMENU, h
             }
         }
     }
-}
-
-/// Windows fills New only when it opens. Its verb is already available, whatever the menu language (issue 7936).
-fn has_new_submenu(hmenu: HMENU, verb: impl Fn(usize) -> String) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{GetMenuItemCount, GetMenuItemInfoW, MENUITEMINFOW, MFS_DISABLED, MIIM_ID, MIIM_STATE, MIIM_SUBMENU};
-    // SAFETY: the live menu belongs to this thread. Only the id, state and submenu handle are requested.
-    let n = unsafe { GetMenuItemCount(Some(hmenu)) };
-    (0..n).any(|i| {
-        let mut row = MENUITEMINFOW {
-            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-            fMask: MIIM_ID | MIIM_STATE | MIIM_SUBMENU,
-            ..Default::default()
-        };
-        unsafe { GetMenuItemInfoW(hmenu, i as u32, true, &mut row) }.is_ok()
-            && !row.hSubMenu.is_invalid()
-            && !row.fState.contains(MFS_DISABLED)
-            && (1..=0x7FFF).contains(&row.wID)
-            && verb((row.wID - 1) as usize).eq_ignore_ascii_case("New")
-    })
 }
 
 /// The words of every row of a menu, as [`plain_label`] gives them.
@@ -2027,7 +2027,13 @@ mod tests {
 
         let row = |id, label: &str| ExtraItem { id, label: label.into(), enabled: true };
         let ours = [row(MENU_NEW_FOLDER, "Yeni klasör\tCtrl+Shift+N"), row(MENU_NEW_TEXT, "Yeni metin belgesi"), row(3, "Yolu kopyala")];
-        for (verb, submenu, enabled, keep) in [("NeW", true, true, false), ("Other", true, true, true), ("New", false, true, true), ("New", true, false, true)] {
+        for (verb, submenu, enabled, hidden, keep) in [
+            ("NeW", true, true, false, false),
+            ("Other", true, true, false, true),
+            ("New", false, true, false, true),
+            ("New", true, false, false, true),
+            ("New", true, true, true, true),
+        ] {
             // SAFETY: the menu owns the submenu. The label lives until both are destroyed.
             unsafe {
                 let menu = CreatePopupMenu().unwrap();
@@ -2048,6 +2054,9 @@ mod tests {
                     item.fState = MFS_DISABLED;
                 }
                 InsertMenuItemW(menu, 0, true, &item).unwrap();
+                if hidden {
+                    super::remove_hidden_labels(menu, &|raw| raw == "新建(&W)");
+                }
                 let has_new = has_new_submenu(menu, |offset| {
                     assert_eq!(offset, 17);
                     verb.into()
