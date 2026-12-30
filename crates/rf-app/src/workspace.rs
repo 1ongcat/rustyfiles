@@ -2978,7 +2978,8 @@ fn route_ipc_step(msg: String, cx: &mut App) -> RouteStep {
     }
     if msg.trim() == rf_win::jumplist::NEW_WINDOW_ARG {
         let start = untargeted_launch_tab(cx.global::<crate::settings::Settings>());
-        return RouteStep::Done(crate::open_main_window_made(Some(start), None, None, cx));
+        // (in front: the taskbar's "New window" is asked while the other windows are minimized or behind another program, issue 8224)
+        return RouteStep::Done(crate::open_main_window_in_front(Some(start), cx).is_some());
     }
     // `rustyfiles --snip` while this one runs and no dock does (issue 2810): no window of ours comes forward for it
     if crate::snip::is_arg(Some(msg.trim())) {
