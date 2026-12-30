@@ -1324,31 +1324,31 @@
     },
     {
       "id": "toolbx-plus",
-      "name": "toolbx+",
-      "version": "0.6.0",
+      "name": "hasp",
+      "version": "0.7.0",
       "license": "MIT",
       "by": "community",
       "author": "UCursor",
       "experimental": true,
-      "source": "https://github.com/UCursor/toolbx-plus",
+      "source": "https://github.com/UCursor/hasp",
       "files": {
         "x64": {
-          "url": "https://github.com/UCursor/toolbx-plus/releases/download/v0.6.0/toolbx-plus-0.6.0-x64.zip",
-          "sha256": "c36ac7156395198ffdd75765163cb703092ce74e72b8fe2024b097e67bc66123",
-          "size": 536291
+          "url": "https://github.com/UCursor/hasp/releases/download/v0.7.0/toolbx-plus-0.7.0-x64.zip",
+          "sha256": "1b53e2aabc8d90cadabe753b180055c71be4894c39e7cdfb8e97bf0b589a17f8",
+          "size": 604063
         }
       },
       "uninstall": "--uninstall",
-      "icon": "https://raw.githubusercontent.com/UCursor/toolbx-plus/v0.6.0/assets/toolbx-plus-256.png",
-      "summary": "Offline color picker, UI-wrapping screen ruler, smooth screen zoom, hold-key shortcut guide, and app launcher for rustyfiles.",
-      "description": "A fast, lightweight, 100% offline native Rust utility add-on for rustyfiles. Includes an exact 1:1 color picker with wheel zoom and format cycling, a UI Automation screen ruler that wraps elements and measures point-to-point distances, smooth fixed-point bilinear whole-screen zoom, a translucent Ctrl/Alt hold shortcut guide showing Windows and toolbx+ shortcuts, and a searchable Start Menu app launcher with real icons. Follows rustyfiles' look.json live (Dark, Light, Black, Mica, Acrylic, Glass, accent, and font) with zero network calls, zero telemetry, and no WebView runtime.",
-      "usage": "Install it and open it from rustyfiles or the tray icon. Defaults: Alt+Q Color Picker, Alt+W Screen Ruler, Alt+E Screen Zoom, Alt+D App Launcher. Every shortcut can be rebound or turned off individually. Hold Ctrl or Alt without moving the mouse to view the shortcut guide; moving the mouse cancels it immediately. --uninstall removes the start-with-Windows entry and Start Menu shortcut; add --purge to remove saved data.",
+      "icon": "https://raw.githubusercontent.com/UCursor/hasp/v0.7.0/assets/toolbx-plus-256.png",
+      "summary": "Fast, offline utility tools for designers and AI workflows: color picker, ruler, screen zoom, element pin, shortcut guide, and app launcher.",
+      "description": "hasp (formerly toolbx+) is a fast, 100% offline native Rust utility suite for designers and AI workflows. Includes an exact color picker, UI-wrapping screen ruler, smooth whole-screen bilinear zoom, Element Pin (multi-select UI controls with PNG crops and AI-readable uimap/1 code wireframes), a translucent Ctrl/Alt hold shortcut guide, and a searchable Start Menu app launcher. Follows rustyfiles' look.json live with zero network calls, zero telemetry, zero background keyhooks, and no WebView runtime.",
+      "usage": "Install it and open it from rustyfiles or the tray icon. Defaults: Alt+Q Color Picker, Alt+W Ruler, Alt+E Screen Zoom, Alt+X Element Pin, Alt+D App Launcher. Every shortcut can be rebound or turned off individually. Hold Ctrl or Alt without moving the mouse to view shortcuts. In Element Pin, click controls to pin, press N for a note, Ctrl+C or Enter to copy, or Esc / shake / triple-click for the white cancel bubble.",
       "screenshots": [
-        "https://raw.githubusercontent.com/UCursor/toolbx-plus/v0.6.0/assets/screenshots/onboarding.png",
-        "https://raw.githubusercontent.com/UCursor/toolbx-plus/v0.6.0/assets/screenshots/tools.png",
-        "https://raw.githubusercontent.com/UCursor/toolbx-plus/v0.6.0/assets/screenshots/picker.png",
-        "https://raw.githubusercontent.com/UCursor/toolbx-plus/v0.6.0/assets/screenshots/appearance.png",
-        "https://raw.githubusercontent.com/UCursor/toolbx-plus/v0.6.0/assets/screenshots/shortcuts.png"
+        "https://raw.githubusercontent.com/UCursor/hasp/v0.7.0/assets/screenshots/onboarding.png",
+        "https://raw.githubusercontent.com/UCursor/hasp/v0.7.0/assets/screenshots/tools.png",
+        "https://raw.githubusercontent.com/UCursor/hasp/v0.7.0/assets/screenshots/picker.png",
+        "https://raw.githubusercontent.com/UCursor/hasp/v0.7.0/assets/screenshots/appearance.png",
+        "https://raw.githubusercontent.com/UCursor/hasp/v0.7.0/assets/screenshots/shortcuts.png"
       ]
     }
   ]
