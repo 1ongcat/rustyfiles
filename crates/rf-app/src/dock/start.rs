@@ -120,6 +120,17 @@ fn acts(shown: bool, closing: bool, now: Instant, quiet_until: Instant) -> bool 
     shown && !closing && now >= quiet_until
 }
 
+fn alphabet_step(cells: &[(char, Option<usize>)], at: usize, step: isize) -> usize {
+    let next_in = |delta: isize| {
+        // Count the empty places on the last row so Up and Down wrap in the same column.
+        let len = cells.len().next_multiple_of(delta.unsigned_abs()) as isize;
+        (1..len / delta.abs()).map(|i| (at as isize + i * delta).rem_euclid(len) as usize)
+            .find(|&i| cells.get(i).is_some_and(|(_, row)| row.is_some()))
+    };
+    // If this column has no other letters, take the next available one as Tab would.
+    next_in(step).or_else(|| next_in(step.signum())).unwrap_or(at)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AppMenuItem {
     Pin,
@@ -1952,11 +1963,7 @@ impl StartView {
             "up" => -(INDEX_COLS as isize),
             _ => return false,
         };
-        // Try the same column first on vertical movement; sparse letters may leave this column empty.
-        let len = cells.len() as isize;
-        let next_in = |delta: isize| (1..=len).map(|i| (at as isize + i * delta).rem_euclid(len) as usize)
-            .find(|&i| i != at && cells[i].1.is_some());
-        self.alphabet = next_in(step).or_else(|| next_in(step.signum())).or(Some(at));
+        self.alphabet = Some(alphabet_step(&cells, at, step));
         cx.notify();
         true
     }
@@ -2579,6 +2586,22 @@ mod tests {
     use super::{AppMenu, AppMenuItem, AUTO_START_EVERY, CELL_W, FieldAt, PAD, PANEL_H, PANEL_W, PowerAction, QUIET, acts, auto_start_due, pins_path, placeholder_for, power_icon, power_label, startpins};
     use crate::t;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn alphabet_arrows_wrap_in_the_same_column_even_with_a_short_last_row() {
+        use super::{startlist, Row, INDEX_COLS, alphabet_step};
+        let down = INDEX_COLS as isize;
+        for (turkish, last) in [(false, "Y"), (true, "W")] {
+            let rows = ["#", "A", "B", last, "Z"].map(|c| Row::Header(c.into()));
+            let cells = startlist::jump_index(&rows, turkish);
+            let index = |row| cells.iter().position(|(_, r)| *r == Some(row)).unwrap();
+            assert_eq!(alphabet_step(&cells, index(1), -down), index(3));
+            assert_eq!(alphabet_step(&cells, index(3), down), index(1));
+            let sparse = startlist::jump_index(&rows[..3], turkish);
+            assert_eq!(alphabet_step(&sparse, index(1), down), index(2));
+            assert_eq!(alphabet_step(&sparse, index(1), -down), index(0));
+        }
+    }
 
     /// Typing in Start with no rustyfiles running starts one without a window for the files, at once the first time and then not
     /// more than once a minute (one that cannot start is not started again at every keystroke).
