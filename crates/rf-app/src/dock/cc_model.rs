@@ -40,6 +40,8 @@ pub const IN_USE_H: f32 = 20.0;
 pub const DETAIL_PAD: f32 = 8.0;
 pub const DETAIL_HEAD_H: f32 = 32.0;
 pub const DETAIL_ROW_H: f32 = 30.0;
+/// A detail row with a subtitle line under its title (connected / connecting Bluetooth device).
+pub const DETAIL_TWO_LINE_ROW_H: f32 = 42.0;
 /// The rows a detail's card shows without the panel growing for it, when it has that many: see [`sections`].
 pub const DETAIL_USABLE_ROWS: usize = 5;
 /// A press on a radio's button is the state its tile shows for this long, while Windows has not yet said so.
@@ -965,6 +967,37 @@ pub fn bluetooth_text(s: &BluetoothSnapshot, w: Words) -> TileText {
         },
     };
     TileText { title: "Bluetooth".into(), subtitle, active: s.power == Power::On }
+}
+
+/// What the Bluetooth tile shows while an audio connect request is in flight: if nothing is connected yet, shows
+/// "Connecting…" instead of "On" so the tile stays consistent with the Bluetooth list below it.
+pub fn bluetooth_tile_text(s: &BluetoothSnapshot, connecting: bool, w: Words) -> TileText {
+    let mut text = bluetooth_text(s, w);
+    if connecting && s.power == Power::On && s.connected.is_empty() {
+        text.subtitle = (w.tr)("Bağlanıyor…").to_string();
+    }
+    text
+}
+
+/// Whether a pending connect (`true`) or disconnect (`false`) click is still active for `address`.
+/// Clears immediately once `connected` matches what was asked or `wait_ms` has elapsed.
+pub fn bt_busy_for(busy: Option<(&str, bool, u64)>, address: Option<&str>, connected: bool, wait_ms: u64) -> Option<bool> {
+    let (addr, want_connected, age_ms) = busy?;
+    let dev_addr = address?;
+    (dev_addr.eq_ignore_ascii_case(addr) && age_ms < wait_ms && want_connected != connected).then_some(want_connected)
+}
+
+/// Whether a pending Bluetooth sound action has finished (or been invalidated by radio off, device removal, or timeout)
+/// and should be cleared when `snap` arrives.
+pub fn bt_busy_done(busy: (&str, bool, u64), snap: &BluetoothSnapshot, wait_ms: u64) -> bool {
+    let (addr, want_connected, age_ms) = busy;
+    if snap.power != Power::On || age_ms >= wait_ms {
+        return true;
+    }
+    match snap.devices.iter().find(|d| d.address.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(addr))) {
+        Some(d) => d.connected == want_connected,
+        None => true,
+    }
 }
 
 pub fn battery_text(s: &BatterySnapshot, w: Words) -> TileText {
@@ -1928,6 +1961,37 @@ mod tests {
         assert!(!bluetooth_text(&bt(Power::Disabled, &[]), TR).active);
         // a radio that is off lists nobody even if a stale name were there
         assert_eq!(bluetooth_text(&bt(Power::Off, &["Kulaklık"]), TR).subtitle, "Kapalı");
+        // tile stays consistent while connecting with nothing else connected yet
+        assert_eq!(bluetooth_tile_text(&bt(Power::On, &[]), true, EN).subtitle, "Connecting…");
+        assert_eq!(bluetooth_tile_text(&bt(Power::On, &["Kulaklık"]), true, EN).subtitle, "Kulaklık");
+        assert_eq!(bluetooth_tile_text(&bt(Power::Off, &[]), true, EN).subtitle, "Off");
+    }
+
+    #[test]
+    fn bluetooth_busy_state_clears_as_soon_as_device_matches_target_state() {
+        use rf_win::sysstatus::bluetooth::Device;
+        let wait = 8_000;
+        let addr = "AA11BB22CC33";
+        // still waiting while disconnected and within timeout
+        assert_eq!(bt_busy_for(Some((addr, true, 500)), Some("aa11bb22cc33"), false, wait), Some(true));
+        // clears the instant the device is connected (or timeout elapses)
+        assert_eq!(bt_busy_for(Some((addr, true, 500)), Some(addr), true, wait), None);
+        assert_eq!(bt_busy_for(Some((addr, true, wait)), Some(addr), false, wait), None);
+        assert_eq!(bt_busy_for(Some((addr, true, 500)), Some("OTHER0000000"), false, wait), None);
+
+        let snap = |power, connected| BluetoothSnapshot {
+            available: true,
+            power,
+            devices: vec![Device { name: "Headset".into(), address: Some(addr.into()), connected, paired: true, audio: true, ..Default::default() }],
+            connected: if connected { vec!["Headset".into()] } else { Vec::new() },
+            version: None,
+        };
+        assert!(!bt_busy_done((addr, true, 500), &snap(Power::On, false), wait));
+        assert!(bt_busy_done((addr, true, 500), &snap(Power::On, true), wait), "reached target connected state");
+        assert!(bt_busy_done((addr, true, wait), &snap(Power::On, false), wait), "timed out");
+        assert!(bt_busy_done((addr, true, 500), &snap(Power::Off, false), wait), "radio turned off");
+        assert!(bt_busy_done(("MISSING00000", true, 500), &snap(Power::On, false), wait), "device vanished");
+        assert!(DETAIL_TWO_LINE_ROW_H >= 40.0 && DETAIL_TWO_LINE_ROW_H > DETAIL_ROW_H, "two-line Bluetooth row has room for both lines without clipping");
     }
 
     #[test]
