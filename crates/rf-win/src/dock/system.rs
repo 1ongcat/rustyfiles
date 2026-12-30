@@ -1511,6 +1511,7 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
 
                     TIMER_POLL => {
                         let _ = check_fullscreen(ctx);
+                        crate::workfit::front_window();
                         if ctx.band_deferred && !ctx.fullscreen.load(Ordering::Relaxed) {
                             apply_reservation(hwnd, ctx);
                             schedule_layout(ctx);
