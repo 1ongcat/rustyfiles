@@ -114,7 +114,7 @@ pub(crate) fn toggle(view: View, ours: bool, shared: Arc<Shared>, cx: &mut App) 
                 }
                 let handle = cx.global::<Popup>().handle;
                 cx.global_mut::<Session>().origin = view;
-                if handle.update(cx, |v, _, cx| v.select(tab, false, cx)).unwrap_or(false) {
+                if let Some(tab) = tab && handle.update(cx, |v, _, cx| v.select(tab, false, cx)).unwrap_or(false) {
                     return;
                 }
             }
