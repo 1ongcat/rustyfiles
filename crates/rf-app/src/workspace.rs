@@ -1130,6 +1130,10 @@ pub struct Workspace {
     narrow_sidebar_open: bool,
     rail_peek_closing: bool,
     rail_peek_serial: u64,
+    /// How much of it was out (see [`rail_peek_shown`]) when its last way began, and when that was: a pointer that turns on the way
+    /// turns the sidebar where it is.
+    rail_peek_from: f32,
+    rail_peek_since: std::time::Instant,
     /// The pointer is on the rail, and where it has been resting: the full sidebar opens only once it rests there (the Dock's rule,
     /// `rf_win::dock::thin::Intent`), not for a pointer passing over the rail on its way to the list.
     rail_hovering: bool,
@@ -1196,6 +1200,8 @@ pub struct Workspace {
     tab_pane_card: Option<PaneCard>,
     tab_card_wait: Option<u64>,
     tab_card_serial: u64,
+    /// When the card's last way (out or back) began.
+    tab_card_since: std::time::Instant,
     /// The list of the tabs of "Next / Previous tab in recently used order", from the first press until its keys are let go.
     recent_list: Option<crate::recent_tab_list::RecentTabList>,
     /// The button of the last press of the mouse, when it picked a tab in that list or closed the list from outside. The list is gone
@@ -3376,22 +3382,30 @@ const PANE_CARD_DELAY_MS: u64 = 250;
 const PANE_CARD_H: f32 = 26.;
 
 /// The card under a dual-pane tab (Settings → "dual_pane_tab_card"): the tab it is for (its left pane's entity), whether it is open
-/// or folding away, whether it folds out (it does not when it moves over from the tab beside), and a serial for its animation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// or folding away, how much of it was there when that began (0 to 1: nothing moves in a card that opens from 1), and a serial for
+/// its animation.
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct PaneCard {
     tab: u64,
     open: bool,
-    grow: bool,
+    from: f32,
     serial: u64,
 }
 
-/// The card after the pointer came onto (`on`) or left `tab`. A card that is showing, or still folding away, moves to the tab the
-/// pointer came onto as it is, without folding out again; leaving the tab whose card is open folds it away; anything else leaves it.
-fn pane_card_on_hover(card: Option<PaneCard>, tab: u64, on: bool, serial: u64) -> Option<PaneCard> {
+impl PaneCard {
+    /// How much of the card is there (0 to 1) at `t` (0 to 1) of its way.
+    fn shown(&self, t: f32) -> f32 {
+        self.from + (if self.open { 1. } else { 0. } - self.from) * ease_out_quint()(t.clamp(0., 1.))
+    }
+}
+
+/// The card after the pointer came onto (`on`) or left `tab`, `t` (0 to 1) into its last way. A card that is showing, or still
+/// folding away, moves to the tab the pointer came onto and goes on from where it is; leaving the tab whose card is open folds it
+/// away from where it is; anything else leaves it.
+fn pane_card_on_hover(card: Option<PaneCard>, t: f32, tab: u64, on: bool, serial: u64) -> Option<PaneCard> {
     match (card, on) {
-        (Some(_), true) => Some(PaneCard { tab, open: true, grow: false, serial }),
-        (None, true) => Some(PaneCard { tab, open: true, grow: true, serial }),
-        (Some(c), false) if c.tab == tab && c.open => Some(PaneCard { tab, open: false, grow: false, serial }),
+        (c, true) => Some(PaneCard { tab, open: true, from: c.map_or(0., |c| c.shown(t)), serial }),
+        (Some(c), false) if c.tab == tab && c.open => Some(PaneCard { tab, open: false, from: c.shown(t), serial }),
         (c, false) => c,
     }
 }
@@ -3420,17 +3434,14 @@ fn tab_pane_card(card: PaneCard, name: SharedString, tab_w: f32, tab_h: f32, p: 
     let animate = crate::settings::animations();
     let ms = std::time::Duration::from_millis(PANE_CARD_MS);
     let body: AnyElement = match (card.open, animate) {
-        (true, true) if card.grow => body
-            .with_animation(("tab-pane-card-in", card.serial), Animation::new(ms).with_easing(ease_out_quint()), |el, t| {
-                el.h(px(PANE_CARD_H * t)).opacity(t)
+        (true, true) if card.from >= 1. => body.into_any_element(),
+        (_, true) => body
+            .with_animation(("tab-pane-card-move", card.serial), Animation::new(ms), move |el, t| {
+                let shown = card.shown(t);
+                el.h(px(PANE_CARD_H * shown)).opacity(shown)
             })
             .into_any_element(),
-        (true, _) => body.into_any_element(),
-        (false, true) => body
-            .with_animation(("tab-pane-card-out", card.serial), Animation::new(ms).with_easing(ease_out_quint()), |el, t| {
-                el.h(px(PANE_CARD_H * (1. - t))).opacity(1. - t)
-            })
-            .into_any_element(),
+        (true, false) => body.into_any_element(),
         (false, false) => div().into_any_element(),
     };
     div().absolute().top(px(tab_h + 2.)).left_0().child(deferred(anchored().snap_to_window().child(body)))
@@ -3442,18 +3453,30 @@ mod pane_card_tests {
 
     #[test]
     fn the_card_folds_out_once_and_follows_the_pointer_along_the_tabs() {
-        let a = pane_card_on_hover(None, 1, true, 1);
-        assert_eq!(a, Some(PaneCard { tab: 1, open: true, grow: true, serial: 1 }), "from outside: it folds out");
+        let a = pane_card_on_hover(None, 1., 1, true, 1);
+        assert_eq!(a, Some(PaneCard { tab: 1, open: true, from: 0., serial: 1 }), "from outside: it folds out");
         // onto the tab beside it: the same card moves over without folding out again (no flicker)
-        let b = pane_card_on_hover(a, 2, true, 2);
-        assert_eq!(b, Some(PaneCard { tab: 2, open: true, grow: false, serial: 2 }));
+        let b = pane_card_on_hover(a, 1., 2, true, 2);
+        assert_eq!(b, Some(PaneCard { tab: 2, open: true, from: 1., serial: 2 }));
         // the late "left" of the first tab changes nothing
-        assert_eq!(pane_card_on_hover(b, 1, false, 3), b);
-        // leaving the tab whose card is open folds it away; coming back while it folds takes it up again at once
-        let closing = pane_card_on_hover(b, 2, false, 4);
-        assert_eq!(closing, Some(PaneCard { tab: 2, open: false, grow: false, serial: 4 }));
-        assert_eq!(pane_card_on_hover(closing, 3, true, 5), Some(PaneCard { tab: 3, open: true, grow: false, serial: 5 }));
-        assert_eq!(pane_card_on_hover(None, 3, false, 6), None, "no card: leaving opens none");
+        assert_eq!(pane_card_on_hover(b, 1., 1, false, 3), b);
+        // leaving the tab whose card is open folds it away; coming back at once takes it up again as it is
+        let closing = pane_card_on_hover(b, 1., 2, false, 4);
+        assert_eq!(closing, Some(PaneCard { tab: 2, open: false, from: 1., serial: 4 }));
+        assert_eq!(pane_card_on_hover(closing, 0., 3, true, 5), Some(PaneCard { tab: 3, open: true, from: 1., serial: 5 }));
+        assert_eq!(pane_card_on_hover(None, 1., 3, false, 6), None, "no card: leaving opens none");
+    }
+
+    #[test]
+    fn a_card_that_turns_on_the_way_goes_on_from_where_it_is() {
+        let out = pane_card_on_hover(None, 1., 1, true, 1).unwrap();
+        let part = out.shown(0.1);
+        assert!(part > 0. && part < 1.);
+        let back = pane_card_on_hover(Some(out), 0.1, 1, false, 2).unwrap();
+        assert_eq!((back.shown(0.), back.shown(1.)), (part, 0.), "left while it folds out");
+        let left = back.shown(0.1);
+        let again = pane_card_on_hover(Some(back), 0.1, 1, true, 3).unwrap();
+        assert_eq!((again.shown(0.), again.shown(1.)), (left, 1.), "back on the tab while it folds away");
     }
 }
 
@@ -3957,6 +3980,8 @@ impl Workspace {
             narrow_sidebar_open: false,
             rail_peek_closing: false,
             rail_peek_serial: 0,
+            rail_peek_from: 0.,
+            rail_peek_since: std::time::Instant::now(),
             rail_hovering: false,
             rail_intent: rf_win::dock::thin::Intent::default(),
             preview_w: prefs.preview_width.clamp(PREVIEW_MIN, PREVIEW_MAX),
@@ -3994,6 +4019,7 @@ impl Workspace {
             tab_anim_serial: 0,
             asked_new_tab: false,
             tab_pane_card: None,
+            tab_card_since: std::time::Instant::now(),
             tab_card_wait: None,
             tab_card_serial: 0,
             recent_list: None,
@@ -4289,11 +4315,12 @@ impl Workspace {
             self.tab_card_wait = None;
         }
         self.tab_card_serial += 1;
-        let next = pane_card_on_hover(self.tab_pane_card, key, false, self.tab_card_serial);
+        let next = pane_card_on_hover(self.tab_pane_card, self.pane_card_time(), key, false, self.tab_card_serial);
         if next == self.tab_pane_card {
             return;
         }
         self.tab_pane_card = next;
+        self.tab_card_since = std::time::Instant::now();
         // (gone once it has folded away, unless the pointer came back to a tab meanwhile)
         let serial = self.tab_card_serial;
         cx.spawn(async move |this, cx| {
@@ -4309,9 +4336,15 @@ impl Workspace {
         cx.notify();
     }
 
+    /// How far (0 to 1) the card is on its last way.
+    fn pane_card_time(&self) -> f32 {
+        if crate::settings::animations() { self.tab_card_since.elapsed().as_secs_f32() * 1000. / PANE_CARD_MS as f32 } else { 1. }
+    }
+
     fn show_pane_card(&mut self, key: u64, cx: &mut Context<Self>) {
         self.tab_card_serial += 1;
-        self.tab_pane_card = pane_card_on_hover(self.tab_pane_card, key, true, self.tab_card_serial);
+        self.tab_pane_card = pane_card_on_hover(self.tab_pane_card, self.pane_card_time(), key, true, self.tab_card_serial);
+        self.tab_card_since = std::time::Instant::now();
         cx.notify();
     }
 
@@ -14412,6 +14445,23 @@ impl Workspace {
     }
 }
 
+/// The time of the floating sidebar's way out of the rail, or back in.
+fn rail_peek_ms(opening: bool) -> u64 {
+    if opening { RAIL_OUT_MS } else { RAIL_IN_MS }
+}
+
+/// How far (0 to 1) a way that began `elapsed` ago is. With animations off it is over at once.
+fn rail_peek_time(opening: bool, elapsed: std::time::Duration) -> f32 {
+    if crate::settings::animations() { elapsed.as_secs_f32() * 1000. / rail_peek_ms(opening) as f32 } else { 1. }
+}
+
+/// How much of the floating sidebar is out (0: the rail alone, 1: all of it) at `t` (0 to 1) of a way that began with `from` of it
+/// out. Out: a spring with a little swing past its place; in: the same curve with none.
+fn rail_peek_shown(from: f32, opening: bool, t: f32) -> f32 {
+    let (to, bounce) = if opening { (1., RAIL_BOUNCE) } else { (0., 0.) };
+    from + (to - from) * rf_win::dock::spring::curve_with(t, bounce)
+}
+
 fn rail_peek_width(full: f32, shown: f32) -> f32 {
     (RAIL_W + (full - RAIL_W) * shown).max(RAIL_W)
 }
@@ -16258,6 +16308,8 @@ impl Render for Workspace {
                 self.tree_leaves_with_peek(window, cx);
             }
             self.rail_peek_serial += 1;
+            self.rail_peek_from = rail_peek_shown(self.rail_peek_from, !peek_wanted, rail_peek_time(!peek_wanted, self.rail_peek_since.elapsed()));
+            self.rail_peek_since = std::time::Instant::now();
             self.rail_peek_closing = !peek_wanted && crate::settings::animations();
             if self.rail_peek_closing {
                 let serial = self.rail_peek_serial;
@@ -16287,7 +16339,7 @@ impl Render for Workspace {
             let full = self.render_sidebar(&p, cx);
             self.set_tree_peek(false);
             self.sidebar_rail = true;
-            let (full_w, opening, serial) = (self.sidebar_w, peek_wanted, self.rail_peek_serial);
+            let (full_w, opening, serial, from) = (self.sidebar_w, peek_wanted, self.rail_peek_serial, self.rail_peek_from);
             let rtl = gpui::layout_rtl();
             // Borders are not mirrored. Right to left, the slot's line in the Windows look and this panel's own edge line each moved
             // the icons 1 px off the rail's (issue 5330): the panel goes over the first, and what is in it over the second.
@@ -16316,14 +16368,12 @@ impl Render for Workspace {
             if !crate::settings::animations() {
                 return panel.into_any_element();
             }
-            // out: a spring with a little swing past its place; in: the same curve with none, in less time
-            let (ms, bounce) = if opening { (RAIL_OUT_MS, RAIL_BOUNCE) } else { (RAIL_IN_MS, 0.0) };
             panel
                 .with_animation(
                     ("rail-peek-move", serial as usize),
-                    Animation::new(std::time::Duration::from_millis(ms)).with_easing(move |t| rf_win::dock::spring::curve_with(t, bounce)),
+                    Animation::new(std::time::Duration::from_millis(rail_peek_ms(opening))),
                     move |el, t| {
-                        let shown = if opening { t } else { 1.0 - t };
+                        let shown = rail_peek_shown(from, opening, t);
                         // (the width alone moves: over Mica/Solid the panel is matte; over HyperGlass the rail and overlapped content are hidden/clipped)
                         el.w(px(rail_peek_width(full_w, shown)))
                     },
@@ -17416,7 +17466,7 @@ impl Render for Workspace {
                         if glass_peek {
                             let full_w = self.sidebar_w;
                             let opening = peek_wanted;
-                            let serial = self.rail_peek_serial;
+                            let (serial, from) = (self.rail_peek_serial, self.rail_peek_from);
                             let rtl = gpui::layout_rtl();
                             // (the far edge stays where it is, the one at the rail moves with the panel)
                             let far_edge = move |d: Stateful<Div>| if rtl { d.left_0() } else { d.right_0() };
@@ -17425,12 +17475,12 @@ impl Render for Workspace {
                             // Clip the overlapped strip of the content card so HyperGlass shows cleanly behind the translucent peek panel
                             // instead of text/lenses bleeding through, without changing the content card's layout width.
                             let clipped = if crate::settings::animations() {
-                                let (ms, bounce) = if opening { (RAIL_OUT_MS, RAIL_BOUNCE) } else { (RAIL_IN_MS, 0.0) };
+                                let ms = rail_peek_ms(opening);
                                 let inner_el = from_rail_edge(inner_box, 0., rtl).with_animation(
                                     ("content-peek-inner", serial as usize),
-                                    Animation::new(std::time::Duration::from_millis(ms)).with_easing(move |t| rf_win::dock::spring::curve_with(t, bounce)),
+                                    Animation::new(std::time::Duration::from_millis(ms)),
                                     move |el, t| {
-                                        let shown = if opening { t } else { 1.0 - t };
+                                        let shown = rail_peek_shown(from, opening, t);
                                         from_rail_edge(el, -rail_peek_overlap(full_w, shown), rtl)
                                     },
                                 );
@@ -17438,9 +17488,9 @@ impl Render for Workspace {
                                     .child(inner_el)
                                     .with_animation(
                                         ("content-peek-clip", serial as usize),
-                                        Animation::new(std::time::Duration::from_millis(ms)).with_easing(move |t| rf_win::dock::spring::curve_with(t, bounce)),
+                                        Animation::new(std::time::Duration::from_millis(ms)),
                                         move |el, t| {
-                                            let shown = if opening { t } else { 1.0 - t };
+                                            let shown = rail_peek_shown(from, opening, t);
                                             from_rail_edge(el, rail_peek_overlap(full_w, shown), rtl)
                                         },
                                     )
@@ -18249,8 +18299,25 @@ mod launch_tests {
 
 #[cfg(test)]
 mod rail_peek_tests {
-    use super::{RAIL_ICON, RAIL_W, from_rail_edge, rail_peek_bg_color, rail_peek_color_matches, rail_peek_icon_pad, rail_peek_overlap, rail_peek_width};
+    use super::{RAIL_ICON, RAIL_W, from_rail_edge, rail_peek_bg_color, rail_peek_color_matches, rail_peek_icon_pad, rail_peek_overlap, rail_peek_shown, rail_peek_width};
     use gpui::{Hsla, Styled as _, div, px};
+
+    /// A pointer that only crosses the rail turns the sidebar on its way: it goes back from where it is, not from its full width.
+    #[test]
+    fn a_sidebar_that_turns_on_the_way_goes_on_from_where_it_is() {
+        assert_eq!((rail_peek_shown(0., true, 0.), rail_peek_shown(0., true, 1.)), (0., 1.));
+        let part = rail_peek_shown(0., true, 0.1);
+        assert!(part > 0. && part < 1.);
+        assert_eq!((rail_peek_shown(part, false, 0.), rail_peek_shown(part, false, 1.)), (part, 0.));
+        let mut last = part;
+        for i in 1..=20 {
+            let now = rail_peek_shown(part, false, i as f32 / 20.);
+            assert!(now <= last, "it only gets narrower");
+            last = now;
+        }
+        let back = rail_peek_shown(part, false, 0.1);
+        assert_eq!((rail_peek_shown(back, true, 0.), rail_peek_shown(back, true, 1.)), (back, 1.));
+    }
 
     /// The sidebar that comes out of the rail: from the rail's own width to the full one, a little past it while the spring swings,
     /// and never narrower than the rail.
