@@ -41,7 +41,8 @@ pub fn to_rgb(d: &DcJpeg) -> (usize, usize, Vec<u8>) {
     (ow, oh, out)
 }
 
-/// The block row output row `j` (of `oh`) is taken from.
+/// The block row output row `j` (of `oh`) is taken from. `j` is below `oh`, `oh` and `block_rows` are not 0, and `oh * 2`
+/// and `(2 * j + 1) * block_rows` fit a usize.
 pub fn sample_row(j: usize, oh: usize, block_rows: usize) -> usize {
     // The min changes nothing for j < oh, where the quotient is already below block_rows. It lets the Kani proof (proofs.rs)
     // see that bound: working it out from the multiplication and division ran until the nightly job timed out.
@@ -835,6 +836,13 @@ mod tests {
                 for j in 0..oh {
                     assert_eq!(sample_row(j, oh, rows), (j * 2 + 1) * rows / (oh * 2), "j {j}, oh {oh}, rows {rows}");
                 }
+            }
+        }
+        // JPEG-sized pictures and the top of the Kani proof's range: the first, middle and last rows
+        let top = (1 << 20) - 1;
+        for (oh, rows) in [(1024, 8192), (8192, 8192), (1, top), (top, 1), (top, top)] {
+            for j in [0, oh / 2, oh - 1] {
+                assert_eq!(sample_row(j, oh, rows), (j * 2 + 1) * rows / (oh * 2), "j {j}, oh {oh}, rows {rows}");
             }
         }
     }
