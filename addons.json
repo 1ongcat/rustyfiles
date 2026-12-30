@@ -379,7 +379,7 @@
     {
       "id": "rustywallpaper",
       "name": "RustyWallpaper",
-      "version": "0.6.2",
+      "version": "0.6.3",
       "license": "MIT",
       "by": "community",
       "author": "pham-noah",
@@ -387,31 +387,31 @@
       "source": "https://github.com/pham-noah/rustywallpaper",
       "files": {
         "x64": {
-          "url": "https://github.com/pham-noah/rustywallpaper/releases/download/v0.6.2/rustywallpaper-0.6.2-x64.zip",
-          "sha256": "caa8543568dd6ab3b07aa59bfeccd03422095ee725438f42be2f5970e056a646",
-          "size": 21637151
+          "url": "https://github.com/pham-noah/rustywallpaper/releases/download/v0.6.3/rustywallpaper-0.6.3-x64.zip",
+          "sha256": "cdf104ad052ef4e9af5f704630249f2281d6a059cc878b1da62f46b0cebe3db2",
+          "size": 22272568
         }
       },
-      "icon": "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.6.2/assets-logo/png/mark-256.png",
+      "icon": "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.6.3/assets-logo/png/mark-256.png",
       "summary": "Live wallpapers behind the desktop icons: video, pictures, GIFs, web pages and Wallpaper Engine scenes, with a studio to pick and tune them",
-      "description": "RustyWallpaper draws live wallpapers behind the desktop icons: videos, still images, GIFs and slideshows, web pages, and Wallpaper Engine scenes (a .pkg package or a scene.json project folder). One decoder per file feeds every display, with a fade or a circle-reveal between wallpapers, and each monitor can have its own wallpaper or playlist. The studio holds the library with search, filters, favourites and playlists, a full-screen selector on a global hotkey, 31 desktop widgets, day/night switching, visual adjustments, audio-reactive scenes and a performance page with quality presets and live counters. It works under Explorer and in rustyfiles' shell mode. Version 0.6.2 is the current release.",
+      "description": "RustyWallpaper draws live wallpapers behind the desktop icons: videos, still images, GIFs and slideshows, web pages, and Wallpaper Engine scenes (a .pkg package or a scene.json project folder). One decoder per file feeds every display, with a fade or a circle-reveal between wallpapers, and each monitor can have its own wallpaper or playlist. The studio holds the library with search, filters, favourites and playlists, a full-screen selector on a global hotkey, 31 desktop widgets, day/night switching, visual adjustments, audio-reactive scenes and a performance page with quality presets and live counters. It works under Explorer and in rustyfiles' shell mode. Version 0.6.3 is the current release.",
       "usage": "Install it, then press Open to start the studio: the engine starts with it and picks up the wallpapers in your library. Press \"+ Add\" or drop files or folders on the window, then Apply to put the selected wallpaper on screen. The update check in Preferences only reports a newer release; nothing downloads by itself.",
       "screenshots": [
-        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.6.2/docs/screenshots/studio-installed.png",
-        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.6.2/docs/screenshots/studio-widgets.png",
-        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.6.2/docs/screenshots/studio-displays.png",
-        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.6.2/docs/screenshots/studio-performance.png"
+        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.6.3/docs/screenshots/studio-installed.png",
+        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.6.3/docs/screenshots/studio-widgets.png",
+        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.6.3/docs/screenshots/studio-displays.png",
+        "https://raw.githubusercontent.com/pham-noah/rustywallpaper/v0.6.3/docs/screenshots/studio-performance.png"
       ],
       "uninstall": "--uninstall",
       "locales": {
         "zh-Hans": {
           "summary": "动态桌面壁纸：支持视频、图片、GIF、网页与 Wallpaper Engine 场景，内置壁纸库与控制面板",
-          "description": "RustyWallpaper 可在桌面渲染动态壁纸：支持视频、静态图片、GIF 与幻灯片、网页，以及 Wallpaper Engine 场景（.pkg 包或 scene.json 项目文件夹）。单个文件只需一个解码器即可同步输出到所有显示器，支持淡入淡出或圆形展开切换效果，每台显示器均可独立指定壁纸或播放列表。\n\n内置控制面板提供壁纸库（含搜索、筛选、收藏与播放列表）、全局快捷键全屏选择器、31 款桌面小组件、昼夜切换、画面调节、音频响应场景，以及带画质预设和实时性能监控的性能页。同时兼容 Windows 文件资源管理器与 rustyfiles Shell 模式。当前版本为 0.6.2。",
+          "description": "RustyWallpaper 可在桌面渲染动态壁纸：支持视频、静态图片、GIF 与幻灯片、网页，以及 Wallpaper Engine 场景（.pkg 包或 scene.json 项目文件夹）。单个文件只需一个解码器即可同步输出到所有显示器，支持淡入淡出或圆形展开切换效果，每台显示器均可独立指定壁纸或播放列表。\n\n内置控制面板提供壁纸库（含搜索、筛选、收藏与播放列表）、全局快捷键全屏选择器、31 款桌面小组件、昼夜切换、画面调节、音频响应场景，以及带画质预设和实时性能监控的性能页。同时兼容 Windows 文件资源管理器与 rustyfiles Shell 模式。当前版本为 0.6.3。",
           "usage": "安装后点击“打开”启动控制面板，引擎会随之启动并加载壁纸库中的壁纸。点击“+ Add”或将文件/文件夹拖入窗口，再点击“Apply”即可应用所选壁纸。偏好设置中的检查更新仅提示新版本，不会自动下载。"
         },
         "ko-KR": {
           "summary": "바탕 화면 아이콘 뒤에 표시되는 라이브 배경 화면: 동영상, 이미지, GIF, 웹 페이지 및 Wallpaper Engine 장면을 선택하고 조정하는 스튜디오",
-          "description": "RustyWallpaper는 동영상, 정지 이미지, GIF 및 슬라이드 쇼, 웹 페이지, Wallpaper Engine 장면(.pkg 패키지 또는 scene.json 프로젝트 폴더)을 바탕 화면 아이콘 뒤의 라이브 배경 화면으로 표시합니다. 파일당 디코더 하나로 모든 디스플레이에 표시하고, 배경 화면 간 페이드 또는 원형 전환 효과를 사용할 수 있습니다. 모니터마다 배경 화면이나 재생 목록을 따로 지정할 수 있습니다. 스튜디오에는 검색, 필터, 즐겨찾기 및 재생 목록이 있는 라이브러리, 전역 단축키로 열리는 전체 화면 선택기, 31개의 바탕 화면 위젯, 주간/야간 전환, 시각적 조정, 오디오 반응형 장면, 품질 사전 설정과 실시간 지표가 있는 성능 페이지가 있습니다. Explorer 및 rustyfiles의 셸 모드에서 작동합니다. 현재 릴리스는 버전 0.6.2입니다.",
+          "description": "RustyWallpaper는 동영상, 정지 이미지, GIF 및 슬라이드 쇼, 웹 페이지, Wallpaper Engine 장면(.pkg 패키지 또는 scene.json 프로젝트 폴더)을 바탕 화면 아이콘 뒤의 라이브 배경 화면으로 표시합니다. 파일당 디코더 하나로 모든 디스플레이에 표시하고, 배경 화면 간 페이드 또는 원형 전환 효과를 사용할 수 있습니다. 모니터마다 배경 화면이나 재생 목록을 따로 지정할 수 있습니다. 스튜디오에는 검색, 필터, 즐겨찾기 및 재생 목록이 있는 라이브러리, 전역 단축키로 열리는 전체 화면 선택기, 31개의 바탕 화면 위젯, 주간/야간 전환, 시각적 조정, 오디오 반응형 장면, 품질 사전 설정과 실시간 지표가 있는 성능 페이지가 있습니다. Explorer 및 rustyfiles의 셸 모드에서 작동합니다. 현재 릴리스는 버전 0.6.3입니다.",
           "usage": "설치 후 열기를 눌러 스튜디오를 실행하세요. 엔진도 함께 시작되고 라이브러리의 배경 화면을 불러옵니다. \"+ Add\"(추가)를 누르거나 파일 또는 폴더를 창에 끌어 놓은 다음 Apply(적용)를 눌러 선택한 배경 화면을 적용하세요. 기본 설정의 업데이트 확인은 새 버전이 있으면 알려 주기만 하며 자동으로 다운로드하지 않습니다."
         }
       }
