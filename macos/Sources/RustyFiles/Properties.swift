@@ -425,18 +425,14 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
         }
     }
 
-    nonisolated private static func quarantined(_ u: URL) -> Bool { getxattr(u.path, "com.apple.quarantine", nil, 0, 0, 0) > 0 }
+    nonisolated private static func quarantined(_ u: URL) -> Bool {
+        !(getXattrBytes(path: u.path, name: "com.apple.quarantine")?.isEmpty ?? true)
+    }
 
     private static let commentAttr = "com.apple.metadata:kMDItemFinderComment"
 
     nonisolated private static func finderComment(_ u: URL) -> String {
-        let len = getxattr(u.path, commentAttr, nil, 0, 0, 0)
-        guard len > 0 else { return "" }
-        var data = Data(count: len)
-        let got = data.withUnsafeMutableBytes { buf in
-            getxattr(u.path, commentAttr, buf.baseAddress, len, 0, 0)
-        }
-        guard got > 0 else { return "" }
+        guard let data = getXattrBytes(path: u.path, name: commentAttr), !data.isEmpty else { return "" }
         if let str = try? PropertyListSerialization.propertyList(from: data, format: nil) as? String {
             return str
         }
@@ -447,15 +443,14 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
         let u = urls[0]
         let text = field.stringValue
         if text.isEmpty {
-            _ = removexattr(u.path, Self.commentAttr, 0)
+            _ = try? removeXattrNamed(path: u.path, name: Self.commentAttr)
             return
         }
         guard let data = try? PropertyListSerialization.data(fromPropertyList: text, format: .binary, options: 0) else { return }
-        let rc = data.withUnsafeBytes { buf in
-            setxattr(u.path, Self.commentAttr, buf.baseAddress, data.count, 0, 0)
-        }
-        if rc != 0 {
-            fail(NSError(domain: NSPOSIXErrorDomain, code: Int(errno)))
+        do {
+            try setXattrBytes(path: u.path, name: Self.commentAttr, value: data)
+        } catch {
+            fail(error)
         }
     }
 

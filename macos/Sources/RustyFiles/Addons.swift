@@ -115,13 +115,13 @@ enum Addons {
         try fm.createDirectory(at: target, withIntermediateDirectories: true)
         let zip = target.appendingPathComponent("download.zip")
         try data.write(to: zip)
-        let unzip = Process()
-        unzip.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        unzip.arguments = ["-x", "-k", zip.path, target.path]
-        try unzip.run()
-        unzip.waitUntilExit()
-        try? fm.removeItem(at: zip)
-        guard unzip.terminationStatus == 0 else { throw FileOps.Failure(message: String(localized: "\(info.name) could not be unpacked.")) }
+        defer { try? fm.removeItem(at: zip) }
+        do {
+            let archive = try Archive.open(path: zip.path, password: nil)
+            _ = try archive.extractAll(dest: target.path)
+        } catch {
+            throw FileOps.Failure(message: String(localized: "\(info.name) could not be unpacked."))
+        }
         // the program: the add-on's own name, wherever the zip put it
         let walker = fm.enumerator(at: target, includingPropertiesForKeys: nil)
         var program: String?

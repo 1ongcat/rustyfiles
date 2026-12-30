@@ -277,6 +277,22 @@ pub fn inspect_apfs_file(path: String) -> Option<ApfsFileInfo> {
 }
 
 #[uniffi::export]
+pub fn has_xattr(path: String, name: String) -> bool {
+    matches!(aapl_io::storage::xattr::get_xattr(Path::new(&path), &name), Ok(Some(_)))
+}
+
+#[uniffi::export]
+pub fn get_xattr_bytes(path: String, name: String) -> Option<Vec<u8>> {
+    aapl_io::storage::xattr::get_xattr(Path::new(&path), &name).ok().flatten()
+}
+
+#[uniffi::export]
+pub fn set_xattr_bytes(path: String, name: String, value: Vec<u8>) -> Result<(), FsError> {
+    let p = Path::new(&path);
+    aapl_io::storage::xattr::set_xattr(p, &name, &value).map_err(|e| FsError::from_io(p, e))
+}
+
+#[uniffi::export]
 pub fn get_xattr_utf8(path: String, name: String) -> Option<String> {
     let bytes = aapl_io::storage::xattr::get_xattr(Path::new(&path), &name).ok()??;
     String::from_utf8(bytes).ok()
