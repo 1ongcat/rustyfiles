@@ -203,7 +203,7 @@ fn fraction_of(done: u32, total: u32, (bytes_done, bytes_total): (u64, u64)) -> 
 
 #[cfg(any(windows, test))]
 fn glance_of(ops: &[OpState]) -> Glance {
-    let running = ops.iter().rev().find(|o| o.phase == OpPhase::Running).map(|o| (o.title.clone(), percent_of(o.done, o.total, o.bytes.get())));
+    let running = ops.iter().rev().find(|o| o.phase == OpPhase::Running).map(|o| (o.title.clone(), percent_of(o.done, o.total, o.bytes.get()).map(|p| p.min(99))));
     let failed = ops.iter().rev().find_map(|o| match &o.phase {
         OpPhase::Failed(why) => Some((o.id, why.clone())),
         _ => None,
@@ -303,7 +303,7 @@ impl Ops {
     /// The newest running operation for HyperIsland: its id, title and how far it is in percent (`None` before the first report).
     #[cfg(windows)]
     pub fn newest_running(&self) -> Option<(u64, String, Option<u32>)> {
-        self.ops.iter().rev().find(|o| o.phase == OpPhase::Running).map(|o| (o.id, o.title.clone(), percent_of(o.done, o.total, o.bytes.get())))
+        self.ops.iter().rev().find(|o| o.phase == OpPhase::Running).map(|o| (o.id, o.title.clone(), percent_of(o.done, o.total, o.bytes.get()).map(|p| p.min(99))))
     }
 
     pub fn running(&self) -> usize {
@@ -338,7 +338,7 @@ impl Ops {
         if run.is_empty() {
             return None;
         }
-        let f: f32 = run.iter().map(|o| fraction_of(o.done, o.total, o.bytes.get()).unwrap_or(0.0)).sum();
+        let f: f32 = run.iter().map(|o| fraction_of(o.done, o.total, o.bytes.get()).unwrap_or(0.0).min(0.99)).sum();
         Some(f / run.len() as f32)
     }
 
@@ -605,7 +605,7 @@ impl OpState {
             title: self.title.clone(),
             current: self.current.clone(),
             phase: self.phase.clone(),
-            frac: fraction_of(self.done, self.total, b),
+            frac: fraction_of(self.done, self.total, b).map(|f| if running { f.min(0.99) } else { f }),
             bytes: (b.1 > 0).then_some(b),
             pace,
             bars: if stage == Stage::Running { self.stats.bars(self.secs()) } else { Vec::new() },
@@ -3149,9 +3149,9 @@ pub fn render_flyout(ops: &Entity<Ops>, p: &Palette, top: Pixels, cx: &App) -> O
 }
 
 fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyElement {
-    let frac = fraction_of(op.done, op.total, op.bytes.get());
-    let is_paused = op.paused.load(Ordering::Relaxed);
     let running = op.phase == OpPhase::Running;
+    let frac = fraction_of(op.done, op.total, op.bytes.get()).map(|f| if running { f.min(0.99) } else { f });
+    let is_paused = op.paused.load(Ordering::Relaxed);
     let (ops_e, op_id) = (ops.clone(), op.id);
     let (status, color, icon) = match &op.phase {
         OpPhase::Running if is_paused => (t!("Duraklatıldı").to_string(), p.text_secondary, L::Pause),
@@ -3588,6 +3588,9 @@ mod tests {
         assert_eq!(g.failed, Some((1, "access denied".into())));
         let g = glance_of(&ops[..3]);
         assert_eq!(g.running, Some(("move".into(), Some(25))));
+        // a running operation still flushing data must not claim 100% (issue 1408)
+        let flushing = [op(10, "copy", OpPhase::Running, 4, 4)];
+        assert_eq!(glance_of(&flushing).running, Some(("copy".into(), Some(99))));
         // a download is one item until it ends: its bytes say how far it is
         assert_eq!(super::percent_of(0, 1, (170, 309)), Some(55));
         assert_eq!(super::percent_of(1, 4, (0, 0)), Some(25), "no bytes counted: by the items");
