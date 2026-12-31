@@ -1757,6 +1757,9 @@ fn docx_runs(parent: roxmltree::Node<'_, '_>, style: &Style, spans: &mut Vec<Spa
                         }
                         "fldChar" => match attr(c, "fldCharType") {
                             Some("begin") => {
+                                if let Some(choice) = form_choice(c).filter(|_| !hidden) {
+                                    spans.push(s.span(&choice));
+                                }
                                 instr.clear();
                                 in_instr = true;
                             }
@@ -1834,6 +1837,26 @@ fn docx_runs(parent: roxmltree::Node<'_, '_>, style: &Style, spans: &mut Vec<Spa
             _ => {}
         }
     }
+}
+
+/// What a box to tick or a list to pick from shows in a form made with Word's older fields. Word draws it from the field's own data,
+/// there is no text of it in the document (issue #8636).
+fn form_choice(field: roxmltree::Node<'_, '_>) -> Option<String> {
+    let data = field.children().find(|c| is_el(*c, "ffData"))?;
+    let part = |of: roxmltree::Node<'_, '_>, name: &str| of.children().find(|c| is_el(*c, name)).map(|c| attr(c, "val").unwrap_or("1").to_string());
+    for of in data.children() {
+        // (what was picked, or what the form begins with)
+        let picked = |name: &str| part(of, name).or_else(|| part(of, "default"));
+        if is_el(of, "checkBox") {
+            let ticked = picked("checked").is_some_and(|v| !matches!(v.as_str(), "0" | "false" | "off"));
+            return Some(if ticked { "\u{2612}" } else { "\u{2610}" }.to_string());
+        }
+        if is_el(of, "ddList") {
+            let at = picked("result").and_then(|v| v.parse().ok()).unwrap_or(0);
+            return of.children().filter(|c| is_el(*c, "listEntry")).nth(at).and_then(|c| attr(c, "val")).map(String::from);
+        }
+    }
+    None
 }
 
 /// The character `w:sym` stands for. A symbol font's numbers are its own (Word writes them from F000 up), so only the signs known
@@ -2460,6 +2483,30 @@ mod tests {
         let d = odt(&z.finish().unwrap().into_inner()).unwrap();
         let [Block::Para(s), Block::Image(a), Block::Image(b)] = &d.blocks[..] else { panic!("{:?}", d.blocks) };
         assert_eq!((spans_text(s).as_str(), a.alt.as_str(), b.alt.as_str()), ("Annual report: done", "The logo of the company", "Map"));
+    }
+
+    /// The fields of the older forms ("Legacy Forms" on the Developer tab of Word).
+    #[test]
+    fn what_was_ticked_and_picked_in_a_word_form_is_kept() {
+        use std::io::Write as _;
+        let part = |kind: &str| format!("<w:r><w:fldChar w:fldCharType=\"{kind}\"/></w:r>");
+        let field = |data: &str, code: &str| format!("<w:r><w:fldChar w:fldCharType=\"begin\"><w:ffData><w:name w:val=\"f\"/><w:enabled/>{data}</w:ffData></w:fldChar></w:r><w:r><w:instrText> {code} </w:instrText></w:r>{}{}", part("separate"), part("end"));
+        let tick = |state: &str| field(&format!("<w:checkBox><w:sizeAuto/>{state}</w:checkBox>"), "FORMCHECKBOX");
+        let list = |picked: &str| field(&format!("<w:ddList>{picked}<w:listEntry w:val=\"Rome\"/><w:listEntry w:val=\"Paris\"/></w:ddList>"), "FORMDROPDOWN");
+        let lines = [
+            tick("<w:default w:val=\"0\"/><w:checked/>") + "<w:r><w:t> yes</w:t></w:r>",
+            tick("<w:default w:val=\"1\"/><w:checked w:val=\"0\"/>") + "<w:r><w:t> no</w:t></w:r>",
+            tick("<w:default w:val=\"1\"/>"),
+            tick(""),
+            list("<w:result w:val=\"1\"/>"),
+            list(""),
+        ];
+        let body = lines.map(|l| format!("<w:p>{l}</w:p>")).concat();
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        z.start_file("word/document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        write!(z, "<w:document xmlns:w=\"w\"><w:body>{body}</w:body></w:document>").unwrap();
+        let d = docx(&z.finish().unwrap().into_inner()).unwrap();
+        assert_eq!(crate::doc_write::txt(&d, &mut Vec::new()), "☒ yes\n\n☐ no\n\n☒\n\n☐\n\nParis\n\nRome\n");
     }
 
     #[test]
