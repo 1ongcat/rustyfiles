@@ -446,32 +446,41 @@ mod tests {
 
         let popup_raw = rx.recv().expect("popup window handle");
         let popup = HWND(popup_raw as *mut _);
-        // Put `base` at the very top of the non-topmost band (leaving any hidden IME window below it)
-        // while `popup` sits beneath it, so `put_above` takes its top-of-band path.
-        let setup = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-        for _ in 0..5 {
-            unsafe {
-                let _ = SetWindowPos(base, Some(HWND_TOPMOST), 0, 0, 0, 0, setup);
-                let _ = SetWindowPos(base, Some(HWND_NOTOPMOST), 0, 0, 0, 0, setup);
-                let _ = SetWindowPos(popup, Some(HWND_BOTTOM), 0, 0, 0, 0, setup);
+        // (the tests beside this one raise windows of their own: one that comes, goes or turns topmost in the middle of a try takes the
+        // popup with it, so that try is made again. The owner moving is the fault this is about, and is never tried again)
+        let (mut moved, mut owner_changes, mut popup_above, mut popup_topmost) = (false, 0, false, false);
+        for _ in 0..20 {
+            // Put `base` at the very top of the non-topmost band (leaving any hidden IME window below it)
+            // while `popup` sits beneath it, so `put_above` takes its top-of-band path.
+            let setup = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+            for _ in 0..5 {
+                unsafe {
+                    let _ = SetWindowPos(base, Some(HWND_TOPMOST), 0, 0, 0, 0, setup);
+                    let _ = SetWindowPos(base, Some(HWND_NOTOPMOST), 0, 0, 0, 0, setup);
+                    let _ = SetWindowPos(popup, Some(HWND_BOTTOM), 0, 0, 0, 0, setup);
+                }
+                pump();
+                let prev = unsafe { GetWindow(base, GW_HWNDPREV) }.ok();
+                let prev_top = prev.is_some_and(|w| unsafe { GetWindowLongPtrW(w, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize != 0);
+                if prev.is_none() || prev_top {
+                    break;
+                }
             }
+
+            OWNER_ZORDER_CHANGES.with(|n| n.set(0));
+            TRACK_ZORDER.with(|t| t.set(true));
+            moved = put_above(popup_raw, base_raw);
             pump();
-            let prev = unsafe { GetWindow(base, GW_HWNDPREV) }.ok();
-            let prev_top = prev.is_some_and(|w| unsafe { GetWindowLongPtrW(w, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize != 0);
-            if prev.is_none() || prev_top {
+            TRACK_ZORDER.with(|t| t.set(false));
+
+            owner_changes = OWNER_ZORDER_CHANGES.with(Cell::get);
+            popup_above = std::iter::successors(Some(base), |w| unsafe { GetWindow(*w, GW_HWNDPREV) }.ok()).any(|w| w == popup);
+            popup_topmost = unsafe { GetWindowLongPtrW(popup, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize != 0;
+
+            if owner_changes != 0 || (moved && popup_above && !popup_topmost) {
                 break;
             }
         }
-
-        OWNER_ZORDER_CHANGES.with(|n| n.set(0));
-        TRACK_ZORDER.with(|t| t.set(true));
-        let moved = put_above(popup_raw, base_raw);
-        pump();
-        TRACK_ZORDER.with(|t| t.set(false));
-
-        let owner_changes = OWNER_ZORDER_CHANGES.with(Cell::get);
-        let popup_above = std::iter::successors(Some(base), |w| unsafe { GetWindow(*w, GW_HWNDPREV) }.ok()).any(|w| w == popup);
-        let popup_topmost = unsafe { GetWindowLongPtrW(popup, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize != 0;
 
         done.store(true, Ordering::Release);
         let _ = worker.join();
