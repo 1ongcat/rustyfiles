@@ -3554,6 +3554,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Başlat'tan kaldır", "Unpin from Start"),
     ("Ferry ile alınıyor", "Receiving with Ferry"),
     ("Ferry ile gönderiliyor", "Sending with Ferry"),
+    ("Ferry ile eşleştirme", "Pairing with Ferry"),
+    ("Cihazlar eşleştirilemedi. Diğer cihazı kontrol edip yeniden deneyin.", "Couldn't pair the devices. Check the other device, then try again."),
     ("Ferry ile gönder", "Send with Ferry"),
     ("O cihaz yalnızca güvenilir cihazlarından dosya alıyor. Önce eşleştirin.", "That device only takes files from its trusted devices. Pair with it first."),
     ("Karşı taraf reddetti.", "The other device declined."),
