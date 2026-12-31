@@ -814,7 +814,7 @@
     {
       "id": "obriva",
       "name": "Obriva",
-      "version": "0.1.2",
+      "version": "0.2.0",
       "license": "MIT",
       "by": "community",
       "author": "ItsJhonAlex",
@@ -822,26 +822,26 @@
       "source": "https://github.com/ItsJhonAlex/Obriva",
       "files": {
         "x64": {
-          "url": "https://github.com/ItsJhonAlex/Obriva/releases/download/v0.1.2/obriva-windows-x64.zip",
-          "sha256": "88f83f4e76bbd1c579141c08f61fbc79dcacb5202448c78d2667bee4711d7358",
-          "size": 4833607
+          "url": "https://github.com/ItsJhonAlex/Obriva/releases/download/v0.2.0/obriva-windows-x64.zip",
+          "sha256": "7ebadd88ff57701320b4d78bab5abf19b6a6ef24f6f5922eb825dc02a8d2da39",
+          "size": 6465080
         }
       },
       "uninstall": "--uninstall",
-      "icon": "https://github.com/ItsJhonAlex/Obriva/releases/download/v0.1.2/obriva.png",
-      "summary": "A local task workspace with spaces, projects, checklists, and Kanban boards.",
-      "description": "Obriva keeps spaces, projects, checklists, and Kanban boards in a local SQLite database. It follows the rustyfiles look while it runs: theme, colours, accent, font, text size, language, and window material. Existing TaskFlow data under %APPDATA%\\TaskFlow is copied into %APPDATA%\\Obriva on first launch. It sends nothing over the network.",
-      "usage": "Install it, then Open it. Create a space, add a project, and switch between Checklist and Kanban. Right-click the sidebar to collapse it or move it to another side. Data stays in %APPDATA%\\Obriva.",
+      "icon": "https://github.com/ItsJhonAlex/Obriva/releases/download/v0.2.0/obriva.png",
+      "summary": "A local planner for tasks, projects, Kanban boards, a calendar and appointments, with reminders.",
+      "description": "Obriva is a personal planner that keeps everything in a local SQLite database on your PC. Organize your work into spaces and projects, and view each project as a checklist or a Kanban board. Tasks can have priorities, due dates, tags, subtasks and repetition. Today shows what is overdue and what is coming up, the monthly calendar shows your tasks and timed appointments, and Windows notifications remind you before each appointment. Ctrl+K searches everything and runs commands, and Ctrl+Z undoes changes. It follows the rustyfiles look: theme, colours, accent, font, text size, language and window material. It saves a backup every day, and you can optionally let an assistant such as Cursor or Claude work with your data through MCP. It sends nothing over the network.",
+      "usage": "Install it, then Open it. Create a space, add a project, and add tasks with Ctrl+N. Switch between Checklist and Kanban, or open Today (Ctrl+Shift+T) and Calendar (Ctrl+Shift+C). Settings (Ctrl+,) holds the language, theme, backups and assistant access. Data stays in %APPDATA%\\Obriva.",
       "locales": {
         "zh-Hans": {
-          "summary": "本地任务工作区，支持空间、项目、清单和看板",
-          "description": "Obriva 将空间、项目、清单和看板保存在本地 SQLite 数据库中。运行时跟随 rustyfiles 外观：主题、颜色、强调色、字体、字号、语言和窗口材质。首次启动时会把 %APPDATA%\\TaskFlow 中已有的 TaskFlow 数据复制到 %APPDATA%\\Obriva。不向网络发送任何数据。",
-          "usage": "安装后点击“打开”。创建空间、添加项目，并在“清单”与“看板”间切换。右键侧边栏可折叠或移到另一侧。数据保存在 %APPDATA%\\Obriva。"
+          "summary": "本地规划工具，支持任务、项目、看板、日历和日程，并带有提醒",
+          "description": "Obriva 是一款个人规划工具，所有内容都保存在电脑上的本地 SQLite 数据库中。你可以把工作整理到空间和项目中，并以清单或看板查看每个项目。任务可以设置优先级、截止日期、标签、子任务和重复。“今天”显示已逾期和即将到来的事项，月历显示任务和定时日程，Windows 通知会在每个日程前提醒你。Ctrl+K 可搜索全部内容并运行命令，Ctrl+Z 可撤销更改。它跟随 rustyfiles 外观：主题、颜色、强调色、字体、字号、语言和窗口材质。它每天保存一次备份，你也可以选择允许 Cursor 或 Claude 等助手通过 MCP 处理你的数据。不向网络发送任何数据。",
+          "usage": "安装后点击“打开”。创建空间、添加项目，并用 Ctrl+N 添加任务。在“清单”与“看板”间切换，或打开“今天”（Ctrl+Shift+T）和“日历”（Ctrl+Shift+C）。“设置”（Ctrl+,）包含语言、主题、备份和助手访问。数据保存在 %APPDATA%\\Obriva。"
         },
         "fr-FR": {
-          "summary": "Un espace de travail local pour vos tâches, avec des espaces, des projets, des listes de contrôle et des tableaux Kanban.",
-          "description": "Obriva conserve les espaces, les projets, les listes de contrôle et les tableaux Kanban dans une base de données SQLite locale. Il suit l’apparence de rustyfiles pendant son exécution : thème, couleurs, couleur d’accentuation, police, taille du texte, langue et matériau des fenêtres. Les données TaskFlow existantes sous %APPDATA%\\TaskFlow sont copiées dans %APPDATA%\\Obriva au premier lancement. Il n’envoie rien sur le réseau.",
-          "usage": "Installez-le, puis choisissez Ouvrir. Créez un espace, ajoutez un projet et passez de « Checklist » à « Kanban ». Faites un clic droit sur la barre latérale pour la réduire ou la déplacer d’un autre côté. Les données restent dans %APPDATA%\\Obriva."
+          "summary": "Un planificateur local pour les tâches, les projets, les tableaux Kanban, un calendrier et des rendez-vous, avec des rappels.",
+          "description": "Obriva est un planificateur personnel qui conserve tout dans une base de données SQLite locale sur votre PC. Organisez votre travail en espaces et en projets, et affichez chaque projet sous forme de liste de contrôle ou de tableau Kanban. Les tâches peuvent avoir des priorités, des dates d’échéance, des étiquettes, des sous-tâches et une répétition. Aujourd’hui affiche ce qui est en retard et ce qui arrive, le calendrier mensuel affiche vos tâches et vos rendez-vous horaires, et les notifications Windows vous rappellent chaque rendez-vous à l’avance. Ctrl+K permet de tout rechercher et d’exécuter des commandes, et Ctrl+Z annule les modifications. Il suit l’apparence de rustyfiles : thème, couleurs, couleur d’accentuation, police, taille du texte, langue et matériau des fenêtres. Il enregistre une sauvegarde chaque jour, et vous pouvez, si vous le souhaitez, autoriser un assistant tel que Cursor ou Claude à travailler avec vos données via MCP. Il n’envoie rien sur le réseau.",
+          "usage": "Installez-le, puis choisissez Ouvrir. Créez un espace, ajoutez un projet et ajoutez des tâches avec Ctrl+N. Passez de « Checklist » à « Kanban », ou ouvrez Aujourd’hui (Ctrl+Shift+T) et Calendrier (Ctrl+Shift+C). Les paramètres (Ctrl+,) regroupent la langue, le thème, les sauvegardes et l’accès de l’assistant. Les données restent dans %APPDATA%\\Obriva."
         }
       }
     },
