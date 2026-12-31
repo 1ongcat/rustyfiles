@@ -1924,7 +1924,8 @@ impl FolderView {
         let mut quiet = true;
         if !new_name.is_empty() && new_name != old {
             if let Some(dir) = self.parent_of(ei).map(|d| d.to_path_buf()) {
-                let from = dir.join(&old);
+                // (`old` is another name than the listed one after a rename the listing has not taken yet)
+                let from = if old == *self.entry(ei).name { self.entry(ei).path_in(&dir) } else { dir.join(&old) };
                 let is_dir = self.entry(ei).is_dir();
                 let prev_renamed = self.renamed_overlay();
                 self.set_reselect_renamed(new_name.clone());

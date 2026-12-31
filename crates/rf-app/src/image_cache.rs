@@ -727,7 +727,7 @@ impl ImageCache {
     /// an icon of its own: Windows is asked for this folder, under a key of its own. Taken for a plain folder, Downloads showed
     /// as one here (issue 5893).
     pub fn found_folder_icon(&mut self, dir: &Path, e: &Entry, size: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
-        let path = dir.join(&*e.name);
+        let path = e.path_in(dir);
         if rf_win::sftp::is_sftp(dir) || rf_win::ftp::is_remote(dir) {
             return self.icon_sized(dir, e, size, cx);
         }
@@ -864,7 +864,7 @@ impl ImageCache {
         if e.is_dir() || e.is_cloud_placeholder() || !e.ext.eq_ignore_ascii_case("ts") {
             return cat;
         }
-        let path = dir.join(&*e.name);
+        let path = e.path_in(dir);
         let key: TsCheckKey = (path.clone(), e.modified_ms, e.size);
         let done = TS_CHECK_DONE.get_or_init(|| Mutex::new(HashMap::new()));
         if let Some(&is_video) = done.lock().unwrap().get(&key) {
@@ -980,7 +980,7 @@ impl ImageCache {
         if skip_thumbnail_kinds && (crate::icons::has_sure_thumbnail(e) || crate::icons::has_cloud_thumbnail(e)) {
             return PackPicture::Native;
         }
-        let path = dir.join(&*e.name);
+        let path = e.path_in(dir);
         let keeps_shell = if e.is_dir() {
             self.folder_check_async(path.clone(), e.modified_ms, e.attrs, cx)
         } else {
@@ -1020,7 +1020,7 @@ impl ImageCache {
         if names.is_empty() || !freedesktop || pack.is_empty() {
             return self.native_icon(dir, e, px, cx).map_or(PackPicture::Native, PackPicture::Ready);
         }
-        let path = dir.join(&*e.name);
+        let path = e.path_in(dir);
         let keeps_shell = if e.is_dir() {
             self.folder_check_async(path, e.modified_ms, e.attrs, cx)
         } else {
@@ -1057,7 +1057,7 @@ impl ImageCache {
                         self.folder_empty.clear();
                     }
                     self.folder_empty.insert(probe_key, None);
-                    let path = dir.join(&*e.name);
+                    let path = e.path_in(dir);
                     let work = cx.background_spawn(async move { is_dir_empty(&path) });
                     cx.spawn(async move |this, cx| {
                         let empty = work.await;
@@ -1076,7 +1076,7 @@ impl ImageCache {
         // A theme's folder picture replaces only Windows' default folder icon: a folder given its own icon in
         // Properties (desktop.ini) keeps the one Windows draws for it (issue 7304). `desktop.ini` is read on a
         // worker by `folder_check_async`; until it answers, the theme icon shows and flips on the redraw.
-        let custom = self.folder_check_async(dir.join(&*e.name), e.modified_ms, e.attrs, cx);
+        let custom = self.folder_check_async(e.path_in(dir), e.modified_ms, e.attrs, cx);
         theme_folder_icon_may_replace(e.attrs, custom).then_some(icon)
     }
 
@@ -1309,7 +1309,7 @@ impl ImageCache {
         // the ordinary thumbnail path can download the whole original, and a missing cache entry must fall back to the icon.
         #[cfg(windows)]
         if crate::icons::has_cached_thumbnail(e) && !rf_win::ftp::is_remote(dir) {
-            let path = dir.join(&*e.name);
+            let path = e.path_in(dir);
             let key = cached_thumbnail_key(urgent, dir, e, key_size);
             let found = self.lookup(key, || {
                 let mut req = Request::new(key, path, size, Kind::CachedThumbnail);
@@ -1330,7 +1330,7 @@ impl ImageCache {
         // (not on an FTP server: every file would be downloaded to look for a picture in it)
         if crate::icons::may_have_thumbnail(e) && !rf_win::ftp::is_remote(dir) {
             let key = file_picture_key(urgent, dir, &e.name, &(e.modified_ms, e.created_ms), e.size, key_size);
-            let path = dir.join(&*e.name);
+            let path = e.path_in(dir);
             let own = self.lookup(
                 key,
                 || {
@@ -1501,7 +1501,7 @@ fn picture_path(dir: &Path, e: &Entry, remote: bool, own: bool) -> PathBuf {
     if remote || crate::icons::part_of_archive(e).is_some() || (!own && (e.is_dir() || crate::icons::has_cached_thumbnail(e))) {
         rf_win::thumbs::stand_in(e.is_dir(), crate::icons::icon_ext(e))
     } else {
-        dir.join(&*e.name)
+        e.path_in(dir)
     }
 }
 
@@ -1572,7 +1572,7 @@ pub(crate) fn folder_keeps_shell_icon(dir: &Path, e: &Entry) -> bool {
     if !folder_has_own_icon(e.attrs) {
         return false;
     }
-    folder_path_keeps_shell_icon(&dir.join(&*e.name), e.modified_ms, e.attrs)
+    folder_path_keeps_shell_icon(&e.path_in(dir), e.modified_ms, e.attrs)
 }
 
 /// Whether the icon a `desktop.ini` names shows on a pinned folder while the sidebar draws its own pictures (issue 2496): an icon
