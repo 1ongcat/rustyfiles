@@ -28,11 +28,15 @@ mod namequery;
 mod xnu_ops;
 pub use archive::{Archive, ArchiveError, ArchiveFormat, can_make_rar, compress, is_archive, smart_extract_target};
 pub use xnu_ops::{
-    ApfsFileInfo, MemoryPressureListener, PressureGuard, RemoveHandle, TextFileStats, VolumeInfo,
-    VolumeWatchListener, VolumeWatcher, atomic_rename_excl, atomic_swap, clone_item,
+    ApfsFileInfo, AppleCompression, FsEventWatcher, FsWatchListener, MemoryPressureListener,
+    PressureGuard, PurgeableByteCache, RemoveHandle, TextFileStats, VolumeInfo,
+    VolumeWatchListener, VolumeWatcher, atomic_rename_excl, atomic_swap, barrier_fsync_file,
+    clone_file_at_beneath, clone_item, compress_bytes_native, compress_file_native,
+    decompress_bytes_native, decompress_file_native, enable_nocache_write_blksize,
     fast_crc32c_file, get_xattr_utf8, inspect_apfs_file, inspect_text_file_neon,
-    keychain_read_secret, probe_volume, remove_path_secure_zero, remove_path_slim,
-    remove_xattr_named, set_xattr_utf8,
+    keychain_read_secret, preallocate_file_contiguous, probe_volume, relieve_memory_pressure,
+    remove_path_secure_zero, remove_path_slim, remove_xattr_named, safe_write_file_beneath,
+    set_xattr_utf8, transfer_file_extents,
 };
 pub use ferry::{
     Ferry, FerryConfig, FerryError, FerryEstimate, FerryLink, FerryListener, FerryOffer, FerryPeer, FerryResult, FerrySpeed, FerryStatus,
@@ -907,10 +911,12 @@ pub(crate) fn apply_background_io_policy() {
     use aapl_darwin::sys::iopolicy::{
         AtimeUpdatePolicy, DatalessMaterializePolicy, DiskIoPolicy, IoPolicyScope,
         set_atime_update_policy, set_dataless_materialize_policy, set_disk_io_policy,
+        set_trigger_resolve_off,
     };
     let _ = set_disk_io_policy(IoPolicyScope::Thread, DiskIoPolicy::Utility);
     let _ = set_dataless_materialize_policy(IoPolicyScope::Thread, DatalessMaterializePolicy::Off);
     let _ = set_atime_update_policy(IoPolicyScope::Thread, AtimeUpdatePolicy::Off);
+    let _ = set_trigger_resolve_off(IoPolicyScope::Process, true);
 }
 
 /// `EPERM` from `<sys/errno.h>`.

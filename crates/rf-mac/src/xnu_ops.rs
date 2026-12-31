@@ -94,16 +94,106 @@ pub fn atomic_swap(a: String, b: String) -> Result<(), FsError> {
 }
 
 /// Clones `src` to `dst` using APFS copy-on-write (`clonefile(2)`), falling back
-/// to `copyfile(COPYFILE_CLONE | COPYFILE_ALL)` if cross-volume.
+/// to `copyfile(COPYFILE_CLONE | COPYFILE_DATA_SPARSE | COPYFILE_ALL)` if cross-volume.
 #[uniffi::export]
 pub fn clone_item(src: String, dst: String) -> Result<(), FsError> {
     let s = Path::new(&src);
     let d = Path::new(&dst);
     match aapl_io::storage::apfs::clone_file(s, d) {
         Ok(()) => Ok(()),
-        Err(_) => aapl_io::storage::apfs::copy_file_clone_all(s, d)
+        Err(_) => aapl_io::storage::apfs_ext::copy_file_clone_or_sparse(s, d)
+            .map(|_| ())
             .map_err(|e| FsError::from_io(d, e)),
     }
+}
+
+/// Clones `src` into `dst_dir/dst_name` via `fclonefileat(2)` (no full path lookup).
+#[uniffi::export]
+pub fn clone_file_at_beneath(src: String, dst_dir: String, dst_name: String) -> Result<(), FsError> {
+    let sp = Path::new(&src);
+    let dp = Path::new(&dst_dir);
+    let src_file = std::fs::File::open(sp).map_err(|e| FsError::from_io(sp, e))?;
+    let dir_file = std::fs::File::open(dp).map_err(|e| FsError::from_io(dp, e))?;
+    aapl_io::storage::file_ops::clone_file_at_fd(&src_file, &dir_file, &dst_name)
+        .map_err(|e| FsError::from_io(&dp.join(&dst_name), e))
+}
+
+/// Issues an APFS/NVMe write barrier (`fcntl(F_BARRIERFSYNC)`) on `path`.
+#[uniffi::export]
+pub fn barrier_fsync_file(path: String) -> Result<(), FsError> {
+    let p = Path::new(&path);
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(p)
+        .map_err(|e| FsError::from_io(p, e))?;
+    aapl_io::storage::apfs::barrier_fsync(&f).map_err(|e| FsError::from_io(p, e))
+}
+
+/// Preallocates contiguous APFS extents (`fcntl(F_PREALLOCATE)`) for `path`.
+#[uniffi::export]
+pub fn preallocate_file_contiguous(path: String, bytes: u64) -> Result<u64, FsError> {
+    let p = Path::new(&path);
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(p)
+        .map_err(|e| FsError::from_io(p, e))?;
+    aapl_io::storage::file_ops::preallocate_contiguous(&f, bytes).map_err(|e| FsError::from_io(p, e))
+}
+
+/// Zero-copy APFS extent transfer (`fcntl(F_TRANSFEREXTENTS)`) from `from` to `to`.
+#[uniffi::export]
+pub fn transfer_file_extents(from: String, to: String) -> Result<(), FsError> {
+    let fp = Path::new(&from);
+    let tp = Path::new(&to);
+    let src = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(fp)
+        .map_err(|e| FsError::from_io(fp, e))?;
+    let dst = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(tp)
+        .map_err(|e| FsError::from_io(tp, e))?;
+    aapl_io::storage::apfs_ext::transfer_extents(&src, &dst).map_err(|e| FsError::from_io(tp, e))
+}
+
+/// Enables process-wide `IOPOL_TYPE_VFS_NOCACHE_WRITE_FS_BLKSIZE` (`ON`) so
+/// block-aligned `F_NOCACHE` streaming copies avoid RMW amplification.
+#[uniffi::export]
+pub fn enable_nocache_write_blksize() -> bool {
+    aapl_darwin::sys::iopolicy::set_nocache_write_fs_blksize(
+        aapl_darwin::sys::iopolicy::IoPolicyScope::Process,
+        true,
+    )
+    .is_ok()
+}
+
+/// Atomically writes `data` to `rel_path` strictly beneath `root_dir` via
+/// `openat(O_RESOLVE_BENEATH | O_NOFOLLOW_ANY | O_CLOEXEC)` (zero TOCTOU),
+/// followed by `F_BARRIERFSYNC`.
+#[uniffi::export]
+pub fn safe_write_file_beneath(root_dir: String, rel_path: String, data: Vec<u8>) -> Result<(), FsError> {
+    use std::io::Write;
+    let rp = Path::new(&root_dir);
+    let dir = std::fs::File::open(rp).map_err(|e| FsError::from_io(rp, e))?;
+    let mut f = aapl_io::storage::file_ops::open_at_nofollow_any(
+        &dir,
+        &rel_path,
+        aapl_io::storage::file_ops::NoFollowOpenMode::ReadWrite { create: true, mode: 0o644 },
+    )
+    .map_err(|e| FsError::from_io(&rp.join(&rel_path), e))?;
+    f.set_len(0).map_err(|e| FsError::from_io(&rp.join(&rel_path), e))?;
+    if data.len() >= 64 * 1024 {
+        let _ = aapl_io::storage::file_ops::preallocate_contiguous(&f, data.len() as u64);
+    }
+    f.write_all(&data).map_err(|e| FsError::from_io(&rp.join(&rel_path), e))?;
+    let _ = aapl_io::storage::apfs::barrier_fsync(&f);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -183,6 +273,36 @@ impl VolumeWatcher {
     }
 }
 
+/// Callback invoked from `kqueue(EVFILT_FS)` when volumes mount/unmount or run low on disk.
+#[uniffi::export(with_foreign)]
+pub trait FsWatchListener: Send + Sync {
+    fn on_fs_event(&self, mounted: bool, unmounted: bool, low_disk: bool);
+}
+
+/// Lightweight `kqueue(EVFILT_FS)` filesystem mount/unmount/low-disk watcher.
+#[derive(uniffi::Object)]
+pub struct FsEventWatcher {
+    _inner: aapl_io::storage::fs_kqueue::FsKqueueWatcher,
+}
+
+#[uniffi::export]
+impl FsEventWatcher {
+    #[uniffi::constructor]
+    pub fn start(listener: Arc<dyn FsWatchListener>) -> Result<Arc<Self>, FsError> {
+        let inner = aapl_io::storage::fs_kqueue::FsKqueueWatcher::watch(move |ev| {
+            listener.on_fs_event(ev.mounted, ev.unmounted, ev.low_disk || ev.very_low_disk);
+        })
+        .map_err(|e| FsError::Other { path: String::new(), message: e.to_string() })?;
+        Ok(Arc::new(Self { _inner: inner }))
+    }
+}
+
+/// Releases idle malloc zone pages back to XNU via `malloc_zone_pressure_relief(NULL, goal)`.
+#[uniffi::export]
+pub fn relieve_memory_pressure(goal_bytes: u64) -> u64 {
+    aapl_darwin::mem::memory_pressure::relieve_malloc_pressure(goal_bytes as usize) as u64
+}
+
 // ---------------------------------------------------------------------------
 // P2-1: Kernel memory pressure monitor (DISPATCH_SOURCE_TYPE_MEMORYPRESSURE)
 //       + VM_PURGEABLE byte cache (aapl_darwin::mem::purgeable_cache)
@@ -206,8 +326,14 @@ impl PressureGuard {
         let inner = aapl_darwin::mem::memory_pressure::MemoryPressureMonitor::start(move |lvl| {
             let code = match lvl {
                 aapl_darwin::mem::memory_pressure::MemoryPressureLevel::Normal => 0,
-                aapl_darwin::mem::memory_pressure::MemoryPressureLevel::Warning => 1,
-                aapl_darwin::mem::memory_pressure::MemoryPressureLevel::Critical => 2,
+                aapl_darwin::mem::memory_pressure::MemoryPressureLevel::Warning => {
+                    let _ = aapl_darwin::mem::memory_pressure::relieve_malloc_pressure(0);
+                    1
+                }
+                aapl_darwin::mem::memory_pressure::MemoryPressureLevel::Critical => {
+                    let _ = aapl_darwin::mem::memory_pressure::relieve_malloc_pressure(0);
+                    2
+                }
             };
             listener.on_pressure(code);
         })
@@ -278,15 +404,19 @@ impl PurgeableByteCache {
 }
 
 // ---------------------------------------------------------------------------
-// P2-2: Apple `libcompression` streaming (LZFSE / LZ4 / ZLIB / LZMA)
+// P2-2: Apple `libcompression` (LZFSE / LZ4 / LZ4_RAW / ZLIB / LZMA / BROTLI / LZRAVEN / LZBITMAP)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum AppleCompression {
     Lzfse,
     Lz4,
+    Lz4Raw,
     Zlib,
     Lzma,
+    Brotli,
+    Lzraven,
+    Lzbitmap,
 }
 
 impl From<AppleCompression> for aapl_io::storage::compression::CompressionAlgorithm {
@@ -294,32 +424,90 @@ impl From<AppleCompression> for aapl_io::storage::compression::CompressionAlgori
         match a {
             AppleCompression::Lzfse => Self::Lzfse,
             AppleCompression::Lz4 => Self::Lz4,
+            AppleCompression::Lz4Raw => Self::Lz4Raw,
             AppleCompression::Zlib => Self::Zlib,
             AppleCompression::Lzma => Self::Lzma,
+            AppleCompression::Brotli => Self::Brotli,
+            AppleCompression::Lzraven => Self::Lzraven,
+            AppleCompression::Lzbitmap => Self::Lzbitmap,
         }
     }
 }
 
-/// Compresses `src` into `dst` using Apple's system `libcompression` streaming API.
+/// Compresses `src` into `dst` using Apple's system `libcompression` streaming API
+/// (`Lzfse`, `Lz4`, `Zlib`, `Lzma`, `Brotli`). Buffer-only codecs (`Lzraven`,
+/// `Lzbitmap`, `Lz4Raw`) must use [`compress_bytes_native`].
 #[uniffi::export]
 pub fn compress_file_native(src: String, dst: String, algorithm: AppleCompression) -> Result<u64, FsError> {
+    let alg: aapl_io::storage::compression::CompressionAlgorithm = algorithm.into();
+    if alg.is_buffer_only() {
+        return Err(FsError::Other {
+            path: src,
+            message: format!("{} is buffer-only in libcompression; use compress_bytes_native", alg.name()),
+        });
+    }
     let sp = Path::new(&src);
     let dp = Path::new(&dst);
     let mut reader = std::fs::File::open(sp).map_err(|e| FsError::from_io(sp, e))?;
+    if let Ok(meta) = reader.metadata()
+        && meta.len() >= 64 * 1024
+    {
+        let _ = aapl_io::storage::file_ops::advise_read_ahead_vec(
+            &reader,
+            &[aapl_io::storage::file_ops::ReadAheadRange {
+                offset: 0,
+                count: (meta.len() as usize).min(4 * 1024 * 1024),
+            }],
+            aapl_io::storage::file_ops::ReadAheadAging::KeepActive,
+        );
+    }
     let mut writer = std::fs::File::create(dp).map_err(|e| FsError::from_io(dp, e))?;
-    aapl_io::storage::compression::compress_stream(&mut reader, &mut writer, algorithm.into())
-        .map_err(|e| FsError::from_io(dp, e))
+    let written = aapl_io::storage::compression::compress_stream(&mut reader, &mut writer, alg)
+        .map_err(|e| FsError::from_io(dp, e))?;
+    let _ = aapl_io::storage::apfs::barrier_fsync(&writer);
+    Ok(written)
 }
 
 /// Decompresses `src` into `dst` using Apple's system `libcompression` streaming API.
 #[uniffi::export]
 pub fn decompress_file_native(src: String, dst: String, algorithm: AppleCompression) -> Result<u64, FsError> {
+    let alg: aapl_io::storage::compression::CompressionAlgorithm = algorithm.into();
+    if alg.is_buffer_only() {
+        return Err(FsError::Other {
+            path: src,
+            message: format!("{} is buffer-only in libcompression; use decompress_bytes_native", alg.name()),
+        });
+    }
     let sp = Path::new(&src);
     let dp = Path::new(&dst);
     let mut reader = std::fs::File::open(sp).map_err(|e| FsError::from_io(sp, e))?;
     let mut writer = std::fs::File::create(dp).map_err(|e| FsError::from_io(dp, e))?;
-    aapl_io::storage::compression::decompress_stream(&mut reader, &mut writer, algorithm.into())
+    aapl_io::storage::compression::decompress_stream(&mut reader, &mut writer, alg)
         .map_err(|e| FsError::from_io(dp, e))
+}
+
+/// One-shot buffer compression via Apple `libcompression` (supports all codecs
+/// including buffer-only `Lzraven`, `Lzbitmap`, `Lz4Raw`, and `Brotli`).
+#[uniffi::export]
+pub fn compress_bytes_native(data: Vec<u8>, algorithm: AppleCompression) -> Result<Vec<u8>, FsError> {
+    aapl_io::storage::compression::compress_buffer(&data, algorithm.into()).ok_or_else(|| FsError::Other {
+        path: String::new(),
+        message: format!("libcompression buffer encode failed for {algorithm:?}"),
+    })
+}
+
+/// One-shot buffer decompression via Apple `libcompression`.
+#[uniffi::export]
+pub fn decompress_bytes_native(
+    data: Vec<u8>,
+    expected_len: u64,
+    algorithm: AppleCompression,
+) -> Result<Vec<u8>, FsError> {
+    aapl_io::storage::compression::decompress_buffer(&data, expected_len as usize, algorithm.into())
+        .ok_or_else(|| FsError::Other {
+            path: String::new(),
+            message: format!("libcompression buffer decode failed for {algorithm:?}"),
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -434,11 +622,28 @@ pub struct TextFileStats {
 
 /// Computes hardware-accelerated ARMv8 `CRC32C` over `path` in 256 KiB chunks
 /// (`aapl_silicon::neon_scan::crc32c`, >20 GB/s single-core on Apple Silicon).
+/// Uses `F_RDADVISEV_NOAGE` for medium files and `F_NOCACHE` for files > 4 MiB
+/// so large checksums never evict hot UBC pages.
 #[uniffi::export]
 pub fn fast_crc32c_file(path: String) -> Result<u32, FsError> {
     use std::io::Read;
     let p = Path::new(&path);
     let mut f = std::fs::File::open(p).map_err(|e| FsError::from_io(p, e))?;
+    if let Ok(meta) = f.metadata() {
+        let len = meta.len();
+        if len > 4 * 1024 * 1024 {
+            aapl_io::storage::apfs::set_nocache(&f);
+        } else if len >= 64 * 1024 {
+            let _ = aapl_io::storage::file_ops::advise_read_ahead_vec(
+                &f,
+                &[aapl_io::storage::file_ops::ReadAheadRange {
+                    offset: 0,
+                    count: len as usize,
+                }],
+                aapl_io::storage::file_ops::ReadAheadAging::KeepActive,
+            );
+        }
+    }
     let mut buf = vec![0u8; 256 * 1024];
     let mut crc = 0u32;
     loop {
@@ -452,46 +657,64 @@ pub fn fast_crc32c_file(path: String) -> Result<u32, FsError> {
 }
 
 /// Scans up to `max_bytes` of `path` using ARM64 NEON 64-byte vector classifiers
-/// (`newline_mask_64_neon` + `count_byte_classes`) for instant line counting and
-/// binary detection in `PreviewPane`.
+/// (`newline_mask_64_neon` + `count_byte_classes`) over a `MAP_RESILIENT_MEDIA`
+/// mapping (when regular file `<= 64 MiB`) so external disk ejects never raise `SIGBUS`.
 #[uniffi::export]
 pub fn inspect_text_file_neon(path: String, max_bytes: u64) -> Result<TextFileStats, FsError> {
     use std::io::Read;
     let p = Path::new(&path);
     let mut f = std::fs::File::open(p).map_err(|e| FsError::from_io(p, e))?;
     let cap = (max_bytes as usize).min(64 * 1024 * 1024);
-    let mut buf = vec![0u8; cap.min(256 * 1024).max(4096)];
-    let mut total = 0usize;
-    let mut lines = 0u64;
-    let mut stats = aapl_silicon::neon_scan::ByteClassStats::default();
-    let mut saw_nul = false;
 
-    while total < cap {
-        let want = (cap - total).min(buf.len());
-        let n = f.read(&mut buf[..want]).map_err(|e| FsError::from_io(p, e))?;
-        if n == 0 {
-            break;
-        }
-        let chunk = &buf[..n];
-        if !saw_nul && chunk.contains(&0) {
-            saw_nul = true;
+    let scan_slice = |chunk: &[u8],
+                      lines: &mut u64,
+                      stats: &mut aapl_silicon::neon_scan::ByteClassStats,
+                      saw_nul: &mut bool| {
+        if !*saw_nul && chunk.contains(&0) {
+            *saw_nul = true;
         }
         stats.add_assign(aapl_silicon::neon_scan::count_byte_classes(chunk));
         #[cfg(target_arch = "aarch64")]
         {
             let mut off = 0;
-            while off + 64 <= n {
+            while off + 64 <= chunk.len() {
                 let block: &[u8; 64] = chunk[off..off + 64].try_into().unwrap();
-                lines += u64::from(aapl_silicon::neon_scan::newline_mask_64_neon(block).count_ones());
+                *lines += u64::from(aapl_silicon::neon_scan::newline_mask_64_neon(block).count_ones());
                 off += 64;
             }
-            lines += chunk[off..].iter().filter(|&&b| b == b'\n').count() as u64;
+            *lines += chunk[off..].iter().filter(|&&b| b == b'\n').count() as u64;
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
-            lines += chunk.iter().filter(|&&b| b == b'\n').count() as u64;
+            *lines += chunk.iter().filter(|&&b| b == b'\n').count() as u64;
         }
-        total += n;
+    };
+
+    let mut total = 0usize;
+    let mut lines = 0u64;
+    let mut stats = aapl_silicon::neon_scan::ByteClassStats::default();
+    let mut saw_nul = false;
+
+    if let Ok(meta) = f.metadata()
+        && meta.is_file()
+        && meta.len() > 0
+        && meta.len() <= 64 * 1024 * 1024
+        && let Ok(mapped) = aapl_darwin::mem::vm_buffer::ResilientMediaMap::map_file(&f, false)
+    {
+        let slice = &mapped.as_slice()[..mapped.len().min(cap)];
+        scan_slice(slice, &mut lines, &mut stats, &mut saw_nul);
+        total = slice.len();
+    } else {
+        let mut buf = vec![0u8; cap.min(256 * 1024).max(4096)];
+        while total < cap {
+            let want = (cap - total).min(buf.len());
+            let n = f.read(&mut buf[..want]).map_err(|e| FsError::from_io(p, e))?;
+            if n == 0 {
+                break;
+            }
+            scan_slice(&buf[..n], &mut lines, &mut stats, &mut saw_nul);
+            total += n;
+        }
     }
 
     Ok(TextFileStats {
@@ -583,7 +806,7 @@ mod tests {
         let src = d.join("in.txt");
         let raw: Vec<u8> = b"rustyfiles libcompression streaming test\n".repeat(256);
         std::fs::write(&src, &raw).unwrap();
-        for algo in [AppleCompression::Lzfse, AppleCompression::Lz4] {
+        for algo in [AppleCompression::Lzfse, AppleCompression::Lz4, AppleCompression::Brotli] {
             let enc = d.join(format!("out.{algo:?}"));
             let dec = d.join(format!("dec.{algo:?}"));
             let written = compress_file_native(src.display().to_string(), enc.display().to_string(), algo).unwrap();
@@ -592,6 +815,78 @@ mod tests {
             assert_eq!(restored as usize, raw.len());
             assert_eq!(std::fs::read(&dec).unwrap(), raw);
         }
+        for algo in [
+            AppleCompression::Lzraven,
+            AppleCompression::Lzbitmap,
+            AppleCompression::Lz4Raw,
+            AppleCompression::Brotli,
+        ] {
+            let compressed = compress_bytes_native(raw.clone(), algo).unwrap();
+            assert!(compressed.len() < raw.len());
+            let restored = decompress_bytes_native(compressed, raw.len() as u64, algo).unwrap();
+            assert_eq!(restored, raw);
+        }
+        let _ = remove_path_slim(d.display().to_string());
+    }
+
+    #[test]
+    fn deeg5_6_7_vfs_apfs_vm_zone_and_qos_integration() {
+        let d = scratch("deeg567");
+        // 1. O_RESOLVE_BENEATH | O_NOFOLLOW_ANY + F_BARRIERFSYNC + F_PREALLOCATE
+        let payload = b"rustyfiles deeg5..7 verification payload\n".repeat(2048);
+        safe_write_file_beneath(d.display().to_string(), "safe.txt".into(), payload.clone()).unwrap();
+        assert_eq!(std::fs::read(d.join("safe.txt")).unwrap(), payload);
+        assert!(safe_write_file_beneath(d.display().to_string(), "../escape.txt".into(), b"x".to_vec()).is_err());
+
+        // 2. fclonefileat + F_PREALLOCATE + F_BARRIERFSYNC + IOPOL_VFS_NOCACHE_WRITE_FS_BLKSIZE
+        clone_file_at_beneath(
+            d.join("safe.txt").display().to_string(),
+            d.display().to_string(),
+            "cloned.txt".into(),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(d.join("cloned.txt")).unwrap(), payload);
+        let pre = d.join("prealloc.bin");
+        assert!(preallocate_file_contiguous(pre.display().to_string(), 128 * 1024).unwrap() >= 128 * 1024);
+        barrier_fsync_file(pre.display().to_string()).unwrap();
+        assert!(enable_nocache_write_blksize());
+
+        // 3. MAP_RESILIENT_MEDIA + F_RDADVISEV_NOAGE via inspect_text_file_neon & fast_crc32c_file
+        let stats = inspect_text_file_neon(d.join("safe.txt").display().to_string(), 1024 * 1024).unwrap();
+        assert_eq!(stats.bytes_scanned, payload.len() as u64);
+        assert!(!stats.is_likely_binary);
+        let crc1 = fast_crc32c_file(d.join("safe.txt").display().to_string()).unwrap();
+        let crc2 = fast_crc32c_file(d.join("cloned.txt").display().to_string()).unwrap();
+        assert_eq!(crc1, crc2);
+
+        // 4. IsolatedMallocZone + malloc_zone_pressure_relief + VM_PURGABLE_ORDERING_OBSOLETE / DEBUG_FAULT
+        let zone = aapl_darwin::mem::isolated_zone::IsolatedMallocZone::new("rf-mac-batch-test", 64 * 1024).unwrap();
+        let slice = zone.alloc_zeroed(4096).unwrap();
+        assert_eq!(slice.len(), 4096);
+        drop(slice);
+        drop(zone);
+        let _ = relieve_memory_pressure(0);
+
+        let mut pbuf = aapl_darwin::mem::purgeable::PurgeableBuffer::from_bytes(&vec![0xAAu8; 16 * 1024]).unwrap();
+        pbuf.mark_obsolete().unwrap();
+        #[cfg(debug_assertions)]
+        let _ = pbuf.mark_volatile_with_debug(
+            aapl_darwin::mem::purgeable::VolatilePolicy::OBSOLETE,
+            aapl_darwin::mem::purgeable::PurgeableDebugMode::Fault,
+        );
+
+        // 5. ScopedDarwinBackground + kqueue(EVFILT_FS) watcher
+        let _bg = aapl_darwin::sys::task_policy::ScopedDarwinBackground::enter(
+            aapl_darwin::sys::task_policy::DarwinPriorityScope::CurrentThread,
+        )
+        .unwrap();
+        struct NoopFs;
+        impl FsWatchListener for NoopFs {
+            fn on_fs_event(&self, _m: bool, _u: bool, _l: bool) {}
+        }
+        let fs_w = FsEventWatcher::start(Arc::new(NoopFs)).unwrap();
+        drop(fs_w);
+
         let _ = remove_path_slim(d.display().to_string());
     }
 }

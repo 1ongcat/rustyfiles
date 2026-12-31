@@ -104,6 +104,11 @@ fn facts(rules: &[Rule]) -> Vec<FileFact> {
     let _io = ScopedDiskIoPolicy::enter(DiskIoPolicy::Utility);
     let _no_cloud = ScopedVfsIoPolicy::no_cloud_download();
     let _no_atime = ScopedVfsIoPolicy::no_atime_updates();
+    let _no_trigger = ScopedVfsIoPolicy::no_trigger_resolve();
+    let _bg = aapl_darwin::sys::task_policy::ScopedDarwinBackground::enter(
+        aapl_darwin::sys::task_policy::DarwinPriorityScope::CurrentThread,
+    )
+    .ok();
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for r in rules.iter().filter(|r| r.enabled) {
