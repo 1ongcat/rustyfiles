@@ -633,19 +633,20 @@ fn html_to_plain(html: &str) -> String {
             pre = if closing { pre.saturating_sub(1) } else { pre + 1 };
         }
         if name == "td" || name == "th" {
-            if !closing {
-                cell = Some(out.len());
-                continue;
-            }
+            // (a page may leave "</td>" out: the next cell ends the one before it, issue #8640)
+            let ended = cell.take();
             // (a cell of one paragraph is a cell of its row, as one of bare words; one of more lines keeps them)
-            if let Some(words) = cell.take().and_then(|start| out.get(start..)) {
-                let line = words.trim_end_matches('\n');
+            if let Some(words) = ended.and_then(|start| out.get(start..)) {
+                let line = if closing { words.trim_end_matches('\n') } else { words.trim_end() };
                 if !line.contains('\n') {
                     out.truncate(out.len() - (words.len() - line.len()));
                 }
             }
-            if !out.ends_with("\n\n") {
+            if (closing || ended.is_some()) && !out.ends_with("\n\n") {
                 out.push('\t');
+            }
+            if !closing {
+                cell = Some(out.len());
             }
             continue;
         }
@@ -1055,6 +1056,14 @@ mod tests {
         assert_eq!(html_to_plain("<p>I <3 it, 1<2</p>end"), "I <3 it, 1<2\n\nend\n");
         assert_eq!(html_to_plain("<a title=\"a > b\" href = 'x>y'>link</a>"), "link\n");
         assert_eq!(html_to_plain("<a href=it's>link</a>, <b title=\"open>bold</b>"), "link, bold\n");
+    }
+
+    #[test]
+    fn a_table_without_the_ends_of_its_cells_keeps_them_apart() {
+        let table = "<table>\n<tr><th>Name\n<th>Price\n<tr><td>Tea\n<td><p>3.50\n<td>\n<td>x\n</table>";
+        assert_eq!(html_to_plain(table), "Name\tPrice\nTea\t3.50\t\tx\n");
+        let closed = "<table><tr><th>Name</th><th>Price</th></tr><tr><td>Tea</td><td><p>3.50</p></td><td></td><td>x</td></tr></table>";
+        assert_eq!(html_to_plain(closed), html_to_plain(table));
     }
 
     #[test]
