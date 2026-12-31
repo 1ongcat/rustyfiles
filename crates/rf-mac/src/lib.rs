@@ -977,7 +977,6 @@ pub(crate) fn apply_background_io_policy() {
     let _ = set_dataless_materialize_policy(IoPolicyScope::Thread, DatalessMaterializePolicy::Off);
     let _ = set_atime_update_policy(IoPolicyScope::Thread, AtimeUpdatePolicy::Off);
     let _ = set_trigger_resolve_off(IoPolicyScope::Process, true);
-    let _ = aapl_darwin::sys::task_policy::set_current_thread_cpu_limit(75, 100);
 }
 
 /// `EPERM` from `<sys/errno.h>`.
