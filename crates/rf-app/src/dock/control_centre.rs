@@ -2288,6 +2288,11 @@ impl CcView {
                 // (the names of the networks in range are location data to Windows: with location off it does not give them)
                 rows.push(self.detail_note(t!("Ağları listelemek için Windows'ta konum izni gerekiyor"), look));
                 rows.push(self.detail_link("cc-wifi-location", t!("Konum ayarları"), "ms-settings:privacy-location", look, cx));
+                // (Windows' own list needs no such permission: a network can be changed there with location off, issue 8492. It is
+                // Explorer's, so it is offered only while Explorer runs)
+                if self.windows_shell {
+                    rows.push(self.detail_link("cc-wifi-windows-list", t!("Windows'un ağ listesini aç"), "ms-availablenetworks:", look, cx));
+                }
             }
             RadioPower::On => {
                 let now = self.now_ms();

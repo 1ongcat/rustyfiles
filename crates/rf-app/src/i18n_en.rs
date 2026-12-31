@@ -2564,6 +2564,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Ağlar aranıyor…", "Looking for networks…"),
     ("Ağları listelemek için Windows'ta konum izni gerekiyor", "Windows needs location access to list networks"),
     ("Konum ayarları", "Location settings"),
+    ("Windows'un ağ listesini aç", "Open Windows' network list"),
     ("Bağlanıyor…", "Connecting…"),
     ("Kayıtlı", "Saved"),
     ("Wi-Fi ayarları", "Wi-Fi settings"),
