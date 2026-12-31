@@ -1798,7 +1798,8 @@ fn docx_runs(parent: roxmltree::Node<'_, '_>, style: &Style, spans: &mut Vec<Spa
                         }
                         "tab" => spans.push(s.span("    ")),
                         "br" | "cr" => {
-                            if attr(c, "type") != Some("page") {
+                            // (words may stand on both sides of a page break. One before the first of them says nothing: issue #8669)
+                            if attr(c, "type") != Some("page") || !spans_blank(spans) {
                                 spans.push(Span::line_break());
                             }
                         }
@@ -3024,6 +3025,23 @@ mod tests {
         // what does stand in a head does not end it, and neither does what is inside it
         assert_eq!(words("<head><noscript><p>no</p><p>no</p></noscript><noframes>no</noframes><base href=/><title>T</title></head><h1>Hi</h1><p>there"), all);
         assert_eq!(words("<head>\n<title>T</title>\n<meta name=a>\n</head><b>Hi</b>|there"), all);
+    }
+
+    #[test]
+    fn words_before_and_after_a_page_break_in_a_word_paragraph_stay_apart() {
+        use std::io::Write as _;
+        let run = |t: &str| format!("<w:r><w:t>{t}</w:t></w:r>");
+        let page = "<w:r><w:br w:type=\"page\"/></w:r>";
+        let code = "<w:pPr><w:pStyle w:val=\"Code\"/></w:pPr>";
+        let lines = [run("end of one") + page + &run("start of two"), page.to_string() + &run("next page"), run("last") + page, page.to_string(), format!("{code}{page}{}", run("x = 1"))];
+        let body = lines.map(|l| format!("<w:p>{l}</w:p>")).concat();
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        z.start_file("word/styles.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        z.write_all(b"<w:styles xmlns:w=\"w\"><w:style w:styleId=\"Code\"><w:name w:val=\"Code\"/></w:style></w:styles>").unwrap();
+        z.start_file("word/document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        write!(z, "<w:document xmlns:w=\"w\"><w:body>{body}</w:body></w:document>").unwrap();
+        let d = docx(&z.finish().unwrap().into_inner()).unwrap();
+        assert_eq!(crate::doc_write::txt(&d, &mut Vec::new()), "end of one\nstart of two\n\nnext page\n\nlast\n\n    x = 1\n");
     }
 
     /// Word wraps runs written in another direction (Arabic or Hebrew, and text pasted with direction marks) in `w:dir` or `w:bdo`.
