@@ -527,6 +527,21 @@ final class PreviewPane: FlippedView {
                 let text = s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60) : String(format: "%d:%02d", s / 60, s % 60)
                 out.append((String(localized: "Length"), text))
             } else if !FileListController.isOnlineOnly(url.path) {
+                let ext = url.pathExtension.lowercased()
+                if ["pem", "crt", "cer", "der"].contains(ext),
+                   let cert = inspectCertificateFile(path: url.path)
+                {
+                    let status = cert.isExpired ? " (Expired)" : ""
+                    out.append((String(localized: "Certificate"), "\(cert.commonName ?? cert.subject)\(status)"))
+                    if let exp = cert.notAfterEpochSecs {
+                        out.append((String(localized: "Expires"), Date(timeIntervalSince1970: exp).formatted(date: .abbreviated, time: .shortened)))
+                    }
+                    if let fp = cert.publicKeySha256 {
+                        out.append((String(localized: "PubKey SHA-256"), String(fp.prefix(24)) + "…"))
+                    }
+                } else if ext == "plist", let fmt = inspectPlistFormat(path: url.path) {
+                    out.append((String(localized: "Plist Format"), fmt))
+                }
                 let meta = quickPropertiesRaw(url)
                 let cacheKey = "lines:\(url.path):\(meta?.fileSize ?? 0):\(meta?.contentModificationDate?.timeIntervalSince1970 ?? 0)"
                 if let cached = blobCache.get(key: cacheKey), let text = String(data: cached, encoding: .utf8), !text.isEmpty {

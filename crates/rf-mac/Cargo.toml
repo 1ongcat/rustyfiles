@@ -34,7 +34,7 @@ serde_json = "1"
 # reading the osx channel of the same GitHub releases
 velopack = { path = "../../vendor/velopack" }
 # XNU / Darwin native primitives (zero third-party dylibs, 100% macOS system libraries)
-aapl_darwin = { path = "../../../../../aapl_kit/crates/aapl_darwin" }
+aapl_darwin = { path = "../../../../../aapl_kit/crates/aapl_darwin", features = ["private-spi"] }
 aapl_io = { path = "../../../../../aapl_kit/crates/aapl_io", features = ["storage", "security", "net"] }
 aapl_silicon = { path = "../../../../../aapl_kit/crates/aapl_silicon", features = ["neon-scan"] }
 

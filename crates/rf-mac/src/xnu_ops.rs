@@ -1692,6 +1692,278 @@ pub(crate) fn signpost_log() -> &'static aapl_darwin::sys::signpost::OsSignpostL
     })
 }
 
+// ---------------------------------------------------------------------------
+// Wave 7-2: Native X.509 Certificate & Binary/XML Plist Inspect / Convert
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CertSummary {
+    pub subject: String,
+    pub common_name: Option<String>,
+    pub serial_hex: Option<String>,
+    pub public_key_sha256: Option<String>,
+    pub not_after_epoch_secs: Option<f64>,
+    pub is_expired: bool,
+}
+
+/// Inspects a `.pem` / `.crt` / `.cer` / `.der` X.509 certificate using native macOS
+/// `Security.framework` without spawning `openssl`.
+#[uniffi::export]
+pub fn inspect_certificate_file(path: String) -> Option<CertSummary> {
+    let p = Path::new(&path);
+    let meta = std::fs::metadata(p).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 1024 * 1024 {
+        return None;
+    }
+    let bytes = std::fs::read(p).ok()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+
+    let (info, fp) = if let Ok(text) = std::str::from_utf8(&bytes)
+        && text.contains("-----BEGIN CERTIFICATE-----")
+    {
+        let info = aapl_io::security::cert_inspect::inspect_pem_certificate(text).ok()?;
+        let fp = aapl_io::security::cert_inspect::inspect_pem_fingerprint(text).ok();
+        (info, fp)
+    } else {
+        let info = aapl_io::security::cert_inspect::inspect_der_certificate(&bytes).ok()?;
+        let fp = aapl_io::security::cert_inspect::inspect_cert_fingerprint(&bytes).ok();
+        (info, fp)
+    };
+    let is_expired = info.is_expired_at(now).unwrap_or(false);
+    Some(CertSummary {
+        subject: info.subject_summary,
+        common_name: fp.as_ref().and_then(|f| f.common_name.clone()),
+        serial_hex: fp.as_ref().and_then(|f| f.serial_hex.clone()),
+        public_key_sha256: fp.and_then(|f| f.public_key_sha256),
+        not_after_epoch_secs: info.not_after_epoch_secs,
+        is_expired,
+    })
+}
+
+/// Validates a `.plist` file via `CoreFoundation` and returns `"XML"` or `"Binary"`.
+#[uniffi::export]
+pub fn inspect_plist_format(path: String) -> Option<String> {
+    let p = Path::new(&path);
+    let meta = std::fs::metadata(p).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 32 * 1024 * 1024 {
+        return None;
+    }
+    let bytes = std::fs::read(p).ok()?;
+    let fmt = aapl_io::security::plist::validate_plist(&bytes).ok()?;
+    Some(match fmt {
+        aapl_io::security::plist::PlistFormat::Xml => "XML".to_string(),
+        aapl_io::security::plist::PlistFormat::Binary => "Binary".to_string(),
+    })
+}
+
+/// Atomically converts a `.plist` file between XML and Binary (`bplist00`) in-place
+/// via `CFPropertyList` + `RENAME_SWAP` (no `plutil` subprocess).
+#[uniffi::export]
+pub fn convert_plist_file(path: String, to_xml: bool) -> Result<String, FsError> {
+    use aapl_io::security::plist::{PlistFormat, convert_plist};
+    let p = Path::new(&path);
+    let bytes = std::fs::read(p).map_err(|e| FsError::from_io(p, e))?;
+    let target = if to_xml { PlistFormat::Xml } else { PlistFormat::Binary };
+    let converted = convert_plist(&bytes, target)
+        .map_err(|msg| FsError::from_io(p, std::io::Error::new(std::io::ErrorKind::InvalidData, msg)))?;
+    let parent = p.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(".rf-plist-{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::write(&tmp, &converted).map_err(|e| FsError::from_io(p, e))?;
+    if let Err(e) = aapl_io::storage::file_ops::atomic_swap(&tmp, p) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(FsError::from_io(p, e));
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Ok(if to_xml { "XML".to_string() } else { "Binary".to_string() })
+}
+
+// ---------------------------------------------------------------------------
+// Wave 7-3: Single-Pass Hardware File Checksums (ARMv8 CC_SHA256 + NEON CRC32C)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FileChecksums {
+    pub sha256_hex: String,
+    pub crc32c_hex: String,
+    pub bytes_hashed: u64,
+}
+
+/// Computes SHA-256 (Apple `CommonCrypto` ARMv8 SHA2 instructions) and CRC32C (ARM64 NEON)
+/// in a single streaming pass over `path`.
+#[uniffi::export]
+pub fn compute_file_checksums(path: String) -> Result<FileChecksums, FsError> {
+    use std::io::Read;
+
+    #[repr(C)]
+    struct CcSha256Ctx {
+        count: [u32; 2],
+        hash: [u32; 8],
+        wbuf: [u32; 16],
+    }
+
+    // SAFETY: Standard public macOS `CommonCrypto` SHA-256 streaming C ABI in libSystem.
+    unsafe extern "C" {
+        fn CC_SHA256_Init(c: *mut CcSha256Ctx) -> std::ffi::c_int;
+        fn CC_SHA256_Update(
+            c: *mut CcSha256Ctx,
+            data: *const std::ffi::c_void,
+            len: u32,
+        ) -> std::ffi::c_int;
+        fn CC_SHA256_Final(md: *mut u8, c: *mut CcSha256Ctx) -> std::ffi::c_int;
+    }
+
+    let p = Path::new(&path);
+    let mut f = std::fs::File::open(p).map_err(|e| FsError::from_io(p, e))?;
+    let meta = f.metadata().map_err(|e| FsError::from_io(p, e))?;
+    let len = meta.len();
+
+    let mut ctx = CcSha256Ctx { count: [0; 2], hash: [0; 8], wbuf: [0; 16] };
+    // SAFETY: `ctx` is a properly aligned `CC_SHA256_CTX`.
+    unsafe { CC_SHA256_Init(&raw mut ctx) };
+    let mut crc = 0u32;
+    let mut total = 0u64;
+
+    if len > 0
+        && len <= 64 * 1024 * 1024
+        && let Ok(mapped) = aapl_darwin::mem::vm_buffer::ResilientMediaMap::map_file(&f, false)
+    {
+        let slice = mapped.as_slice();
+        for chunk in slice.chunks(16 * 1024 * 1024) {
+            // SAFETY: `chunk` is a valid readable byte slice of length <= 16 MiB.
+            unsafe { CC_SHA256_Update(&raw mut ctx, chunk.as_ptr().cast(), chunk.len() as u32) };
+            crc = aapl_silicon::neon_scan::crc32c(crc, chunk);
+            total = total.saturating_add(chunk.len() as u64);
+        }
+    } else {
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = f.read(&mut buf).map_err(|e| FsError::from_io(p, e))?;
+            if n == 0 {
+                break;
+            }
+            // SAFETY: `buf[..n]` is initialized and `n <= 256 KiB`.
+            unsafe { CC_SHA256_Update(&raw mut ctx, buf.as_ptr().cast(), n as u32) };
+            crc = aapl_silicon::neon_scan::crc32c(crc, &buf[..n]);
+            total = total.saturating_add(n as u64);
+        }
+    }
+
+    let mut digest = [0u8; 32];
+    // SAFETY: `digest` has 32 writable bytes and `ctx` was initialized above.
+    unsafe { CC_SHA256_Final(digest.as_mut_ptr(), &raw mut ctx) };
+
+    let mut sha256_hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut sha256_hex, "{b:02x}");
+    }
+    Ok(FileChecksums {
+        sha256_hex,
+        crc32c_hex: format!("{crc:08x}"),
+        bytes_hashed: total,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Wave 7-4: APFS Extent Fragmentation & Document Generation Anatomy
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ApfsExtentAnatomy {
+    pub extent_count: u32,
+    pub sparse_hole_count: u32,
+    pub sparse_hole_bytes: u64,
+    pub gen_count: u32,
+    pub document_id: u32,
+    pub file_id: u64,
+}
+
+/// Probes APFS physical extent layout (`F_LOG2PHYS_EXT`) and O(1) document generation
+/// (`ATTR_CMN_GEN_COUNT` / `ATTR_CMN_DOCUMENT_ID`) for a regular file.
+#[uniffi::export]
+pub fn inspect_apfs_extents(path: String) -> Option<ApfsExtentAnatomy> {
+    let p = Path::new(&path);
+    let f = std::fs::File::open(p).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let size = meta.len();
+    let doc = aapl_io::storage::apfs_ext::query_doc_gen(p).unwrap_or_default();
+
+    let mut offset = 0u64;
+    let mut extent_count = 0u32;
+    let mut sparse_hole_count = 0u32;
+    let mut sparse_hole_bytes = 0u64;
+    let max_probes = 512u32;
+    let mut probes = 0u32;
+
+    while offset < size && probes < max_probes {
+        let remaining = size - offset;
+        let Ok(ext) = aapl_io::storage::apfs_ext::logical_to_physical(&f, offset, remaining) else {
+            break;
+        };
+        let step = ext.contiguous_bytes.max(4096).min(remaining);
+        if ext.device_offset == 0 {
+            sparse_hole_count = sparse_hole_count.saturating_add(1);
+            sparse_hole_bytes = sparse_hole_bytes.saturating_add(step);
+        } else {
+            extent_count = extent_count.saturating_add(1);
+        }
+        offset = offset.saturating_add(step);
+        probes += 1;
+    }
+
+    Some(ApfsExtentAnatomy {
+        extent_count,
+        sparse_hole_count,
+        sparse_hole_bytes,
+        gen_count: doc.gen_count,
+        document_id: doc.document_id,
+        file_id: doc.file_id,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Wave 7-5: Apple Silicon Thermal / Fan / GPU Telemetry
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SiliconThermalSummary {
+    pub soc_max_temp_c: Option<f64>,
+    pub max_temp_c: Option<f64>,
+    pub fan_rpm: Option<u32>,
+    pub gpu_model: Option<String>,
+    pub gpu_util_pct: Option<u64>,
+    pub is_hot: bool,
+}
+
+/// Samples rootless Apple Silicon SMC temperature/fan sensors and `IOAccelerator` GPU telemetry.
+#[uniffi::export]
+pub fn sample_silicon_thermal() -> SiliconThermalSummary {
+    let sensors = aapl_darwin::sys::silicon_sensors::sample_silicon_sensors().ok();
+    let gpu = aapl_darwin::sys::gpu_telemetry::primary_gpu_telemetry().ok();
+    let soc_max_temp_c = sensors.as_ref().and_then(|s| s.soc_die_max_temp_c());
+    let max_temp_c = sensors.as_ref().and_then(|s| s.max_temp_c());
+    let fan_rpm = sensors
+        .as_ref()
+        .and_then(|s| s.fans.iter().map(|f| f.actual_rpm).fold(None, |a: Option<f64>, b| Some(a.map_or(b, |x| x.max(b)))))
+        .map(|rpm| rpm.round().max(0.0) as u32);
+    let is_hot = soc_max_temp_c.or(max_temp_c).is_some_and(|t| t >= 85.0);
+    SiliconThermalSummary {
+        soc_max_temp_c,
+        max_temp_c,
+        fan_rpm,
+        gpu_model: gpu.as_ref().and_then(|g| g.model.clone()),
+        gpu_util_pct: gpu.and_then(|g| g.stats.device_utilization_pct),
+        is_hot,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2024,6 +2296,44 @@ mod tests {
         // 4. Low-latency policy & os_signpost span
         let _ = enable_low_latency_ui_process();
         let _span = signpost_log().begin_interval("wave6_test");
+
+        let _ = remove_path_slim(d.display().to_string());
+    }
+
+    #[test]
+    fn wave7_plist_checksums_extents_and_thermal() {
+        let d = scratch("wave7");
+
+        // 1. Plist XML <-> Binary roundtrip
+        let plist = d.join("sample.plist");
+        let xml = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>App</key><string>rustyfiles</string></dict></plist>\n";
+        std::fs::write(&plist, xml).unwrap();
+        assert_eq!(inspect_plist_format(plist.display().to_string()).as_deref(), Some("XML"));
+        assert_eq!(convert_plist_file(plist.display().to_string(), false).unwrap(), "Binary");
+        assert_eq!(inspect_plist_format(plist.display().to_string()).as_deref(), Some("Binary"));
+        assert_eq!(convert_plist_file(plist.display().to_string(), true).unwrap(), "XML");
+
+        // 2. Single-pass hardware SHA-256 + NEON CRC32C
+        let blob = d.join("data.bin");
+        std::fs::write(&blob, b"abc").unwrap();
+        let cksum = compute_file_checksums(blob.display().to_string()).unwrap();
+        assert_eq!(
+            cksum.sha256_hex,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(cksum.crc32c_hex, "364b3fb7");
+        assert_eq!(cksum.bytes_hashed, 3);
+
+        // 3. APFS extent & DocGen anatomy
+        let big = d.join("extents.bin");
+        std::fs::write(&big, vec![0x42u8; 64 * 1024]).unwrap();
+        let ext = inspect_apfs_extents(big.display().to_string()).unwrap();
+        assert!(ext.extent_count >= 1);
+        assert!(ext.file_id > 0);
+
+        // 4. Apple Silicon thermal / GPU telemetry
+        let thermal = sample_silicon_thermal();
+        assert!(thermal.gpu_model.is_some() || thermal.max_temp_c.is_some());
 
         let _ = remove_path_slim(d.display().to_string());
     }

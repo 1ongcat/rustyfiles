@@ -397,51 +397,172 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
         add(comment)
 
         if !folder {
+            let ext = u.pathExtension.lowercased()
+            let onlineOnly = FileListController.isOnlineOnly(u.path)
+
+            if !onlineOnly, ["pem", "crt", "cer", "der"].contains(ext),
+               let cert = inspectCertificateFile(path: u.path) {
+                section(String(localized: "Certificate"))
+                var rows: [(String, NSView)] = [
+                    (String(localized: "Subject"), value(cert.subject)),
+                ]
+                if let cn = cert.commonName, !cn.isEmpty {
+                    rows.append((String(localized: "Common Name"), value(cn)))
+                }
+                if let serial = cert.serialHex, !serial.isEmpty {
+                    rows.append((String(localized: "Serial"), value(serial)))
+                }
+                if let exp = cert.notAfterEpochSecs {
+                    let d = ItemDisplay.date(Int64(exp * 1000), style: AppSettings.dateStyle)
+                    rows.append((String(localized: "Expires"), value(cert.isExpired ? "\(d) (Expired)" : d)))
+                }
+                if let fp = cert.publicKeySha256, !fp.isEmpty {
+                    rows.append((String(localized: "PubKey SHA-256"), value(fp)))
+                }
+                card(rows)
+            }
+
+            if !onlineOnly, ext == "plist", let fmt = inspectPlistFormat(path: u.path) {
+                section(String(localized: "Property List"))
+                let status = value("Format: \(fmt)")
+                let toXml = fmt == "Binary"
+                let convBtn = button(toXml ? String(localized: "Convert to XML") : String(localized: "Convert to Binary")) { [weak self] in
+                    if let next = try? convertPlistFile(path: u.path, toXml: toXml) {
+                        status.stringValue = "Converted to \(next)."
+                        self?.build()
+                    }
+                }
+                convBtn.controlSize = .small
+                let col = NSStackView(views: [status, convBtn])
+                col.orientation = .vertical
+                col.alignment = .leading
+                col.spacing = 6
+                let c = PropertiesCard()
+                c.fill(col)
+                add(c)
+            }
+
             let apfs = inspectApfsFile(path: u.path)
+            let extents = !onlineOnly ? inspectApfsExtents(path: u.path) : nil
             if let apfs, apfs.isCompressed {
                 section(String(localized: "APFS"))
                 let ratio = apfs.uncompressedSize > 0
                     ? Int((1.0 - Double(apfs.allocatedSize) / Double(apfs.uncompressedSize)) * 100.0)
                     : 0
-                let txt = "\(apfs.compressionType) (\(max(ratio, 0))% saved, \(apfs.xattrNames.count) xattrs)"
+                var txt = "\(apfs.compressionType) (\(max(ratio, 0))% saved, \(apfs.xattrNames.count) xattrs)"
+                if let e = extents {
+                    txt += " · \(e.extentCount) extents · gen \(e.genCount)"
+                }
                 let c = PropertiesCard()
                 c.fill(value(txt))
                 add(c)
             } else if let vol = probeVolume(path: u.path), vol.supportsClone,
-                      let sz = v?.fileSize, sz > 4096, sz <= 64 * 1024 * 1024,
-                      !FileListController.isOnlineOnly(u.path) {
+                      !onlineOnly {
                 section(String(localized: "APFS"))
-                let status = value(String(localized: "Transparently compress in-place with APFS LZFSE (no .zip needed)."))
-                var compBtn: NSButton?
-                let btn = button(String(localized: "Compress Transparently…")) {
-                    compBtn?.isEnabled = false
-                    status.stringValue = String(localized: "Compressing with APFS LZFSE…")
+                var infoParts: [String] = []
+                if let e = extents {
+                    infoParts.append("\(e.extentCount) extents · gen \(e.genCount)")
+                    if e.sparseHoleCount > 0 {
+                        infoParts.append("\(e.sparseHoleCount) sparse holes (\(formatSize(bytes: e.sparseHoleBytes)))")
+                    }
+                }
+                let status = value(infoParts.isEmpty
+                    ? String(localized: "Transparently compress in-place with APFS LZFSE (no .zip needed).")
+                    : infoParts.joined(separator: " · "))
+                var views: [NSView] = [status]
+                if let sz = v?.fileSize, sz > 4096, sz <= 64 * 1024 * 1024 {
+                    var compBtn: NSButton?
+                    let btn = button(String(localized: "Compress Transparently…")) {
+                        compBtn?.isEnabled = false
+                        status.stringValue = String(localized: "Compressing with APFS LZFSE…")
+                        let path = u.path
+                        DispatchQueue.global(qos: .utility).async {
+                            let res = Result { try compressFileTransparentApfs(path: path) }
+                            DispatchQueue.main.async {
+                                MainActor.assumeIsolated {
+                                    compBtn?.isEnabled = true
+                                    switch res {
+                                    case .success(let r):
+                                        if r.transparentlyCompressed {
+                                            let pct = r.uncompressedBytes > 0
+                                                ? Int((1.0 - Double(r.storedBytes) / Double(r.uncompressedBytes)) * 100.0)
+                                                : 0
+                                            status.stringValue = "Compressed transparently (\(max(pct, 0))% saved: \(formatSize(bytes: r.storedBytes)))."
+                                        } else {
+                                            status.stringValue = String(localized: "Already incompressible; kept original file.")
+                                        }
+                                    case .failure(let e):
+                                        status.stringValue = e.localizedDescription
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    btn.controlSize = .small
+                    compBtn = btn
+                    views.append(btn)
+                }
+                let col = NSStackView(views: views)
+                col.orientation = .vertical
+                col.alignment = .leading
+                col.spacing = 6
+                let c = PropertiesCard()
+                c.fill(col)
+                add(c)
+            }
+
+            if !onlineOnly {
+                section(String(localized: "Checksums"))
+                let shaLabel = value(String(localized: "ARMv8 SHA-256 & NEON CRC32C (single pass)."))
+                let compareField = NSTextField(string: "")
+                compareField.placeholderString = String(localized: "Paste SHA-256 or CRC32C to verify…")
+                compareField.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+                compareField.bezelStyle = .roundedBezel
+                let matchLabel = value("")
+                var computed: FileChecksums?
+                let verifyBtn = button(String(localized: "Verify")) {
+                    let want = compareField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    guard !want.isEmpty, let c = computed else { return }
+                    let ok = want == c.sha256Hex || want == c.crc32cHex
+                    matchLabel.stringValue = ok ? "Match ✓" : "Mismatch ✗"
+                    matchLabel.textColor = ok ? .systemGreen : .systemRed
+                }
+                verifyBtn.controlSize = .small
+                verifyBtn.isEnabled = false
+                var hashBtn: NSButton?
+                let btn = button(String(localized: "Compute SHA-256 / CRC32C")) {
+                    hashBtn?.isEnabled = false
+                    shaLabel.stringValue = String(localized: "Computing…")
                     let path = u.path
-                    DispatchQueue.global(qos: .utility).async {
-                        let res = Result { try compressFileTransparentApfs(path: path) }
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let res = Result { try computeFileChecksums(path: path) }
                         DispatchQueue.main.async {
                             MainActor.assumeIsolated {
-                                compBtn?.isEnabled = true
+                                hashBtn?.isEnabled = true
                                 switch res {
-                                case .success(let r):
-                                    if r.transparentlyCompressed {
-                                        let pct = r.uncompressedBytes > 0
-                                            ? Int((1.0 - Double(r.storedBytes) / Double(r.uncompressedBytes)) * 100.0)
-                                            : 0
-                                        status.stringValue = "Compressed transparently (\(max(pct, 0))% saved: \(formatSize(bytes: r.storedBytes)))."
-                                    } else {
-                                        status.stringValue = String(localized: "Already incompressible; kept original file.")
-                                    }
+                                case .success(let c):
+                                    computed = c
+                                    shaLabel.stringValue = "SHA-256: \(c.sha256Hex)\nCRC32C: \(c.crc32cHex)"
+                                    verifyBtn.isEnabled = true
                                 case .failure(let e):
-                                    status.stringValue = e.localizedDescription
+                                    shaLabel.stringValue = e.localizedDescription
                                 }
                             }
                         }
                     }
                 }
                 btn.controlSize = .small
-                compBtn = btn
-                let col = NSStackView(views: [status, btn])
+                hashBtn = btn
+                let copyShaBtn = button(String(localized: "Copy SHA-256")) {
+                    guard let c = computed else { return }
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(c.sha256Hex, forType: .string)
+                }
+                copyShaBtn.controlSize = .small
+                let actions = NSStackView(views: [btn, copyShaBtn, verifyBtn])
+                actions.orientation = .horizontal
+                actions.spacing = 6
+                let col = NSStackView(views: [shaLabel, compareField, matchLabel, actions])
                 col.orientation = .vertical
                 col.alignment = .leading
                 col.spacing = 6
@@ -459,6 +580,7 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
                 let watermark = queryVolumeDiskWatermark(path: u.path)
                 let snaps = listVolumeApfsSnapshots(volumePath: u.path)
                 let remount = networkVolumeRemountUrl(path: u.path)
+                let thermal = sampleSiliconThermal()
                 if !nvmeList.isEmpty || topo != nil || watermark != nil || !snaps.isEmpty || remount != nil {
                     section(String(localized: "Storage Health"))
                     var rows: [(String, NSView)] = []
@@ -484,6 +606,13 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
                     if let topo {
                         let summary = "\(topo.containerCount) containers · \(topo.volumeCount) volumes (\(topo.encryptedVolumes) encrypted)"
                         rows.append((String(localized: "APFS"), value(summary)))
+                    }
+                    var thermParts: [String] = []
+                    if let t = thermal.socMaxTempC ?? thermal.maxTempC { thermParts.append(String(format: "SoC %.1f°C", t)) }
+                    if let rpm = thermal.fanRpm { thermParts.append("\(rpm) RPM") }
+                    if let util = thermal.gpuUtilPct { thermParts.append("GPU \(util)%") }
+                    if !thermParts.isEmpty {
+                        rows.append((String(localized: "Thermal"), value(thermParts.joined(separator: " · "))))
                     }
                     card(rows)
                 }
