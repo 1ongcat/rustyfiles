@@ -309,6 +309,25 @@ fn animation_frames<'a>(r: impl std::io::BufRead + Seek + 'a, format: image::Ima
     }
 }
 
+/// How many frames an animated WebP or PNG holds, counted by going from chunk to chunk: none is decoded, and no number in the file is
+/// taken at its word. 0 for a GIF, which would have to be read through for it.
+fn frames_inside(bytes: &[u8], format: image::ImageFormat) -> usize {
+    // (a chunk: in WebP its name, its size and the data padded to an even size; in PNG its size, its name, the data and a checksum)
+    let (mut at, name_at, size_at, frame) = match format {
+        image::ImageFormat::WebP => (12, 0, 4, b"ANMF"),
+        image::ImageFormat::Png => (8, 4, 0, b"fcTL"),
+        _ => return 0,
+    };
+    let mut count = 0;
+    while let Some(head) = bytes.get(at..).and_then(|b| b.first_chunk::<8>()) {
+        count += usize::from(&head[name_at..name_at + 4] == frame);
+        let size = [head[size_at], head[size_at + 1], head[size_at + 2], head[size_at + 3]];
+        let data = if name_at == 0 { (u32::from_le_bytes(size) as usize).next_multiple_of(2) } else { u32::from_be_bytes(size) as usize + 4 };
+        at += 8 + data;
+    }
+    count
+}
+
 /// A GIF, an animated PNG or an animated WebP for a player that takes the frames one by one ([`decode_full`] decodes them all before
 /// it gives the first).
 pub struct Animation {
@@ -330,6 +349,11 @@ impl Animation {
         file.seek(SeekFrom::Start(0)).ok()?;
         animation_frames(file, format)?;
         Some(Self { bytes: std::fs::read(path).ok()?.into(), format })
+    }
+
+    /// How many frames it seems to have, without decoding one; 0 when that is not known (a GIF). One that is broken gives fewer.
+    pub fn expected(&self) -> usize {
+        frames_inside(&self.bytes, self.format)
     }
 
     /// The frames from the first one on, each with its time (ms). A frame that cannot be decoded ends them.
@@ -1411,6 +1435,32 @@ mod tests {
         let d = decode_full(&data("look/anim.gif"), 4096).unwrap();
         assert_eq!(d.frames.len(), 3);
         assert_eq!(d.frames[0].1, 100);
+    }
+
+    #[test]
+    fn the_frames_of_an_animation_are_counted_without_decoding() {
+        use image::ImageFormat::{Gif, Png, WebP};
+        let webp = |chunks: &[(&[u8; 4], u32, usize)]| {
+            let mut b = b"RIFF\0\0\0\0WEBP".to_vec();
+            for (name, size, data) in chunks {
+                b.extend_from_slice(*name);
+                b.extend_from_slice(&size.to_le_bytes());
+                b.extend(vec![0; *data]);
+            }
+            b
+        };
+        let film = webp(&[(b"VP8X", 10, 10), (b"ANMF", 5, 6), (b"ANMF", 4, 4), (b"EXIF", 2, 2)]);
+        assert_eq!(super::frames_inside(&film, WebP), 2, "an odd size is padded");
+        assert_eq!(super::frames_inside(&webp(&[(b"ANMF", u32::MAX, 0), (b"ANMF", 4, 4)]), WebP), 1, "a size past the end ends it");
+        assert_eq!(super::frames_inside(b"RIFF", WebP), 0);
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        for (name, size) in [(b"acTL", 8u32), (b"fcTL", 26), (b"IDAT", 3), (b"fcTL", 26), (b"fdAT", 7), (b"IEND", 0)] {
+            png.extend_from_slice(&size.to_be_bytes());
+            png.extend_from_slice(name);
+            png.extend(vec![0xff; size as usize + 4]);
+        }
+        assert_eq!(super::frames_inside(&png, Png), 2, "not the number in acTL");
+        assert_eq!(super::frames_inside(&std::fs::read(data("look/anim.gif")).unwrap(), Gif), 0);
     }
 
     #[test]

@@ -4960,6 +4960,7 @@ pub mod look {
         pub enum Animation {}
         impl Animation {
             pub fn open(_path: &Path) -> Option<Self> { None }
+            pub fn expected(&self) -> usize { 0 }
             pub fn frames(&self, _max_side: u32) -> impl Iterator<Item = (Bgra, u32)> + use<> { std::iter::empty() }
         }
 

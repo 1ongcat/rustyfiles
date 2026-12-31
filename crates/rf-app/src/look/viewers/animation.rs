@@ -44,6 +44,8 @@ struct Reel {
     /// When it was due.
     since: Instant,
     kept: usize,
+    /// How many frames the file seems to have; 0 when that is not known.
+    expected: usize,
     /// Too long to be kept: what has been shown goes, and the film is decoded round after round.
     long: bool,
     /// Every frame there will be is in `shots`.
@@ -62,15 +64,31 @@ pub(super) struct Step {
     pub wait: Option<Duration>,
 }
 
+fn too_long(bytes: usize, frames: usize) -> bool {
+    bytes > KEEP_BYTES || frames > KEEP_FRAMES
+}
+
 impl Reel {
-    fn new(now: Instant) -> Self {
-        Self { shots: VecDeque::new(), at: 0, since: now, kept: 0, long: false, ended: false, stop: false }
+    fn new(now: Instant, expected: usize) -> Self {
+        Self { shots: VecDeque::new(), at: 0, since: now, kept: 0, expected, long: false, ended: false, stop: false }
     }
 
     fn push(&mut self, shot: Shot) {
         self.kept += shot.bytes;
+        // All frames are of one size, so the first one tells whether the film will fit.
+        self.long |= too_long(self.kept, self.shots.len() + 1) || too_long(shot.bytes.saturating_mul(self.expected), self.expected);
         self.shots.push_back(shot);
-        self.long |= self.kept > KEEP_BYTES || self.shots.len() > KEEP_FRAMES;
+    }
+
+    /// A round of a long film is over, with so many frames of so many bytes in all. If they fit after all (the file is broken and had
+    /// fewer than expected), they are kept from here on. Returns how many frames from the start are missing then.
+    fn fits_after_all(&mut self, frames: usize, bytes: usize) -> Option<usize> {
+        if !self.long || too_long(bytes, frames) {
+            return None;
+        }
+        (self.long, self.expected) = (false, 0);
+        // (the round's last frames are here, up to its end: with the first ones after them the film is whole)
+        Some(frames.saturating_sub(self.shots.len()))
     }
 
     /// Whether the decoder is far enough ahead.
@@ -141,9 +159,10 @@ impl Shared {
     }
 
     fn decode(&self, film: &Animation, quarters: u8, invert: bool) {
+        let mut wanted = usize::MAX;
         loop {
-            let mut any = false;
-            for (mut b, ms) in film.frames(MAX_SIDE) {
+            let (mut frames, mut all) = (0, 0);
+            for (mut b, ms) in film.frames(MAX_SIDE).take(wanted) {
                 if self.reel().stop {
                     return;
                 }
@@ -155,7 +174,8 @@ impl Shared {
                 }
                 let (bytes, clear) = (b.data.len(), see_through(&b.data));
                 let Some(image) = render_image_owned(b) else { break };
-                any = true;
+                frames += 1;
+                all += bytes;
                 let mut reel = self.reel();
                 if reel.stop {
                     return;
@@ -167,7 +187,13 @@ impl Shared {
                 }
             }
             let mut reel = self.reel();
-            if reel.stop || !reel.long || !any {
+            if !reel.stop && frames > 0 && let Some(missing) = reel.fits_after_all(frames, all) {
+                wanted = missing;
+                if missing > 0 {
+                    continue;
+                }
+            }
+            if reel.stop || !reel.long || frames == 0 {
                 reel.ended = true;
                 self.turn.notify_all();
                 return;
@@ -183,7 +209,7 @@ impl Player {
     /// first two frames are there (or the only one), so not on the UI thread; `None` when the file is no animation.
     pub fn start(path: &Path, quarters: u8, invert: bool) -> Option<Self> {
         let film = Animation::open(path)?;
-        let shared = Arc::new(Shared { reel: Mutex::new(Reel::new(Instant::now())), turn: Condvar::new() });
+        let shared = Arc::new(Shared { reel: Mutex::new(Reel::new(Instant::now(), film.expected())), turn: Condvar::new() });
         let player = Self(shared.clone());
         std::thread::Builder::new().name("look-animation".into()).spawn(move || shared.decode(&film, quarters, invert)).ok()?;
         let mut reel = player.0.reel();
@@ -245,7 +271,7 @@ mod tests {
 
     fn reel(count: usize, bytes: usize, ended: bool) -> (Reel, Instant) {
         let now = Instant::now();
-        let mut r = Reel::new(now);
+        let mut r = Reel::new(now, 0);
         (0..count).for_each(|_| r.push(shot(40, bytes)));
         r.ended = ended;
         (r, now)
@@ -305,6 +331,40 @@ mod tests {
         assert!(r.step(t + ms(400)).shown.is_some());
         assert!(r.step(t + ms(440)).shown.is_none(), "it does not go back to a frame that is gone");
         assert_eq!(r.shots.len(), 1);
+    }
+
+    #[test]
+    fn a_film_known_to_be_long_lets_go_from_the_start() {
+        let (big, t) = (KEEP_BYTES / 10, Instant::now());
+        let mut r = Reel::new(t, 11);
+        (0..3).for_each(|_| r.push(shot(40, big)));
+        assert!(r.long);
+        assert_eq!((r.step(t + ms(40)).gone.len(), r.kept), (1, 2 * big));
+        let mut r = Reel::new(t, 10);
+        r.push(shot(40, big));
+        assert!(!r.long, "ten of them fit");
+        let mut r = Reel::new(t, usize::MAX);
+        r.push(shot(40, big));
+        assert!(r.long);
+    }
+
+    #[test]
+    fn a_film_with_fewer_frames_than_expected_is_kept_after_its_first_round() {
+        let (big, t) = (KEEP_BYTES / 10, Instant::now());
+        let mut r = Reel::new(t, 1000);
+        let film: Vec<Shot> = (0..5).map(|_| shot(40, big)).collect();
+        let images: Vec<_> = film.iter().map(|s| s.image.clone()).collect();
+        film.into_iter().for_each(|s| r.push(s));
+        (1..=3).for_each(|n| drop(r.step(t + ms(40 * n))));
+        assert_eq!(r.fits_after_all(11, 11 * big), None, "too long indeed");
+        assert_eq!(r.fits_after_all(5, 5 * big), Some(3), "the last two are still there");
+        images[..3].iter().for_each(|i| r.push(Shot { image: i.clone(), ms: 40, bytes: big, clear: false }));
+        r.ended = true;
+        let order: Vec<usize> = (4..=14)
+            .map(|n| r.step(t + ms(40 * n)).shown.unwrap().0)
+            .map(|s| images.iter().position(|i| std::sync::Arc::ptr_eq(i, &s)).unwrap())
+            .collect();
+        assert_eq!(order, [4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4], "in order, round after round, none decoded again");
     }
 
     #[test]
