@@ -573,7 +573,9 @@ impl CcView {
                 let mixer = if d == Detail::Mixer { cc_model::mixer_rows(&self.mixer_apps()) } else { 0 };
                 // (two: the field, and "Connect automatically" under it)
                 let asking = 2 * usize::from(d == Detail::Wifi && self.wifi_asking.is_some());
-                (d, cc_model::detail_rows(d, audio.as_ref(), self.mic.as_ref(), wifi.as_ref(), bt.as_ref(), net.as_ref()) + mixer + asking)
+                // (and the way to Windows' own Wi-Fi list, where there is one)
+                let windows_list = usize::from(d == Detail::Wifi && wifi.as_ref().is_some_and(|w| cc_model::windows_wifi_list(w, self.windows_shell)));
+                (d, cc_model::detail_rows(d, audio.as_ref(), self.mic.as_ref(), wifi.as_ref(), bt.as_ref(), net.as_ref()) + mixer + asking + windows_list)
             }),
         }
     }
@@ -1377,6 +1379,23 @@ impl CcView {
                 if !rf_win::dock::triggers::quick_settings() {
                     log::warn!("control centre: the keys that open Windows' quick settings were not accepted");
                 }
+            })
+            .detach();
+        });
+    }
+
+    /// Puts the panel away and opens Windows' own list of Wi-Fi networks (issue 8492), once our window has gone as in
+    /// `open_windows_panel`: the list closes too when another window takes the focus.
+    fn open_windows_wifi(&mut self, cx: &mut Context<Self>) {
+        if !self.shown || self.closing {
+            return;
+        }
+        self.closing = true;
+        cx.defer(|cx| {
+            super::panel::close(CloseCause::Chosen, cx);
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(Duration::from_millis(350)).await;
+                open_uri("ms-availablenetworks:");
             })
             .detach();
         });
@@ -2294,12 +2313,12 @@ impl CcView {
             RadioPower::On if w.listing == Listing::Denied => {
                 // (the names of the networks in range are location data to Windows: with location off it does not give them)
                 rows.push(self.detail_note(t!("Ağları listelemek için Windows'ta konum izni gerekiyor"), look));
-                rows.push(self.detail_link("cc-wifi-location", t!("Konum ayarları"), "ms-settings:privacy-location", look, cx));
-                // (Windows' own list needs no such permission: a network can be changed there with location off, issue 8492. It is
-                // Explorer's, so it is offered only while Explorer runs)
-                if self.windows_shell {
-                    rows.push(self.detail_link("cc-wifi-windows-list", t!("Windows'un ağ listesini aç"), "ms-availablenetworks:", look, cx));
+                // (Windows' own list needs no permission: another network can be chosen there without turning location on, issue 8492)
+                if cc_model::windows_wifi_list(&w, self.windows_shell) {
+                    let click: RowClick = Rc::new(|this, _, cx| this.open_windows_wifi(cx));
+                    rows.push(self.detail_row(("cc-wifi-windows", 0), Some(L::PanelRight), t!("Windows Wi-Fi listesi").to_string(), None, None, look, Some(click), cx));
                 }
+                rows.push(self.detail_link("cc-wifi-location", t!("Konum ayarları"), "ms-settings:privacy-location", look, cx));
             }
             RadioPower::On => {
                 let now = self.now_ms();
