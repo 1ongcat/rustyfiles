@@ -1667,6 +1667,9 @@ fn docx_paragraph(p: roxmltree::Node<'_, '_>, out: &mut Vec<Block>, lists: &mut 
         if let (true, true, Some(Block::Code(prev))) = (code_style, images.is_empty(), out.last_mut()) {
             prev.push('\n');
         }
+        if images.is_empty() && docx_rule(p) {
+            out.push(Block::Rule);
+        }
         out.extend(images.into_iter().map(Block::Image));
         return;
     }
@@ -1687,6 +1690,16 @@ fn docx_paragraph(p: roxmltree::Node<'_, '_>, out: &mut Vec<Block>, lists: &mut 
         out.push(Block::Para(spans));
     }
     out.extend(images.into_iter().map(Block::Image));
+}
+
+/// Whether the paragraph `p`, which has no words, is a horizontal line (issue #8668). Word's "Horizontal Line", Google Docs and Pandoc
+/// write one as a flat shape with `o:hr`, our own writer as an empty paragraph with a border.
+fn docx_rule(p: roxmltree::Node<'_, '_>) -> bool {
+    let shape = p.descendants().filter(|n| is_el(*n, "rect") || is_el(*n, "shape")).any(|n| matches!(attr(n, "hr"), Some("t" | "true" | "1")));
+    let borders = p.children().find(|c| is_el(*c, "pPr")).and_then(|x| x.children().find(|c| is_el(*c, "pBdr")));
+    let side = |names: &[&str]| borders.is_some_and(|b| b.children().any(|c| names.contains(&c.tag_name().name()) && !matches!(attr(c, "val"), None | Some("nil" | "none"))));
+    // (a border on every side is a box)
+    shape || side(&["top", "bottom"]) && !side(&["left", "right"])
 }
 
 /// The heading level of a style: its name's, its outline level, or that of the style it is based on ("Chapter", based on "Heading 1").
@@ -3078,6 +3091,31 @@ mod tests {
         let Block::Para(p) = &d.blocks[0] else { panic!("{:?}", d.blocks) };
         assert!(p.iter().any(|s| s.text == "home" && s.link.as_deref() == Some("http://a.com/")), "{p:?}");
         assert_eq!(spans_text(p), "go home now end");
+    }
+
+    /// The shape is as Google Docs and Pandoc write it.
+    #[test]
+    fn horizontal_lines_of_a_word_file_are_kept() {
+        use std::io::Write as _;
+        let shape = |more: &str| format!("<w:p><w:r><w:pict><v:rect style=\"width:0;height:1.5pt\" o:hralign=\"center\" o:hrstd=\"t\"{more}/></w:pict></w:r></w:p>");
+        let border = |sides: &[(&str, &str)]| format!("<w:p><w:pPr><w:pBdr>{}</w:pBdr></w:pPr></w:p>", sides.iter().map(|(side, look)| format!("<w:{side} w:val=\"{look}\"/>")).collect::<String>());
+        let cases = [
+            (shape(" o:hr=\"t\""), true),
+            (shape(""), false),
+            (border(&[("top", "nil"), ("bottom", "single")]), true),
+            (border(&[("bottom", "none")]), false),
+            (border(&[("top", "single"), ("left", "single"), ("bottom", "single"), ("right", "single")]), false),
+        ];
+        for (line, kept) in cases {
+            let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            z.start_file("word/document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+            write!(z, "<w:document xmlns:w=\"w\" xmlns:v=\"v\" xmlns:o=\"o\"><w:body><w:p><w:r><w:t>a</w:t></w:r></w:p>{line}<w:p/></w:body></w:document>").unwrap();
+            let d = docx(&z.finish().unwrap().into_inner()).unwrap();
+            assert_eq!(d.blocks.get(1) == Some(&Block::Rule), kept, "{line}: {:?}", d.blocks);
+        }
+        let d = Document { blocks: vec![Block::Para(vec![Span::plain("a")]), Block::Rule, Block::Para(vec![Span::plain("b")])], ..Document::default() };
+        let written = crate::doc_write::docx(&d, &mut Vec::new()).unwrap();
+        assert_eq!(docx(&written).unwrap().blocks, d.blocks);
     }
 
     /// Insert Symbol, and the arrow Word makes of `-->`, name a font and a number instead of a character.
