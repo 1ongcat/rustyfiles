@@ -2046,6 +2046,8 @@ struct OdtCx {
     own_styles: std::collections::HashSet<String>,
     /// paragraph style names that are code
     code_styles: Vec<String>,
+    /// paragraph style name → the style it is based on
+    bases: HashMap<String, String>,
     /// (list style name, level from 1) → ordered
     list_styles: HashMap<(String, usize), bool>,
     /// (list style name, level from 1) → the number its lists begin at, and the one a list that goes on begins at
@@ -2056,7 +2058,7 @@ struct OdtCx {
 
 pub fn odt(bytes: &[u8]) -> anyhow::Result<Document> {
     let zip = open_zip(bytes)?;
-    let mut cx = OdtCx { zip, text_styles: HashMap::new(), own_styles: Default::default(), code_styles: Vec::new(), list_styles: HashMap::new(), list_starts: HashMap::new(), list_next: HashMap::new(), lost: Lost::default() };
+    let mut cx = OdtCx { zip, text_styles: HashMap::new(), own_styles: Default::default(), code_styles: Vec::new(), bases: HashMap::new(), list_styles: HashMap::new(), list_starts: HashMap::new(), list_next: HashMap::new(), lost: Lost::default() };
     let content = zip_text(&mut cx.zip, "content.xml").context("this is not an OpenDocument text (content.xml is missing)")?;
     if zip_text(&mut cx.zip, "META-INF/manifest.xml").is_some_and(|m| m.contains("manifest:encryption-data")) {
         bail!("the document is protected with a password");
@@ -2094,6 +2096,9 @@ pub fn odt(bytes: &[u8]) -> anyhow::Result<Document> {
             let parent = attr(st, "parent-style-name").filter(|_| font.is_empty()).unwrap_or("").to_ascii_lowercase();
             if attr(st, "family") == Some("paragraph") && (code || [lname, parent].iter().any(|n| n.contains("preformatted") || n.contains("source"))) {
                 cx.code_styles.push(name.clone());
+            }
+            if let (Some("paragraph"), Some(base)) = (attr(st, "family"), attr(st, "parent-style-name")) {
+                cx.bases.insert(name.clone(), base.to_string());
             }
             // (those of content.xml are made by hand, the named ones are in styles.xml)
             if part == 0 && attr(st, "family") == Some("paragraph") {
@@ -2155,7 +2160,18 @@ fn odt_blocks(parent: roxmltree::Node<'_, '_>, out: &mut Vec<Block>, list_style:
                 let code_line = spans_code(&spans);
                 let spans = tidy_spans(spans);
                 let code = attr(n, "style-name").is_some_and(|s| cx.code_styles.iter().any(|c| c == s));
-                if !spans_blank(&spans) {
+                // (the title, a quotation and a horizontal line are paragraphs that only their style tells apart: issue #8663)
+                let kind = odt_kind(attr(n, "style-name").unwrap_or(""), cx);
+                if kind == Some("Title") && !spans_blank(&spans) {
+                    out.extend(images.into_iter().map(Block::Image));
+                    out.push(Block::Heading(1, spans));
+                    continue;
+                }
+                if kind == Some("Quotations") && !spans_blank(&spans) {
+                    out.push(Block::Quote(vec![Block::Para(spans)]));
+                } else if kind == Some("Horizontal_20_Line") && spans_blank(&spans) {
+                    out.push(Block::Rule);
+                } else if !spans_blank(&spans) {
                     if code {
                         match out.last_mut() {
                             Some(Block::Code(prev)) => {
@@ -2235,6 +2251,19 @@ fn odt_blocks(parent: roxmltree::Node<'_, '_>, out: &mut Vec<Block>, list_style:
             _ => {}
         }
     }
+}
+
+/// Which of the styles that say what a paragraph is `style` is or is based on (one set by hand on such a paragraph is).
+fn odt_kind(style: &str, cx: &OdtCx) -> Option<&'static str> {
+    let mut at = style;
+    // (a file may base two styles on each other)
+    for _ in 0..16 {
+        if let Some(kind) = ["Title", "Quotations", "Horizontal_20_Line"].into_iter().find(|k| *k == at) {
+            return Some(kind);
+        }
+        at = cx.bases.get(at)?;
+    }
+    None
 }
 
 /// `style` with what the text style `name` changes in it.
@@ -2593,6 +2622,21 @@ mod tests {
         }).collect();
         assert_eq!(seen, ["See", "picture one", "here.", "picture two", "picture three", "[four]", "[five]"]);
         assert_eq!(d.notes, ["2 picture(s) that live on the web were not downloaded"]);
+    }
+
+    /// The styles and paragraphs are as LibreOffice writes them; `P1` is a title that was set to the middle by hand.
+    #[test]
+    fn the_title_quotations_and_lines_of_an_odt_file_are_kept() {
+        use std::io::Write as _;
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        z.start_file("content.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        let based = |name: &str, on: &str| format!("<s:style s:name=\"{name}\" s:family=\"paragraph\" s:parent-style-name=\"{on}\"/>");
+        let styles = [("P1", "Title"), ("P2", "Quotations"), ("P3", "Standard"), ("Subtitle", "Heading"), ("A", "B"), ("B", "A")].map(|(name, on)| based(name, on)).concat();
+        let lines = [("P1", "Plan"), ("Subtitle", "for spring"), ("Quotations", "one"), ("P2", "two"), ("Horizontal_20_Line", ""), ("Title", ""), ("P3", "words"), ("A", "end")];
+        let text = lines.map(|(style, words)| format!("<t:p t:style-name=\"{style}\">{words}</t:p>")).concat();
+        write!(z, "<o:c xmlns:o=\"o\" xmlns:t=\"t\" xmlns:s=\"s\"><s:auto>{styles}</s:auto><o:text>{text}</o:text></o:c>").unwrap();
+        let d = odt(&z.finish().unwrap().into_inner()).unwrap();
+        assert_eq!(crate::doc_write::markdown(&d, &mut Vec::new()), "# Plan\n\nfor spring\n\n> one\n\n> two\n\n---\n\nwords\n\nend\n");
     }
 
     #[test]
