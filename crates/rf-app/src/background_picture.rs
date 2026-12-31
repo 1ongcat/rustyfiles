@@ -64,6 +64,9 @@ fn is_jxl(path: &Path) -> bool {
 }
 
 fn decode_image(path: &Path, view_w: u32, view_h: u32) -> Option<((u32, u32), u32, Arc<RenderImage>)> {
+    // The side is the one `for_window` works out for the same window from the size given here: were it another one, the picture would be
+    // read again and again. An animation's `decoded` size is that of its shrunk frames, so the file's own size comes first.
+    let sized = |(w, h): (u32, u32), img| ((w, h), cover_max_side(w, h, view_w, view_h), img);
     let dims = dimensions(path).or_else(|| image::image_dimensions(path).ok());
     let target = dims.map_or_else(|| view_w.max(view_h).clamp(BUCKET_PX, MAX_SIDE), |(w, h)| cover_max_side(w, h, view_w, view_h));
     if is_jxl(path) {
@@ -75,7 +78,7 @@ fn decode_image(path: &Path, view_w: u32, view_h: u32) -> Option<((u32, u32), u3
             }
         };
         let img = crate::image_cache::to_render_image(&b)?;
-        return Some((dims.unwrap_or((b.width, b.height)), target, img));
+        return Some(sized(dims.unwrap_or((b.width, b.height)), img));
     }
     let decoded = match decode_picture(path, target) {
         Ok(d) => d,
@@ -88,15 +91,10 @@ fn decode_image(path: &Path, view_w: u32, view_h: u32) -> Option<((u32, u32), u3
         log::warn!("background picture: {}: refusing shell fallback", path.display());
         return None;
     }
-    let mut frames = Vec::with_capacity(decoded.frames.len());
-    for (b, ms) in decoded.frames {
-        let buf = image::RgbaImage::from_raw(b.width, b.height, b.data)?;
-        frames.push(image::Frame::from_parts(buf, 0, 0, image::Delay::from_numer_denom_ms(ms, 1)));
-    }
-    if frames.is_empty() {
-        return None;
-    }
-    Some(((decoded.width, decoded.height), target, Arc::new(RenderImage::new(frames))))
+    let size = dims.unwrap_or((decoded.width, decoded.height));
+    // (an animation stands still behind the window, as it always has: a moving one would draw the whole window anew at every frame)
+    let (first, _) = decoded.frames.into_iter().next()?;
+    Some(sized(size, crate::image_cache::to_render_image(&first)?))
 }
 
 fn drop_later(img: Option<Arc<RenderImage>>, cx: &mut App) {
@@ -269,7 +267,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_image_shrinks_large_png_keeps_gif_frames_and_rejects_bad_files() {
+    fn decode_image_shrinks_large_png_shows_a_gifs_first_frame_and_rejects_bad_files() {
         let dir = std::env::temp_dir().join(format!("rf-bg-picture-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -284,12 +282,14 @@ mod tests {
         let gif_path = dir.join("anim.gif");
         let file = std::fs::File::create(&gif_path).unwrap();
         let mut enc = image::codecs::gif::GifEncoder::new(file);
-        let f1 = image::Frame::from_parts(image::RgbaImage::from_pixel(64, 64, image::Rgba([255, 0, 0, 255])), 0, 0, image::Delay::from_numer_denom_ms(80, 1));
-        let f2 = image::Frame::from_parts(image::RgbaImage::from_pixel(64, 64, image::Rgba([0, 0, 255, 255])), 0, 0, image::Delay::from_numer_denom_ms(120, 1));
+        let f1 = image::Frame::from_parts(image::RgbaImage::from_pixel(301, 203, image::Rgba([255, 0, 0, 255])), 0, 0, image::Delay::from_numer_denom_ms(80, 1));
+        let f2 = image::Frame::from_parts(image::RgbaImage::from_pixel(301, 203, image::Rgba([0, 0, 255, 255])), 0, 0, image::Delay::from_numer_denom_ms(120, 1));
         enc.encode_frames([f1, f2]).unwrap();
         drop(enc);
-        let (_, _, anim) = decode_image(&gif_path, 512, 512).expect("animated gif should decode");
-        assert_eq!(anim.frame_count(), 2, "animated background should keep both frames");
+        let (src, side, still) = decode_image(&gif_path, 128, 128).expect("animated gif should decode");
+        assert_eq!(still.frame_count(), 1, "it stands still");
+        assert_eq!(src, (301, 203), "the file's size, not the shrunk frame's: a larger window still gets a sharper picture");
+        assert_eq!(side, cover_max_side(src.0, src.1, 128, 128), "what the next look asks for, or it would be read for ever");
 
         let bad = dir.join("broken.png");
         std::fs::write(&bad, b"not an image").unwrap();
