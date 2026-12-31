@@ -536,6 +536,9 @@ fn html_to_plain(html: &str) -> String {
     let mut lists: Vec<Option<u32>> = Vec::new();
     let mut mark_end = 0usize;
     let mut level = None;
+    // where the open reading above a word (`<rt>`) began, and whether the page brings its brackets itself, in `<rp>`
+    let mut reading: Option<usize> = None;
+    let mut own_brackets = false;
     // (`depth` is the number of lists around the text: a line it begins stands under the words of its item, not under the dash)
     let push_text = |out: &mut String, text: &str, pre: bool, depth: usize| {
         let text = decode_entities(text);
@@ -618,6 +621,22 @@ fn html_to_plain(html: &str) -> String {
         // (a browser puts the marks around a short quote: they are not in the page's text)
         if name == "q" {
             push_text(&mut out, if closing { "\u{201d}" } else { "\u{201c}" }, pre > 0, lists.len());
+            continue;
+        }
+        // (the reading above a Japanese or Chinese word stands in brackets after it: issue #8634)
+        if matches!(name.as_str(), "ruby" | "rt" | "rp") {
+            // (its end tag may be left out: whatever comes next in the word ends it)
+            if let Some((start, words)) = reading.take().and_then(|start| Some((start, crate::doc_read::reading(out.get(start..)?)))) {
+                out.truncate(start);
+                out.push_str(&words);
+            }
+            if closing {
+                continue;
+            }
+            if name == "rt" && !own_brackets {
+                reading = Some(out.len());
+            }
+            own_brackets = name == "rp" || (name == "rt" && own_brackets);
             continue;
         }
         // (a picture is its description, as in the text of a Markdown file)
@@ -867,6 +886,14 @@ mod tests {
         assert_eq!(decode_entities("a &rarr; b, 5 &le; x &ne; 7, &alpha; + &Omega;, &scaron;kola, 1&thinsp;000, &dagger; &hearts;"), "a → b, 5 ≤ x ≠ 7, α + Ω, škola, 1\u{2009}000, † ♥");
         assert_eq!(decode_entities("&langle &Rarr; &rarr &sigma;&sigmaf;"), "&langle &Rarr; &rarr σς", "an unknown name stays as written");
         assert_eq!(html_to_plain("<p>next &rarr; page</p>"), "next → page\n");
+    }
+
+    #[test]
+    fn the_reading_above_a_word_of_a_page_is_in_brackets_in_text() {
+        for ruby in ["漢字<rt>かんじ</rt>", "漢字<rt> かんじ", "漢字<rp>(</rp><rt>かんじ</rt><rp>)</rp>", "漢字<rp>(<rt>かんじ<rp>)"] {
+            assert_eq!(html_to_plain(&format!("<p>これは<ruby>{ruby}</ruby>です。</p>")), "これは漢字(かんじ)です。\n");
+        }
+        assert_eq!(html_to_plain("<ruby>東<rt>とう</rt>京<rt>きょう</rt></ruby>の<ruby>人<rt></rt></ruby>"), "東(とう)京(きょう)の人\n");
     }
 
     #[test]
