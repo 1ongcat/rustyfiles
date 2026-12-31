@@ -1171,10 +1171,26 @@ fn html_run(nodes: &[Node], out: &mut Vec<Block>, cur: &mut Vec<Span>, style: &S
             }
             "ul" | "ol" => {
                 flush(cur, out);
+                let ordered = name == "ol";
+                // (a countdown begins at the number of its items: `<ol reversed>`)
+                let back = ordered && e.attr("reversed").is_some();
+                let count = || e.kids.iter().filter(|k| matches!(k, Node::El(li) if li.name == "li")).count() as u32;
+                let number = |s: &str| s.trim().parse::<u32>().ok();
+                let mut start = e.attr("start").and_then(number).unwrap_or_else(|| if back { count() } else { 1 });
+                let mut next = start;
                 let mut items = Vec::new();
                 for k in &e.kids {
                     if let Node::El(li) = k {
                         if li.name == "li" {
+                            // (a list of the model counts on by one. An item whose number is another one begins a new list: issue #8665)
+                            next = li.attr("value").and_then(number).unwrap_or(next);
+                            if ordered && next != start.saturating_add(items.len() as u32) {
+                                if !items.is_empty() {
+                                    out.push(Block::List { ordered, start, items: std::mem::take(&mut items) });
+                                }
+                                start = next;
+                            }
+                            next = if back { next.saturating_sub(1) } else { next.saturating_add(1) };
                             let mut inner = Vec::new();
                             html_blocks(&li.kids, &mut inner, style, pre, cx);
                             items.push(inner);
@@ -1190,8 +1206,7 @@ fn html_run(nodes: &[Node], out: &mut Vec<Block>, cur: &mut Vec<Span>, style: &S
                     }
                 }
                 if !items.is_empty() {
-                    let start = e.attr("start").and_then(|s| s.trim().parse().ok()).unwrap_or(1);
-                    out.push(Block::List { ordered: name == "ol", start, items });
+                    out.push(Block::List { ordered, start, items });
                 }
             }
             "pre" => {
@@ -2954,6 +2969,15 @@ mod tests {
         assert!(matches!(&d.blocks[4], Block::Code(c) if c == "x  y\n z"));
         assert!(matches!(&d.blocks[5], Block::Table { rows, header: true } if rows.len() == 2));
         assert_eq!(d.blocks.len(), 6, "no script text");
+    }
+
+    #[test]
+    fn the_numbers_a_page_gives_its_list_items_are_kept() {
+        let md = |page: &str| crate::doc_write::markdown(&html(page, None), &mut Vec::new());
+        assert_eq!(md("<ol><li>a<li value=\"5\">b<li>c<li value=6>d</ol>"), "1. a\n\n5) b\n6) c\n\n6. d\n");
+        assert_eq!(md("<ol reversed><li>a<ol><li>x<li>y</ol><li>b</ol>"), "2. a\n   1. x\n   2. y\n\n1) b\n");
+        assert_eq!(md("<ol reversed start=10><li>a<li>b<li value=3>c<li>d</ol>"), "10. a\n\n9) b\n\n3. c\n\n2) d\n");
+        assert_eq!(md("<ul reversed><li value=4>a<li>b</ul><ol start=2><li value=2>a<li value=x>b</ol>"), "- a\n- b\n\n2. a\n3. b\n", "dots have no number");
     }
 
     /// Old pages put a form around a table's rows or a row's cells: a browser shows them all the same.
