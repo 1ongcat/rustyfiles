@@ -2392,6 +2392,9 @@ pub struct FolderView {
     auto_key: Option<auto_cols::Key>,
     pub(crate) grid_style: GridStyle,
     content_width: Pixels,
+    /// What stood beside the list in the window (the sidebar, the preview pane, the other pane…) when it was drawn last, as the window
+    /// counts it: what that changes by, `content_width` changes by (see [`Self::set_beside`]).
+    beside: Option<Pixels>,
     /// The list's height at its last paint (the convert ring is kept inside it, `convert_ring::fit_center`).
     content_height: Pixels,
     /// The window's size at the list's last drawing (the convert ring is kept inside the window, and `content_width` follows its change).
@@ -3086,7 +3089,8 @@ impl FolderView {
             grid_style: GridStyle::Tiles,
             // the width last measured: a new tab drawn first at a made-up width laid Home's tiles out in other columns for one frame,
             // and they jumped to their size on the next (issue 607)
-            content_width: LAST_CONTENT_WIDTH.with(|w| w.get()),
+            content_width: LAST_CONTENT_WIDTH.with(|w| w.get()).0,
+            beside: LAST_CONTENT_WIDTH.with(|w| w.get()).1,
             content_height: px(0.),
             viewport: Size::default(),
             content_origin: Point::default(),
@@ -7941,6 +7945,14 @@ impl FolderView {
     /// The details list's empty strip on its right, for this list's width (see [`details_gutter`]).
     pub(crate) fn gutter(&self) -> f32 {
         details_gutter(f32::from(self.content_width))
+    }
+
+    /// The window tells before each drawing how much of its width is not this list's. The list's own width is measured only while it is
+    /// drawn, after its header was laid out with the width before: with the preview pane just closed, one frame had the header's old
+    /// columns over rows with the new ones.
+    pub(crate) fn set_beside(&mut self, beside: Pixels) {
+        self.content_width = width_beside(self.content_width, self.beside, beside);
+        self.beside = Some(beside);
     }
 
     pub fn row_h(&self) -> Pixels {
@@ -13559,7 +13571,7 @@ impl FolderView {
                     let changed = other_width(v.content_width, bounds.size.width);
                     if changed {
                         v.content_width = bounds.size.width;
-                        LAST_CONTENT_WIDTH.with(|w| w.set(bounds.size.width));
+                        LAST_CONTENT_WIDTH.with(|w| w.set((bounds.size.width, v.beside)));
                         cx.notify();
                     }
                     changed
@@ -15025,7 +15037,7 @@ impl FolderView {
                     let changed = other_width(v.content_width, bounds.size.width);
                     if changed {
                         v.content_width = bounds.size.width;
-                        LAST_CONTENT_WIDTH.with(|w| w.set(bounds.size.width));
+                        LAST_CONTENT_WIDTH.with(|w| w.set((bounds.size.width, v.beside)));
                         cx.notify();
                     }
                     changed
@@ -15249,8 +15261,9 @@ fn recent_items_with_kind(recent: &[places::Recent], selected: &HashSet<PathBuf>
 }
 
 thread_local! {
-    /// The width of the list or page last measured in any folder view: where a new one starts (`content_width`).
-    static LAST_CONTENT_WIDTH: std::cell::Cell<Pixels> = const { std::cell::Cell::new(px(900.)) };
+    /// The width of the list or page last measured in any folder view, and what stood beside it: where a new one starts
+    /// (`content_width`, `beside`).
+    static LAST_CONTENT_WIDTH: std::cell::Cell<(Pixels, Option<Pixels>)> = const { std::cell::Cell::new((px(900.), None)) };
 }
 
 /// Columns for a row of equal cards: as many as fit at `min` width, but enough that none is
@@ -15279,9 +15292,15 @@ fn occupied_grid_cols(visible: usize, capacity: usize, units: Option<&[GridUnit]
 }
 
 /// How wide a list of `content` px is when its window went from `was` to `now` px (0: not drawn yet): it takes the whole change, as what
-/// stands beside it keeps its width. A guess, for two panes side by side a wrong one: the list is measured after it, and drawn again then.
+/// stands beside it keeps its width (and when that changes too: `width_beside`). A guess: the list is measured after it, and drawn again
+/// then if it was wrong.
 fn width_after_resize(content: Pixels, was: Pixels, now: Pixels) -> Pixels {
     if was <= px(0.) || now <= px(0.) { content } else { (content + now - was).max(px(0.)) }
+}
+
+/// How wide a list of `content` px is when what stands beside it in the window went from `was` (none: not known yet) to `now` px.
+fn width_beside(content: Pixels, was: Option<Pixels>, now: Pixels) -> Pixels {
+    was.map_or(content, |was| (content + was - now).max(px(0.)))
 }
 
 /// Whether a measured width is another one than the list was laid out with (and not the same, added up with other roundings).
@@ -15733,12 +15752,18 @@ mod tile_tests {
     }
     #[test]
     fn the_list_takes_the_change_of_the_window_s_width() {
-        use super::{other_width, width_after_resize};
+        use super::{other_width, width_after_resize, width_beside};
         use gpui::px;
         assert_eq!(width_after_resize(px(700.), px(1000.), px(1040.)), px(740.), "wider");
         assert_eq!(width_after_resize(px(700.), px(1000.), px(960.)), px(660.), "narrower");
         assert_eq!(width_after_resize(px(700.), px(1000.), px(200.)), px(0.), "never less than nothing");
         assert_eq!(width_after_resize(px(700.), px(0.), px(960.)), px(700.), "a list not drawn yet");
+        assert_eq!(width_beside(px(700.), Some(px(500.)), px(200.)), px(1000.), "the preview pane beside it closed");
+        assert_eq!(width_beside(px(700.), Some(px(200.)), px(500.)), px(400.), "and opened");
+        assert_eq!(width_beside(px(700.), Some(px(200.)), px(2000.)), px(0.), "never less than nothing");
+        assert_eq!(width_beside(px(700.), None, px(200.)), px(700.), "not told yet: as it was measured");
+        // half of a window that got 100 px wider: the other half took 50 of them
+        assert_eq!(width_beside(width_after_resize(px(400.), px(1000.), px(1100.)), Some(px(600.)), px(650.)), px(450.));
         // 0.8 px a step (one pixel at 125 %), 300 steps out: still the width that is measured, no second drawing
         let guessed = (0..300).fold(px(700.), |w, i| width_after_resize(w, px(1000. + 0.8 * i as f32), px(1000. + 0.8 * (i + 1) as f32)));
         assert!(!other_width(guessed, px(940.)), "{guessed:?}");
@@ -17293,7 +17318,7 @@ impl Render for FolderView {
         let width = width_after_resize(self.content_width, self.viewport.width, now.width);
         if width != self.content_width {
             self.content_width = width;
-            LAST_CONTENT_WIDTH.with(|w| w.set(width));
+            LAST_CONTENT_WIDTH.with(|w| w.set((width, self.beside)));
         }
         self.viewport = now;
         // A hidden tab may have missed both disabling and enabling the add-on.
