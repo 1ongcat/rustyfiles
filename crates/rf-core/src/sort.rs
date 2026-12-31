@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::OnceLock;
@@ -359,7 +360,9 @@ impl NameKeys {
         (start as u32, (self.weights.len() - start) as u32)
     }
 
-    fn push_part(&mut self, mut name: &str) {
+    fn push_part(&mut self, name: &str) {
+        let name = composed(name);
+        let mut name = &*name;
         while let Some(c) = name.chars().next() {
             if c.is_ascii_digit() {
                 let end = digit_end(name.as_bytes(), 1);
@@ -602,12 +605,21 @@ fn is_extension(ext: &str) -> bool {
     (ext.starts_with(char::is_alphabetic) && ext.chars().all(char::is_alphanumeric)) || FROM_A_DIGIT.iter().any(|e| ext.eq_ignore_ascii_case(e))
 }
 
+/// `part` with every letter and the separate marks written after it as one character, which [`rank`] and the collation know. A Mac
+/// writes names the other way (é as e and U+0301), and the lone accent weighed more than any letter: "Résumé" copied from a Mac
+/// stood after "Rezept" (issue #8548).
+fn composed(part: &str) -> Cow<'_, str> {
+    use unicode_normalization::{IsNormalized, UnicodeNormalization as _, is_nfc_quick};
+    if part.is_ascii() || is_nfc_quick(part.chars()) == IsNormalized::Yes { Cow::Borrowed(part) } else { Cow::Owned(part.nfc().collect()) }
+}
+
 /// One part of a name in [`natural_cmp`] order. Parts that weigh the same compare equal
 /// here. The whole name breaks that tie once both parts have had their say.
 fn natural_cmp_part(collate: Option<fn(char, char) -> Ordering>, a: &str, b: &str) -> Ordering {
     if a.is_ascii() && b.is_ascii() {
         return natural_ascii(a.as_bytes(), b.as_bytes());
     }
+    let (a, b) = (&*composed(a), &*composed(b));
     let mut ai = a.char_indices().peekable();
     let mut bi = b.char_indices().peekable();
     loop {
@@ -1000,6 +1012,24 @@ mod tests {
     }
 
     #[test]
+    fn a_name_from_a_mac_sorts_like_the_same_name_typed_on_windows() {
+        // a Mac writes é as e and a separate accent, a Korean syllable as its letters, が as か and its mark (#8548)
+        let mut v = vec!["Rezept", "Re\u{301}sume\u{301}", "Rest", "E\u{301}cole", "Zoo", "Edel", "U\u{308}ber", "Uhr", "Uwe"];
+        v.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(v, vec!["E\u{301}cole", "Edel", "Rest", "Re\u{301}sume\u{301}", "Rezept", "Uhr", "Uwe", "U\u{308}ber", "Zoo"]);
+        assert_eq!(natural_cmp("\u{1100}\u{1161}\u{1102}\u{1161}", "나비"), Ordering::Less, "가나 stands before 나비");
+        assert_eq!(natural_cmp("か\u{3099}くせい", "きもち"), Ordering::Less, "がくせい stands before きもち");
+        // the two spellings stand side by side and are still told apart
+        assert_eq!(natural_cmp("Re\u{301}sume\u{301} 2.docx", "Résumé 10.docx"), Ordering::Less);
+        assert_ne!(natural_cmp("Re\u{301}sume\u{301}.docx", "Résumé.docx"), Ordering::Equal);
+        // a sorted folder has the same order
+        let entries: Vec<Entry> = ["Zoo.txt", "Re\u{301}sume\u{301}.txt", "Rezept.txt", "Rest.txt"].iter().map(|n| e(n, EntryKind::File, 0, 0)).collect();
+        let mut idx: Vec<u32> = (0..4).collect();
+        SortSpec::default().sort_indices(&entries, &mut idx);
+        assert_eq!(idx, vec![3, 1, 2, 0]);
+    }
+
+    #[test]
     fn natural_order() {
         let mut v = vec!["file10", "File2", "file1", "a", "B", "file02"];
         v.sort_by(|a, b| natural_cmp(a, b));
@@ -1071,7 +1101,7 @@ mod tests {
             "a", "A", "b", "z", "Z", "file", "File", "_", "-", " ", ".", "~", "(", "0", "00", "007", "1", "9", "10", "42",
             "ç", "Ç", "ı", "I", "i", "İ", "é", "ö", "白", "苹",
         ];
-        const MORE: [&str; 10] = ["大", "あ", "ア", "電", "Ö", "e", "É", "Ñ", "ñ", "à"];
+        const MORE: [&str; 12] = ["大", "あ", "ア", "電", "Ö", "e", "É", "Ñ", "ñ", "à", "e\u{301}", "o\u{308}"];
         let mut s = seed;
         let mut next = move |n: usize| {
             s ^= s << 13;
