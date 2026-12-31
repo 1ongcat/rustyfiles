@@ -454,6 +454,9 @@ fn md_blocks_in(nodes: &[markdown::mdast::Node], out: &mut Vec<Block>, cx: &mut 
                         Node::ImageReference(i) => cx.addresses.get(&i.identifier).map(|url| (url.clone(), &i.alt)),
                         _ => None,
                     };
+                    // (a README writes a picture as `<img>` to give it a size, often several in one line; issue #8545)
+                    let tag = if let Node::Html(h) = c { img_tag(&h.value) } else { None };
+                    let picture = picture.or(tag.as_ref().map(|(url, alt)| (url.clone(), alt)));
                     if let Some((url, alt)) = picture {
                         let before = tidy_spans(std::mem::take(&mut spans));
                         if !spans_blank(&before) {
@@ -545,6 +548,18 @@ fn picture_is_here(node: &markdown::mdast::Node, cx: &MdCx) -> bool {
     url.is_some_and(|u| u.starts_with("data:") || !(u.contains("://") || u.starts_with("//")))
 }
 
+/// The address and the description of a picture written as HTML's `<img>` tag. `None` for any other tag.
+fn img_tag(html: &str) -> Option<(String, String)> {
+    let tag = html.trim().strip_prefix('<')?.strip_suffix('>')?;
+    let (name, rest) = tag.split_at(tag.find(|c: char| c.is_whitespace())?);
+    if !name.eq_ignore_ascii_case("img") {
+        return None;
+    }
+    let attrs = parse_attrs(rest);
+    let value = |key: &str| attrs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+    Some((value("src")?, value("alt").unwrap_or_default()))
+}
+
 #[derive(Clone, Default)]
 struct Style {
     bold: bool,
@@ -605,6 +620,8 @@ fn md_inline(nodes: &[markdown::mdast::Node], style: &mut Style, cx: &mut MdCx) 
                     "sup" | "sub" if closing => style.level = Level::Line,
                     "sup" => style.level = Level::Above,
                     "sub" => style.level = Level::Below,
+                    // (in a heading or a table cell a picture is its description, as one written `![…](…)` is)
+                    "img" => out.extend(img_tag(&h.value).filter(|(_, alt)| !alt.is_empty()).map(|(_, alt)| style.span(&format!("[{alt}]")))),
                     _ => {}
                 }
             }
@@ -2281,6 +2298,24 @@ mod tests {
         assert_eq!(rows.len(), 1, "the inner table's rows are not rows of the outer one");
         let inside = spans_text(&rows[0][1]);
         assert!(inside.contains("Monday") && inside.contains("nine to five"), "the inner table reads {inside:?}");
+    }
+
+    /// Issue #8545: only a picture alone in its line was kept.
+    #[test]
+    fn pictures_a_markdown_file_writes_as_img_tags_in_a_line_are_kept() {
+        let mut png = Cursor::new(Vec::new());
+        image::RgbaImage::new(3, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let src = format!("data:image/png;base64,{}", base64_encode(png.get_ref()));
+        let text = format!("See <img src=\"{src}\" alt=\"one\" width=\"9\"> here.\n\n<a href=\"a.html\"><img src='{src}' alt='two'/></a> <IMG alt=\"three\" src=\"{src}\">\n\n<img src=\"https://example.com/b.svg\" alt=\"four\"> <img src=\"https://example.com/c.svg\">\n\n| a |\n|---|\n| <img src=\"{src}\" alt=\"five\"> |\n");
+        let d = markdown(&text, None);
+        let seen: Vec<String> = d.blocks.iter().map(|b| match b {
+            Block::Image(i) => format!("picture {}", i.alt),
+            Block::Para(s) => spans_text(s),
+            Block::Table { rows, .. } => spans_text(&rows[1][0]),
+            other => format!("{other:?}"),
+        }).collect();
+        assert_eq!(seen, ["See", "picture one", "here.", "picture two", "picture three", "[four]", "[five]"]);
+        assert_eq!(d.notes, ["2 picture(s) that live on the web were not downloaded"]);
     }
 
     #[test]
