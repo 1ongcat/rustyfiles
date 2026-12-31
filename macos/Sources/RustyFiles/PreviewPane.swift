@@ -13,9 +13,12 @@ final class PreviewPane: FlippedView {
     static let minWidth: CGFloat = 220
     static let maxWidth: CGFloat = 720
     static let defaultWidth: CGFloat = 300
+    /// XNU `VM_PURGABLE_VOLATILE` cache for preview probe payloads; reclaimed automatically under memory pressure.
+    nonisolated static let blobCache = PurgeableByteCache(maxBytes: 32 * 1024 * 1024)
 
     private let visualBox = FlippedView()
     private var quickLook: QLPreviewView?
+    private var probeWorker: IsolatedWorker?
     private let iconView = NSImageView()
     private let nameLabel = NSTextField(wrappingLabelWithString: "")
     private let rows = FlippedView()
@@ -159,8 +162,12 @@ final class PreviewPane: FlippedView {
     // MARK: what it shows
 
     /// Shows `url` (the focused item), or the empty prompt for nil.
-    func show(_ url: URL?) {
+    /// `knownFolderCount` comes from `getattrlistbulk(ATTR_DIR_ENTRYCOUNT)` so folder item counts
+    /// render immediately with zero extra syscalls.
+    func show(_ url: URL?, knownFolderCount: UInt32? = nil) {
         guard url != shown || url == nil else { return }
+        probeWorker?.cancel()
+        probeWorker = nil
         rememberPlace()
         shown = url
         generation += 1
@@ -210,12 +217,13 @@ final class PreviewPane: FlippedView {
             quickLook?.previewItem = url as NSURL
             if let r = Self.resume, r.url == url { putBack(at: r.at, gen: generation, tries: 20) }
         }
-        setProperties(Self.quickProperties(url, folder: folder))
+        setProperties(Self.quickProperties(url, folder: folder, knownFolderCount: knownFolderCount))
         if onlineOnly { needsLayout = true; return } // issue 7622: never run slowProperties on a dataless item
         // the slow ones (folder contents, picture size, duration) come when they are known
         let gen = generation
+        let hasCount = knownFolderCount != nil
         DispatchQueue.global(qos: .userInitiated).async {
-            let more = Self.slowProperties(url, folder: folder)
+            let more = Self.slowProperties(url, folder: folder, skipContains: hasCount)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard gen == self.generation, !more.isEmpty else { return }
@@ -224,6 +232,27 @@ final class PreviewPane: FlippedView {
             }
         }
         needsLayout = true
+    }
+
+    /// Runs an isolated, cancellable preview probe via `posix_spawn` + `kqueue(EVFILT_PROC)`,
+    /// automatically cancelled if the user moves focus to another item.
+    func runIsolatedProbe(
+        program: String, args: [String], timeoutMs: UInt32 = 1500, maxBytes: UInt32 = 256 * 1024,
+        done: @escaping @MainActor (WorkerOutput?) -> Void
+    ) {
+        probeWorker?.cancel()
+        let worker = IsolatedWorker()
+        probeWorker = worker
+        let gen = generation
+        DispatchQueue.global(qos: .utility).async {
+            let result = try? worker.run(program: program, args: args, timeoutMs: timeoutMs, maxBytes: maxBytes)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard gen == self.generation else { return }
+                    done(result)
+                }
+            }
+        }
     }
 
     /// Quick Look's player, when the shown item is a sound or a video it has loaded.
@@ -324,10 +353,13 @@ final class PreviewPane: FlippedView {
         return lines.joined(separator: "\n")
     }
 
-    private static func quickProperties(_ url: URL, folder: Bool) -> [(String, String)] {
+    private static func quickProperties(_ url: URL, folder: Bool, knownFolderCount: UInt32? = nil) -> [(String, String)] {
         let v = quickPropertiesRaw(url)
         var out: [(String, String)] = []
         out.append((String(localized: "Type"), v?.localizedTypeDescription ?? (folder ? String(localized: "Folder") : "")))
+        if folder, let n = knownFolderCount {
+            out.append((String(localized: "Contains"), n == 1 ? String(localized: "1 item") : String(localized: "\(n) items")))
+        }
         if !folder, let s = v?.fileSize { out.append((String(localized: "Size"), formatSize(bytes: UInt64(s)))) }
         if let m = when(v?.contentModificationDate) { out.append((String(localized: "Modified"), m)) }
         if let c = when(v?.creationDate) { out.append((String(localized: "Created"), c)) }
@@ -351,10 +383,12 @@ final class PreviewPane: FlippedView {
 
     /// Read off the main thread: a folder's contents and size; a picture's dimensions; a
     /// recording's length; Finder tags.
-    nonisolated private static func slowProperties(_ url: URL, folder: Bool) -> [(String, String)] {
+    nonisolated private static func slowProperties(_ url: URL, folder: Bool, skipContains: Bool = false) -> [(String, String)] {
         var out: [(String, String)] = []
         if folder {
-            out.append((String(localized: "Contains"), containsText(url)))
+            if !skipContains {
+                out.append((String(localized: "Contains"), containsText(url)))
+            }
             // a folder at the root of a disk (Users, System, Applications…) is most of the disk:
             // its size waits for "Calculate size", as in the list (issue 324)
             let parent = url.deletingLastPathComponent()
@@ -387,12 +421,19 @@ final class PreviewPane: FlippedView {
                 let s = Int(seconds.rounded())
                 let text = s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60) : String(format: "%d:%02d", s / 60, s % 60)
                 out.append((String(localized: "Length"), text))
-            } else if !FileListController.isOnlineOnly(url.path),
-                let stats = try? inspectTextFileNeon(path: url.path, maxBytes: 1 << 20),
-                !stats.isLikelyBinary, stats.lineCount > 0
-            {
-                let suffix = stats.bytesScanned >= (1 << 20) ? "+" : ""
-                out.append((String(localized: "Lines"), "\(stats.lineCount)\(suffix)"))
+            } else if !FileListController.isOnlineOnly(url.path) {
+                let meta = quickPropertiesRaw(url)
+                let cacheKey = "lines:\(url.path):\(meta?.fileSize ?? 0):\(meta?.contentModificationDate?.timeIntervalSince1970 ?? 0)"
+                if let cached = blobCache.get(key: cacheKey), let text = String(data: cached, encoding: .utf8), !text.isEmpty {
+                    out.append((String(localized: "Lines"), text))
+                } else if let stats = try? inspectTextFileNeon(path: url.path, maxBytes: 1 << 20),
+                    !stats.isLikelyBinary, stats.lineCount > 0
+                {
+                    let suffix = stats.bytesScanned >= (1 << 20) ? "+" : ""
+                    let text = "\(stats.lineCount)\(suffix)"
+                    _ = blobCache.store(key: cacheKey, data: Data(text.utf8))
+                    out.append((String(localized: "Lines"), text))
+                }
             }
         }
         if let tags = try? url.resourceValues(forKeys: [.tagNamesKey]).tagNames, !tags.isEmpty {

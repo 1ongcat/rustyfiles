@@ -26,7 +26,12 @@ mod diskusage;
 mod updates;
 mod namequery;
 mod xnu_ops;
+mod yazi_xnu;
 pub use archive::{Archive, ArchiveError, ArchiveFormat, can_make_rar, compress, is_archive, smart_extract_target};
+pub use yazi_xnu::{
+    DdsListener, DdsSubscription, IsolatedWorker, PathTracker, ViewportPreloader,
+    VnodeDirListener, VnodeDirWatcher, WorkerOutput, dds_publish, set_thread_lane_qos,
+};
 pub use xnu_ops::{
     ApfsFileInfo, AppleCompression, FsEventWatcher, FsWatchListener, MemoryPressureListener,
     PressureGuard, PurgeableByteCache, RemoveHandle, TextFileStats, VolumeInfo,
@@ -145,6 +150,9 @@ pub struct Folder {
     homes: Vec<PathBuf>,
     /// The folders' sizes worked out so far, by name: sorting by size uses them (issue 1348).
     dir_sizes: RwLock<std::collections::HashMap<String, u64>>,
+    /// Direct child counts of subdirectories populated at zero extra syscalls via
+    /// `getattrlistbulk(ATTR_DIR_ENTRYCOUNT)` (Yazi-style linemode / instant preview count).
+    dir_entry_counts: std::collections::HashMap<String, u32>,
     /// The type-ahead text and when its last letter landed (issue 2347): one folder's typing,
     /// gone after 900 ms idle and when the listing is re-arranged (a new folder, a re-sort).
     typeahead: RwLock<(String, std::time::Instant)>,
@@ -155,7 +163,7 @@ impl Folder {
     pub(crate) fn from_entries(path: PathBuf, entries: Vec<Entry>) -> Folder {
         Folder {
             path, entries, order: RwLock::new(Vec::new()), name_rank: std::sync::OnceLock::new(),
-            homes: Vec::new(), dir_sizes: Default::default(),
+            homes: Vec::new(), dir_sizes: Default::default(), dir_entry_counts: Default::default(),
             typeahead: RwLock::new((String::new(), std::time::Instant::now())),
         }
     }
@@ -188,10 +196,10 @@ impl Folder {
         path: String, column: SortColumn, ascending: bool, folders_first: bool, show_hidden: bool,
     ) -> Result<Arc<Self>, FsError> {
         let path = PathBuf::from(path);
-        let entries = list(&path)?;
+        let (entries, dir_entry_counts) = list(&path)?;
         let folder = Folder {
             path, entries, order: RwLock::new(Vec::new()), name_rank: std::sync::OnceLock::new(),
-            homes: Vec::new(), dir_sizes: Default::default(),
+            homes: Vec::new(), dir_sizes: Default::default(), dir_entry_counts,
             typeahead: RwLock::new((String::new(), std::time::Instant::now())),
         };
         folder.arrange(column, ascending, folders_first, show_hidden, String::new(), None, true);
@@ -221,7 +229,7 @@ impl Folder {
         let (homes, entries): (Vec<PathBuf>, Vec<Entry>) = found.into_iter().unzip();
         let folder = Folder {
             path: PathBuf::from(label), entries, order: RwLock::new(Vec::new()), name_rank: std::sync::OnceLock::new(),
-            homes, dir_sizes: Default::default(),
+            homes, dir_sizes: Default::default(), dir_entry_counts: Default::default(),
             typeahead: RwLock::new((String::new(), std::time::Instant::now())),
         };
         folder.arrange(column, ascending, folders_first, show_hidden, String::new(), None, true);
@@ -245,6 +253,22 @@ impl Folder {
     pub fn item(&self, row: u32) -> Option<FileItem> {
         let i = *self.order.read().unwrap().get(row as usize)?;
         Some(FileItem::from(&self.entries[i as usize]))
+    }
+
+    /// Direct child count for the folder at `row` from `getattrlistbulk(ATTR_DIR_ENTRYCOUNT)`,
+    /// or `None` for non-directories or filesystems that do not report `ATTR_DIR_ENTRYCOUNT`.
+    pub fn dir_entry_count(&self, row: u32) -> Option<u32> {
+        let i = *self.order.read().unwrap().get(row as usize)?;
+        let e = &self.entries[i as usize];
+        if !e.is_dir() {
+            return None;
+        }
+        self.dir_entry_counts.get(&*e.name).copied()
+    }
+
+    /// Direct child count for a named subdirectory in this folder (zero syscalls).
+    pub fn dir_entry_count_by_name(&self, name: String) -> Option<u32> {
+        self.dir_entry_counts.get(&name).copied()
     }
 
     pub fn child_path(&self, row: u32) -> Option<String> {
@@ -935,26 +959,29 @@ fn is_unread(e: &Entry) -> bool {
     e.attrs & UNREAD != 0
 }
 
-fn list(dir: &Path) -> Result<Vec<Entry>, FsError> {
+fn list(dir: &Path) -> Result<(Vec<Entry>, std::collections::HashMap<String, u32>), FsError> {
     let folder = fs::File::open(dir).map_err(|e| FsError::from_io(dir, e))?;
     // WHY: `0o444` folders (readable without search/+x) open fine but `getattrlistbulk(2)`
     // returns `EACCES` because child attributes cannot be traversed; `list_each` still lists
     // their names as `UNREAD`.
     const EACCES: i32 = 13;
     match list_bulk(dir, &folder) {
-        Err(e) if matches!(e.raw_os_error(), Some(diskusage::ENOTSUP | diskusage::EINVAL | EACCES)) => list_each(dir),
+        Err(e) if matches!(e.raw_os_error(), Some(diskusage::ENOTSUP | diskusage::EINVAL | EACCES)) => {
+            Ok((list_each(dir)?, std::collections::HashMap::new()))
+        }
         Err(e) => Err(FsError::from_io(dir, e)),
-        Ok(entries) => Ok(entries),
+        Ok(res) => Ok(res),
     }
 }
 
 /// Single-pass `getattrlistbulk(2)` directory listing: fetches name, vnode type,
-/// timestamps, POSIX access mask, BSD flags (`UF_HIDDEN`), and file byte length
-/// for hundreds of items per syscall instead of per-entry `lstat(2)`.
-fn list_bulk(dir: &Path, folder: &fs::File) -> std::io::Result<Vec<Entry>> {
+/// timestamps, POSIX access mask, BSD flags (`UF_HIDDEN`), subdirectory direct entry
+/// counts (`ATTR_DIR_ENTRYCOUNT`), and file byte length for hundreds of items per
+/// syscall instead of per-entry `lstat(2)`.
+fn list_bulk(dir: &Path, folder: &fs::File) -> std::io::Result<(Vec<Entry>, std::collections::HashMap<String, u32>)> {
     use diskusage::{
         AttrList, CMN_ACCESSMASK, CMN_CRTIME, CMN_ERROR, CMN_FLAGS, CMN_MODTIME, CMN_NAME,
-        CMN_OBJTYPE, CMN_RETURNED_ATTRS, FILE_DATALENGTH, VDIR, VLNK, next_batch,
+        CMN_OBJTYPE, CMN_RETURNED_ATTRS, DIR_ENTRYCOUNT, FILE_DATALENGTH, VDIR, VLNK, next_batch,
     };
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
@@ -964,11 +991,12 @@ fn list_bulk(dir: &Path, folder: &fs::File) -> std::io::Result<Vec<Entry>> {
         reserved: 0,
         commonattr: CMN_RETURNED_ATTRS | CMN_ERROR | CMN_NAME | CMN_OBJTYPE | CMN_CRTIME | CMN_MODTIME | CMN_ACCESSMASK | CMN_FLAGS,
         volattr: 0,
-        dirattr: 0,
+        dirattr: DIR_ENTRYCOUNT,
         fileattr: FILE_DATALENGTH,
         forkattr: 0,
     };
     let mut entries = Vec::new();
+    let mut dir_entry_counts = std::collections::HashMap::new();
     let mut has_unread = false;
     while next_batch(folder, &mut want, 0, |e| {
         if e.name.is_empty() {
@@ -1005,6 +1033,9 @@ fn list_bulk(dir: &Path, folder: &fs::File) -> std::io::Result<Vec<Entry>> {
         }
         if kind == EntryKind::Dir {
             a |= attrs::DIRECTORY;
+            if let Some(cnt) = e.dir_entries {
+                dir_entry_counts.insert(name_str.to_string(), cnt);
+            }
         }
         let size = if kind == EntryKind::Dir { 0 } else { e.bytes };
         entries.push(Entry::new(name_str, kind, size, e.mtime_ms, e.crtime_ms, a));
@@ -1012,7 +1043,7 @@ fn list_bulk(dir: &Path, folder: &fs::File) -> std::io::Result<Vec<Entry>> {
     if has_unread {
         kinds_from_listing(entries.iter_mut().map(|e| (dir, e)));
     }
-    Ok(entries)
+    Ok((entries, dir_entry_counts))
 }
 
 fn list_each(dir: &Path) -> Result<Vec<Entry>, FsError> {
@@ -1315,9 +1346,11 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let folder = fs::File::open(&d).unwrap();
-        let bulk = normalize(list_bulk(&d, &folder).unwrap());
+        let (bulk_entries, dir_counts) = list_bulk(&d, &folder).unwrap();
+        let bulk = normalize(bulk_entries);
         let each = normalize(list_each(&d).unwrap());
         assert_eq!(bulk, each);
+        assert_eq!(dir_counts.get("sub").copied(), Some(0));
         let _ = fs::set_permissions(d.join("ro.txt"), fs::Permissions::from_mode(0o644));
         let _ = fs::remove_dir_all(&d);
     }

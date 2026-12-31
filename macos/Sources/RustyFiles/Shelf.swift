@@ -10,10 +10,40 @@ extension Notification.Name {
 @MainActor
 enum ShelfStore {
     private static let key = "shelfItems"
-    private(set) static var items: [URL] = (UserDefaults.standard.stringArray(forKey: key) ?? []).map { URL(fileURLWithPath: $0) }
+    private(set) static var items: [URL] = {
+        let urls = (UserDefaults.standard.stringArray(forKey: key) ?? []).map { URL(fileURLWithPath: $0) }
+        return urls
+    }()
+    /// `O_EVTONLY` + `F_GETPATH` trackers so shelf items survive external renames and same-volume moves.
+    private static var trackers: [String: PathTracker] = {
+        var map: [String: PathTracker] = [:]
+        for path in UserDefaults.standard.stringArray(forKey: key) ?? [] {
+            if let t = try? PathTracker.open(path: path) { map[path] = t }
+        }
+        return map
+    }()
 
-    private static func save() {
+    private static func syncTrackers() {
+        let paths = Set(items.map(\.path))
+        for k in trackers.keys where !paths.contains(k) { trackers.removeValue(forKey: k) }
+        for p in paths where trackers[p] == nil {
+            if let t = try? PathTracker.open(path: p) { trackers[p] = t }
+        }
+    }
+
+    private static func save(broadcast: Bool = true) {
+        syncTrackers()
         UserDefaults.standard.set(items.map(\.path), forKey: key)
+        NotificationCenter.default.post(name: .rfShelfChanged, object: nil)
+        if broadcast { _ = ddsPublish(topic: "shelf") }
+    }
+
+    /// Reloads shelf state when another rustyfiles instance or CLI publishes a Darwin DDS `"shelf"` event.
+    static func reloadFromDefaults() {
+        let latest = (UserDefaults.standard.stringArray(forKey: key) ?? []).map { URL(fileURLWithPath: $0) }
+        guard latest.map(\.path) != items.map(\.path) else { return }
+        items = latest
+        syncTrackers()
         NotificationCenter.default.post(name: .rfShelfChanged, object: nil)
     }
 
@@ -39,8 +69,29 @@ enum ShelfStore {
     }
 
     static func prune() {
-        let kept = items.filter { FileManager.default.fileExists(atPath: $0.path) }
-        if kept.count != items.count {
+        var changed = false
+        var kept: [URL] = []
+        for url in items {
+            if let tracker = trackers[url.path] {
+                if let livePath = tracker.currentPath() {
+                    if livePath != url.path {
+                        trackers.removeValue(forKey: url.path)
+                        trackers[livePath] = tracker
+                        kept.append(URL(fileURLWithPath: livePath))
+                        changed = true
+                    } else {
+                        kept.append(url)
+                    }
+                    continue
+                }
+            }
+            if FileManager.default.fileExists(atPath: url.path) {
+                kept.append(url)
+            } else {
+                changed = true
+            }
+        }
+        if changed || kept.count != items.count {
             items = kept
             save()
         }

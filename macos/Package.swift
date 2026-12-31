@@ -32,8 +32,10 @@ let package = Package(
                 .linkedFramework("IOKit"),
                 .linkedFramework("Security"),
                 .linkedLibrary("AppleArchive"),
+                .linkedLibrary("bsm"),
                 .linkedLibrary("compression"),
                 .linkedLibrary("iconv"),
+                .linkedLibrary("sqlite3"),
             ]
         ),
     ],

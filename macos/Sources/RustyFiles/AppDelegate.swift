@@ -10,6 +10,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var xnuVolumeWatcher: VolumeWatcher?
     /// Kernel memory-pressure guard for cache eviction (P2-1).
     private var xnuPressureGuard: PressureGuard?
+    /// Darwin `<notify.h>` DDS subscription for cross-instance Shelf sync.
+    private var xnuDdsShelf: DdsSubscription?
 
     /// New windows open the Home page, as on Windows.
     private var home: URL { BrowserTab.homeURL }
@@ -27,6 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         MountWatcher.start()
         xnuVolumeWatcher = try? VolumeWatcher.start(listener: XnuVolumeListener())
         xnuPressureGuard = try? PressureGuard.start(listener: XnuPressureListener())
+        xnuDdsShelf = try? DdsSubscription.subscribe(topic: "shelf", listener: XnuDdsListener())
         setLeftOutListener(listener: LeftOutLinks())
         // sizes and dates speak the interface's language ("bayt", decimal comma)
         setEnglish(on: !AppSettings.speaksTurkish)
@@ -406,5 +409,22 @@ private final class XnuPressureListener: MemoryPressureListener, @unchecked Send
     func onPressure(level: UInt8) {
         guard level >= 1 else { return }
         URLCache.shared.removeAllCachedResponses()
+        if level >= 2 {
+            _ = PreviewPane.blobCache.clear()
+        } else {
+            _ = PreviewPane.blobCache.demoteCold()
+        }
+    }
+}
+
+/// Bridges Darwin `<notify.h>` DDS broadcasts into cross-instance app state.
+private final class XnuDdsListener: DdsListener, @unchecked Sendable {
+    func onDdsEvent(topic: String) {
+        guard topic == "shelf" else { return }
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                ShelfStore.reloadFromDefaults()
+            }
+        }
     }
 }

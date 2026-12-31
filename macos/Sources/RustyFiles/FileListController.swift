@@ -91,6 +91,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
 
     private(set) var displayedFolder: Folder?
     var folder: Folder? { card.blocksFileInteraction ? nil : displayedFolder }
+    private let viewportPreloader = ViewportPreloader()
     private(set) var url: URL?
      private let galleryStage = GalleryStageView()
      private var springTarget: URL?
@@ -443,10 +444,27 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
 
     /// The pane shows the focused item: the last one clicked, else the first selected.
     func updatePreview() {
-        guard previewShown, archive == nil, folder != nil else { return previewPane.show(nil) }
+        guard previewShown, archive == nil, let folder else {
+            viewportPreloader.cancel()
+            return previewPane.show(nil)
+        }
         let row = viewMode == .details && selectedRows.contains(table.selectedRow) ? table.selectedRow : selectedRows.first
-        guard let row, let p = folder?.childPath(row: UInt32(row)) else { return previewPane.show(nil) }
-        previewPane.show(URL(fileURLWithPath: p))
+        guard let row, let p = folder.childPath(row: UInt32(row)) else {
+            viewportPreloader.cancel()
+            return previewPane.show(nil)
+        }
+        previewPane.show(URL(fileURLWithPath: p), knownFolderCount: folder.dirEntryCount(row: UInt32(row)))
+        // Yazi-style viewport preloader: asynchronously F_RDADVISE adjacent items' headers into XNU UBC.
+        let total = Int(folder.count())
+        if total > 1 {
+            let lo = max(0, row - 2), hi = min(total - 1, row + 4)
+            var adjacent: [String] = []
+            adjacent.reserveCapacity(hi - lo)
+            for r in lo...hi where r != row {
+                if let adj = folder.childPath(row: UInt32(r)) { adjacent.append(adj) }
+            }
+            if !adjacent.isEmpty { viewportPreloader.preload(paths: adjacent, readAheadBytes: 65_536) }
+        }
     }
 
     private func layoutCard() {

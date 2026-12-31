@@ -21,8 +21,11 @@ final class BrowserTab {
             performance = ""
             cachedInfo = nil
             fromWatch = false
+            pathTracker = url.isFileURL ? (try? PathTracker.open(path: url.path)) : nil
         }
     }
+    /// `O_EVTONLY` + `fcntl(F_GETPATH)` tracker so open tabs follow external renames/moves on the same volume.
+    var pathTracker: PathTracker?
 
     func stopDiskScan() {
         disk?.cancel()
@@ -64,7 +67,11 @@ final class BrowserTab {
     /// What the status bar says at the right: how far this tab's search is, or how long its folder took to list.
     var performance = ""
 
-    init(url: URL) { self.url = url.standardizedFileURL }
+    init(url: URL) {
+        let std = url.standardizedFileURL
+        self.url = std
+        self.pathTracker = std.isFileURL ? (try? PathTracker.open(path: std.path)) : nil
+    }
 
     /// The Settings page is a place a tab goes to, like a folder (Location::Settings on Windows).
     static let settingsURL = URL(string: "rustyfiles:settings")!
@@ -1615,8 +1622,16 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     }
 
     /// A watched folder changed: every pane showing it lists it again in place.
+    /// If the folder was externally renamed or moved on the same volume, `PathTracker`
+    /// (`O_EVTONLY` + `F_GETPATH`) resolves the new path so the tab follows it seamlessly.
     private func folderChanged(_ u: URL) {
+        var retargeted = false
         for (t, l) in panes where t.url == u && !t.isPage {
+            if let live = t.pathTracker?.currentPath(), live != u.path {
+                let moved = URL(fileURLWithPath: live)
+                t.url = moved
+                retargeted = true
+            }
             t.fromWatch = true
             if t === tab {
                 reload()
@@ -1624,6 +1639,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
                 if l.url == t.url { t.selection = l.selectedNames }
                 load(t, keepScroll: true)
             }
+        }
+        if retargeted {
+            watch()
+            updateChrome()
+            refreshTabs()
         }
     }
 

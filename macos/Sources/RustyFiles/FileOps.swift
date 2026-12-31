@@ -225,12 +225,13 @@ enum Clipboard {
 
 /// Watches one folder and calls `onChange` (debounced) when something in it is added,
 /// removed or renamed.
-/// Uses `FSEventStream` on local volumes (zero open directory fd — never blocks volume eject)
-/// and falls back to `O_EVTONLY` kqueue `DispatchSourceFileSystemObject` on remote shares.
+/// Uses `FSEventStream` + sub-millisecond `VnodeDirWatcher` (`O_EVTONLY` + `DISPATCH_SOURCE_TYPE_VNODE`)
+/// on local volumes (neither blocks volume eject) and falls back to `O_EVTONLY` kqueue on remote shares.
 /// (`@unchecked Sendable`: `pending` is only touched on the main queue.)
 final class DirectoryWatcher: @unchecked Sendable {
     private var source: DispatchSourceFileSystemObject?
     private var fsStream: FSEventStreamRef?
+    private var vnodeWatcher: VnodeDirWatcher?
     private var pending: DispatchWorkItem?
     private let onChange: @MainActor () -> Void
 
@@ -240,8 +241,13 @@ final class DirectoryWatcher: @unchecked Sendable {
 
     init?(url: URL, onChange: @escaping @MainActor () -> Void) {
         self.onChange = onChange
-        // Local APFS/HFS+ volumes: FSEvents holds no directory fd and never blocks eject.
+        // Local APFS/HFS+ volumes: FSEvents covers subtree/coalesced events while VnodeDirWatcher
+        // (`O_EVTONLY` on DispatchWorkloop) delivers sub-millisecond direct-child notifications.
         if probeVolume(path: url.path)?.isLocal == true, startFSEvents(url: url) {
+            vnodeWatcher = try? VnodeDirWatcher.start(
+                path: url.path,
+                listener: DirectoryVnodeBridge { [weak self] in self?.scheduleChange(immediate: true) }
+            )
             return
         }
         let fd = open(url.path, O_EVTONLY)
@@ -287,23 +293,33 @@ final class DirectoryWatcher: @unchecked Sendable {
         return true
     }
 
-    private func scheduleChange() {
+    private func scheduleChange(immediate: Bool = false) {
         let cb = onChange
+        let delay: TimeInterval = immediate ? 0.025 : 0.15
         DispatchQueue.main.async { [weak self] in
             self?.pending?.cancel()
             let work = DispatchWorkItem { MainActor.assumeIsolated { cb() } }
             self?.pending = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
         }
     }
 
     deinit {
         pending?.cancel()
+        vnodeWatcher = nil
         source?.cancel()
         if let stream = fsStream {
             FSEventStreamStop(stream)
             FSEventStreamInvalidate(stream)
             FSEventStreamRelease(stream)
         }
+    }
+}
+
+private final class DirectoryVnodeBridge: VnodeDirListener, @unchecked Sendable {
+    private let onHit: @Sendable () -> Void
+    init(_ onHit: @escaping @Sendable () -> Void) { self.onHit = onHit }
+    func vnodeChanged(wrote: Bool, renamed: Bool, deleted: Bool, attrib: Bool) {
+        if wrote || renamed || deleted || attrib { onHit() }
     }
 }

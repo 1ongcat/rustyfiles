@@ -509,6 +509,7 @@ pub(crate) const CMN_FLAGS: u32 = 0x0004_0000;
 pub(crate) const CMN_FILEID: u32 = 0x0200_0000;
 pub(crate) const CMN_ERROR: u32 = 0x2000_0000;
 pub(crate) const CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
+pub(crate) const DIR_ENTRYCOUNT: u32 = 0x0000_0002;
 pub(crate) const DIR_MOUNTSTATUS: u32 = 0x0000_0004;
 pub(crate) const FILE_LINKCOUNT: u32 = 0x0000_0001;
 pub(crate) const FILE_ALLOCSIZE: u32 = 0x0000_0004;
@@ -532,6 +533,7 @@ pub(crate) struct Entry<'a> {
     pub(crate) access_mask: u32,
     pub(crate) flags: u32,
     pub(crate) inode: u64,
+    pub(crate) dir_entries: Option<u32>,
     pub(crate) mount_status: u32,
     pub(crate) links: u32,
     pub(crate) allocated: u64,
@@ -594,6 +596,9 @@ fn parse(b: &[u8]) -> Option<Entry<'_>> {
     }
     if common & CMN_FILEID != 0 {
         e.inode = u64_at(next(8))?;
+    }
+    if dir & DIR_ENTRYCOUNT != 0 {
+        e.dir_entries = Some(u32_at(next(4))?);
     }
     if dir & DIR_MOUNTSTATUS != 0 {
         e.mount_status = u32_at(next(4))?;
