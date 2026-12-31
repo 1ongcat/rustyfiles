@@ -229,7 +229,8 @@ impl VolumeIoProfile {
     pub(crate) fn diskusage_threads(self) -> usize {
         match self {
             Self::SolidState => 12,
-            Self::Network | Self::RemovableSlow => 2,
+            Self::Network => 4,
+            Self::RemovableSlow => 2,
             Self::Rotational => 1,
         }
     }
@@ -238,7 +239,8 @@ impl VolumeIoProfile {
     pub(crate) fn search_threads(self) -> usize {
         match self {
             Self::SolidState => 8,
-            Self::Network | Self::RemovableSlow => 2,
+            Self::Network => 4,
+            Self::RemovableSlow => 2,
             Self::Rotational => 1,
         }
     }
@@ -246,7 +248,8 @@ impl VolumeIoProfile {
     /// Bounded worker threads per `folder_size_with` walk.
     pub(crate) fn folder_size_threads(self) -> usize {
         match self {
-            Self::SolidState | Self::Network => 2,
+            Self::SolidState => 2,
+            Self::Network => 4,
             Self::Rotational | Self::RemovableSlow => 1,
         }
     }
@@ -1248,12 +1251,13 @@ mod tests {
         assert_eq!(hdd.folder_size_slots(), 1);
         assert!(!hdd.allow_prefetch());
 
-        // Network share caps walks to 2 threads and skips F_RDADVISE prefetch.
+        // Network share caps walks to 4 threads (hides RTT without flooding SMB) and skips prefetch.
         let net = VolumeIoProfile::Network;
         assert!(!net.is_rotational());
         assert!(net.is_slow());
-        assert_eq!(net.diskusage_threads(), 2);
-        assert_eq!(net.search_threads(), 2);
+        assert_eq!(net.diskusage_threads(), 4);
+        assert_eq!(net.search_threads(), 4);
+        assert_eq!(net.folder_size_threads(), 4);
         assert!(!net.allow_prefetch());
 
         // Local SSD keeps full concurrency and viewport prefetch.
