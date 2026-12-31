@@ -287,6 +287,30 @@ fn next_data(from: &std::fs::File, at: u64) -> std::io::Result<Option<(u64, u64)
     }
 }
 
+/// Gives `to` the `user.` extended attributes of `from`: the tags and the comment of other file managers, the address a browser notes on a
+/// download. A move to another drive lost them. What the file system there cannot keep is left out; the copy is whole without it.
+fn copy_user_xattrs(from: &std::fs::File, to: &std::fs::File) {
+    use std::os::fd::AsRawFd;
+    let (from, to) = (from.as_raw_fd(), to.as_raw_fd());
+    // SAFETY: plain calls on files that stay open. The names are C strings, and each buffer is given with its own length (0 asks for it).
+    let names = filled(|p, len| unsafe { libc::flistxattr(from, p.cast(), len) });
+    for name in names.split_inclusive(|b| *b == 0).filter(|n| n.starts_with(b"user.")) {
+        let Ok(name) = std::ffi::CStr::from_bytes_with_nul(name) else { continue };
+        let value = filled(|p, len| unsafe { libc::fgetxattr(from, name.as_ptr(), p.cast(), len) });
+        if unsafe { libc::fsetxattr(to, name.as_ptr(), value.as_ptr().cast(), value.len(), 0) } != 0 {
+            log::info!("copy: {name:?} is not kept: {}", std::io::Error::last_os_error());
+        }
+    }
+}
+
+/// What `call` writes into a buffer of the length it asks for; nothing when it fails.
+fn filled(call: impl Fn(*mut u8, usize) -> isize) -> Vec<u8> {
+    let mut buf = vec![0u8; usize::try_from(call(std::ptr::null_mut(), 0)).unwrap_or(0)];
+    let n = if buf.is_empty() { 0 } else { usize::try_from(call(buf.as_mut_ptr(), buf.len())).unwrap_or(0) };
+    buf.truncate(n);
+    buf
+}
+
 fn write_part(src: &Path, mut from: std::fs::File, mut to: std::fs::File, md: &std::fs::Metadata, run: &mut Run, verify: Verify) -> std::io::Result<bool> {
     use std::io::{Seek, SeekFrom};
     let mut buf = vec![0u8; 1 << 20];
@@ -347,6 +371,8 @@ fn write_part(src: &Path, mut from: std::fs::File, mut to: std::fs::File, md: &s
             }
         }
     }
+    // (before the permissions: a read-only file takes none)
+    copy_user_xattrs(&from, &to);
     to.set_permissions(std::fs::Permissions::from_mode(md.mode() & 0o7777))?;
     if let (Ok(a), Ok(m)) = (md.accessed(), md.modified()) {
         let _ = to.set_times(std::fs::FileTimes::new().set_accessed(a).set_modified(m));
@@ -489,6 +515,9 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run, mut copied: Option<&mut Vec<
             if !copy_tree(&child, &target, run, copied.as_deref_mut()) {
                 return false;
             }
+        }
+        if !merging && let (Ok(from), Ok(to)) = (std::fs::File::open(src), std::fs::File::open(dst)) {
+            copy_user_xattrs(&from, &to);
         }
         // The folder's date, as its files keep theirs; last, since every item put in changes it. One that was there already has its own.
         if !merging && let (Ok(a), Ok(m)) = (md.accessed(), md.modified()) {
@@ -882,6 +911,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    fn xattr(path: &Path, set: Option<&[u8]>) -> Option<Vec<u8>> {
+        use std::os::unix::ffi::OsStrExt;
+        let (path, name) = (std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap(), c"user.xdg.comment");
+        let mut buf = [0u8; 256];
+        // SAFETY: both names are C strings, and each buffer is given with its own length.
+        let n = unsafe {
+            if let Some(v) = set
+                && libc::setxattr(path.as_ptr(), name.as_ptr(), v.as_ptr().cast(), v.len(), 0) != 0
+            {
+                return None;
+            }
+            libc::getxattr(path.as_ptr(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len())
+        };
+        (n >= 0).then(|| buf[..n as usize].to_vec())
+    }
+
+    /// The comment and the tags other file managers give a file, and the address a browser notes on a download, are extended attributes.
+    #[test]
+    fn a_copy_keeps_the_comment_of_a_file_and_of_a_folder() {
+        let d = scratch("xattrs");
+        std::fs::create_dir(d.join("out")).unwrap();
+        std::fs::create_dir(d.join("trip")).unwrap();
+        std::fs::write(d.join("trip/photo.jpg"), "x").unwrap();
+        std::fs::write(d.join("trip/locked.txt"), "l").unwrap();
+        // (the temp folder can be on a file system that has none)
+        std::fs::write(d.join("trip/notes.txt"), "n").unwrap();
+        if xattr(&d.join("trip/notes.txt"), Some(b"from the beach")).is_none() || xattr(&d.join("trip"), Some(b"summer")).is_none() {
+            let _ = std::fs::remove_dir_all(&d);
+            return;
+        }
+        xattr(&d.join("trip/locked.txt"), Some(b"read-only")).unwrap();
+        std::fs::set_permissions(d.join("trip/locked.txt"), std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(transfer(Transfer::Copy, &[d.join("trip")], &d.join("out"), &tracker()).unwrap());
+        assert_eq!(xattr(&d.join("out/trip/notes.txt"), None).as_deref(), Some(&b"from the beach"[..]));
+        assert_eq!(xattr(&d.join("out/trip/locked.txt"), None).as_deref(), Some(&b"read-only"[..]));
+        assert_eq!(xattr(&d.join("out/trip"), None).as_deref(), Some(&b"summer"[..]));
+        assert_eq!(xattr(&d.join("out/trip/photo.jpg"), None), None);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Issue 6006: a file of several write-behind windows and a bit more arrives whole.
