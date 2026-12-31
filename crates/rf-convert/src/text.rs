@@ -298,6 +298,16 @@ fn level_tag(name: &str, closing: bool, out: &mut String, open: &mut Option<(Lev
     }
 }
 
+/// [`md_plain`] for a node that stands on its own, not inside a line. HTML there is a paragraph too, also when it is a single line
+/// (`<h1 align="center">Name</h1>`): the next paragraph does not go on in its line (issue #8546).
+fn md_plain_block(node: &markdown::mdast::Node, out: &mut String, depth: usize) {
+    let at = out.len();
+    md_plain(node, out, depth);
+    if matches!(node, markdown::mdast::Node::Html(_)) && !out[at..].trim().is_empty() {
+        out.push_str("\n\n");
+    }
+}
+
 /// The words of a Markdown tree as plain text: block things on lines of their own, list items with a dash or their number, a link's
 /// address after its words when they differ, a picture as its description.
 fn md_plain(node: &markdown::mdast::Node, out: &mut String, depth: usize) {
@@ -309,7 +319,11 @@ fn md_plain(node: &markdown::mdast::Node, out: &mut String, depth: usize) {
                 let tag = h.value.trim_start_matches('<').trim_end_matches('>').trim().to_ascii_lowercase();
                 level_tag(tag.trim_start_matches('/'), tag.starts_with('/'), out, &mut level);
             }
-            md_plain(c, out, depth);
+            if matches!(node, Node::Root(_) | Node::Blockquote(_) | Node::FootnoteDefinition(_)) {
+                md_plain_block(c, out, depth);
+            } else {
+                md_plain(c, out, depth);
+            }
         }
     };
     let block_end = |out: &mut String| {
@@ -330,17 +344,13 @@ fn md_plain(node: &markdown::mdast::Node, out: &mut String, depth: usize) {
             out.push_str(&m.value);
             block_end(out);
         }
-        // HTML written in the Markdown: its words (a README's centred heading), a line of its own when it is a block of lines
+        // HTML written in the Markdown: its words (`md_plain_block` ends the line of a README's centred heading)
         Node::Html(h) => {
             let v = h.value.trim();
             if v.eq_ignore_ascii_case("<br>") || v.eq_ignore_ascii_case("<br/>") || v.eq_ignore_ascii_case("<br />") {
                 out.push('\n');
             } else {
-                let words = html_to_plain(v);
-                out.push_str(words.trim_end());
-                if h.value.contains('\n') && !words.trim().is_empty() {
-                    block_end(out);
-                }
+                out.push_str(html_to_plain(v).trim_end());
             }
         }
         Node::Yaml(_) | Node::Toml(_) | Node::Definition(_) => {}
@@ -383,7 +393,7 @@ fn md_plain(node: &markdown::mdast::Node, out: &mut String, depth: usize) {
                     }
                     let mut inner = String::new();
                     for c in &li.children {
-                        md_plain(c, &mut inner, depth + 1);
+                        md_plain_block(c, &mut inner, depth + 1);
                     }
                     // (a list item's paragraphs are not apart; its other lines and its own list are indented under the first line)
                     let inner = inner.replace("\n\n", "\n");
@@ -895,6 +905,16 @@ mod tests {
     fn a_space_between_two_tags_keeps_their_words_apart() {
         assert_eq!(html_to_plain("<p><b>one</b> <i>two</i>\n<a>three</a><b>four</b></p>\n<p> five</p>"), "one two threefour\n\nfive\n");
         assert_eq!(html_to_plain("<tr> <td><b>1</b> </td> <td>2</td> </tr>\n<tr><td>3</td></tr>"), "1 \t2\n3\n");
+    }
+
+    /// Issue #8546: a README's centred name ran into the sentence below it.
+    #[test]
+    fn a_line_of_html_in_markdown_does_not_run_into_the_next_paragraph() {
+        let text = |md: &str| convert_text(md, TextFormat::Md, TextFormat::Txt, "").unwrap();
+        assert_eq!(text("<h1 align=\"center\">Name</h1>\n\nA tool.\n\n<img src=\"a.png\" alt=\"The window\">\n\n## Use\n"), "Name\n\nA tool.\n\nThe window\n\nUse\n");
+        assert_eq!(text("- one\n\n  <p>two</p>\n\n  three\n\n> <p>four</p>\n>\n> five\n"), "- one\n  two\n  three\n\nfour\n\nfive\n");
+        // tags inside a line, and a line of tags without words, change nothing
+        assert_eq!(text("<div align=\"center\">\n\nPress <kbd>A</kbd> <img alt=\"here\"> now\n\n</div>\n\nend\n"), "Press A here now\n\nend\n");
     }
 
     #[test]
