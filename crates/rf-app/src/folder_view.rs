@@ -10923,19 +10923,19 @@ impl FolderView {
             // transfer and other file actions expose or operate on the URI instead of the share.
             return None;
         }
-        let name = &*self.entries.get(ei as usize)?.name;
+        let entry = self.entries.get(ei as usize)?;
         let dir = self.parent_of(ei)?;
         // a rename that has landed on the disk but not yet in the listing: the item is already under its new name (issues 580 and
         // 581: Enter pressed again at once opened the old name, "the folder does not exist")
         if let Some((old, new)) = &self.renamed
-            && **old == *name
+            && old == &entry.name
         {
             let renamed = dir.join(&**new);
             if renamed.exists() {
                 return Some(renamed);
             }
         }
-        Some(dir.join(name))
+        Some(entry.path_in(dir))
     }
 
     pub(crate) fn places_pinned_paths(&self, cx: &App) -> Vec<PathBuf> {
@@ -16745,7 +16745,7 @@ fn static_column(
                     .map(|i| {
                         let e = &list[i];
                         let on = highlight.as_deref() == Some(&*e.name);
-                        let target = dir.join(&*e.name);
+                        let target = e.path_in(&dir);
                         let drop_path = target.clone();
                         let is_dir = e.is_dir();
                         let view = view.clone();
