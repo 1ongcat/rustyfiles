@@ -938,6 +938,9 @@ fn parse_stsd(b: &[u8], t: &mut Track) -> Result<()> {
             let mut rate = c.u32()? >> 16;
             let mut lpcm_flags = 0u32;
             match version {
+                // (ffmpeg 8 writes version 1 for a rate above 65535 Hz: half of it in the entry, the whole one in an `srat` box, which stands
+                // where QuickTime has its 16 bytes, #8675)
+                1 if e.get(32..36) == Some(b"srat") => {}
                 1 => c.skip(16)?,
                 2 => {
                     c.skip(4)?;
@@ -957,6 +960,9 @@ fn parse_stsd(b: &[u8], t: &mut Track) -> Result<()> {
                 t.fourcc = PCM_U8;
             }
             let kids = children(c.rest()).unwrap_or_default();
+            if let Some(&[a, b, c, d]) = child(&kids, b"srat").and_then(|x| x.get(4..8)) {
+                t.sample_rate = u32::from_be_bytes([a, b, c, d]);
+            }
             t.codec = match &fourcc {
                 b"mp4a" => match esds(&kids) {
                     // object type 0x6B: MPEG-1 audio, 0x69: MPEG-2 audio (Layer III in practice)
