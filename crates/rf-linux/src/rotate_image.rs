@@ -188,13 +188,38 @@ fn scratch_next_to(path: &Path) -> Result<(PathBuf, std::fs::File)> {
     bail!("a place for the new file could not be made")
 }
 
-/// Writes what `write` gives over `path` through a new file: the original is replaced only when the new one is complete, and keeps its permissions.
+/// Gives the file `to` the `user.` extended attributes of `from`: the tags, stars and comment other file managers put on a picture. The new
+/// file took the old one's place without them (#8676). What cannot be written is left out: the picture is turned all the same.
+fn copy_user_attributes(from: &Path, to: &std::fs::File) {
+    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+    let Ok(from) = std::ffi::CString::new(from.as_os_str().as_bytes()) else { return };
+    // asked twice: how long the answer is, then the answer itself
+    let read = |call: &dyn Fn(*mut u8, usize) -> isize| {
+        let mut buf = vec![0u8; usize::try_from(call(std::ptr::null_mut(), 0)).ok()?];
+        let n = usize::try_from(call(buf.as_mut_ptr(), buf.len())).ok()?;
+        buf.truncate(n);
+        Some(buf)
+    };
+    // SAFETY: the path and each name are C strings, `to` stays open, and every buffer is given with its own length
+    let Some(names) = read(&|p, len| unsafe { libc::listxattr(from.as_ptr(), p.cast(), len) }) else { return };
+    for name in names.split_inclusive(|b| *b == 0).filter(|n| n.starts_with(b"user.")) {
+        let Ok(name) = std::ffi::CStr::from_bytes_with_nul(name) else { continue };
+        let Some(value) = read(&|p, len| unsafe { libc::getxattr(from.as_ptr(), name.as_ptr(), p.cast(), len) }) else { continue };
+        if unsafe { libc::fsetxattr(to.as_raw_fd(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0) } != 0 {
+            log::info!("rotate: {name:?} is not kept: {}", std::io::Error::last_os_error());
+        }
+    }
+}
+
+/// Writes what `write` gives over `path` through a new file: the original is replaced only when the new one is complete, and keeps its
+/// permissions, tags and comment.
 fn replace_with(path: &Path, write: impl FnOnce(&mut std::fs::File) -> Result<()>) -> Result<()> {
     let permissions = std::fs::metadata(path)?.permissions();
     let (tmp, mut file) = scratch_next_to(path)?;
     let done = (|| -> Result<()> {
         write(&mut file)?;
         file.flush()?;
+        copy_user_attributes(path, &file);
         file.sync_all()?;
         drop(file);
         std::fs::set_permissions(&tmp, permissions)?;
@@ -319,6 +344,31 @@ mod tests {
         }
         for no in ["a.webp", "a.ico", "a.tif", "a.heic", "a.txt", "a"] {
             assert!(!can_rotate(Path::new(no)), "{no}");
+        }
+    }
+
+    #[test]
+    fn a_turned_picture_keeps_its_tags_and_its_stars() {
+        use std::os::unix::ffi::OsStrExt;
+        let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+        let s = Scratch::new("tags");
+        for name in ["a.jpg", "a.png"] {
+            let path = s.file(name);
+            picture().save(&path).unwrap();
+            for (key, value) in [(c"user.xdg.tags", "beach,summer"), (c"user.baloo.rating", "8"), (c"user.empty", "")] {
+                // SAFETY: C strings, and the value with its own length
+                if unsafe { libc::setxattr(c(&path).as_ptr(), key.as_ptr(), value.as_ptr().cast(), value.len(), 0) } != 0 {
+                    eprintln!("skipped: the temp folder's file system has no extended attributes");
+                    return;
+                }
+            }
+            rotate(&path, true).unwrap();
+            for (key, value) in [(c"user.xdg.tags", "beach,summer"), (c"user.baloo.rating", "8"), (c"user.empty", "")] {
+                let mut buf = [0u8; 64];
+                // SAFETY: as above
+                let n = unsafe { libc::getxattr(c(&path).as_ptr(), key.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+                assert_eq!(usize::try_from(n).ok().map(|n| &buf[..n]), Some(value.as_bytes()), "{name}: {key:?}");
+            }
         }
     }
 
