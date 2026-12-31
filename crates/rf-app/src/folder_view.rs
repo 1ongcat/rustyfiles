@@ -9889,6 +9889,13 @@ impl FolderView {
         }
     }
 
+    /// A delete was asked for while a second click was still waiting to become a rename: it must not. The rename box opened under the
+    /// delete question, took the keyboard and got the letters typed for the question (issue 8703).
+    pub(crate) fn forget_slow_click(&mut self) {
+        self.slow_click = None;
+        self.pending_rename = false;
+    }
+
     fn arm_slow_click(&mut self, ei: u32, cx: &mut Context<Self>) {
         self.slow_click_serial += 1;
         let serial = self.slow_click_serial;
