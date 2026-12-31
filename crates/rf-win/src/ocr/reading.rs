@@ -75,9 +75,15 @@ fn score(t: &Text) -> f32 {
 }
 
 /// Letters outside plain Latin: an accent ("ş", "é"), which the engine of another Latin language drops, or another script, of which it
-/// makes a few Latin letters (one Arabic word in an English line).
-fn own_letters(t: &Text) -> usize {
-    t.words().flat_map(|(_, w)| w.text.chars()).filter(|c| !c.is_ascii() && c.is_alphabetic()).count()
+/// makes a few Latin letters (one Arabic word in an English line). A word whose only such letter is a "ı" at its start counts against
+/// the reading: the Turkish engine makes that of an English "I" ("ınvoice").
+fn own_letters(t: &Text) -> isize {
+    t.words()
+        .map(|(_, w)| {
+            let own = w.text.chars().filter(|c| !c.is_ascii() && c.is_alphabetic()).count() as isize;
+            if own == 1 && w.text.trim_start_matches(|c: char| !c.is_alphabetic()).starts_with('ı') { -1 } else { own }
+        })
+        .sum()
 }
 
 /// Whether a language (its tag) is written in Latin letters: Windows has text recognition for these others.
@@ -90,7 +96,7 @@ pub(super) fn latin_language(tag: &str) -> bool {
 /// The best of the readings, which come in the order of the user's languages, each with whether its language is a Latin one. Two as
 /// good as each other: the one with more letters outside plain Latin, else the earlier one.
 pub(super) fn best(readings: Vec<(Text, bool)>) -> Option<Text> {
-    let mut best: Option<(f32, usize, Text)> = None;
+    let mut best: Option<(f32, isize, Text)> = None;
     for (t, latin) in readings {
         // (only Latin letters: the engine of a Latin language reads them with fewer mistakes than the Arabic one does beside its own, which also puts
         // the dots and dashes on the wrong side of the words)
@@ -411,6 +417,16 @@ mod tests {
         let (plain, own) = (text(&["Dosya", "yonetici", "degisti"]), text(&["Dosya", "yönetici", "değişti"]));
         assert_eq!(best(vec![(plain.clone(), true), (own.clone(), true)]).unwrap(), own);
         assert_eq!(best(vec![(own.clone(), true), (plain, true)]).unwrap(), own);
+    }
+
+    #[test]
+    fn an_english_i_is_not_taken_for_a_turkish_letter() {
+        let (en, tr) = (text(&["Invoice", "sum"]), text(&["ınvoice", "sum"]));
+        assert_eq!(best(vec![(en.clone(), true), (tr.clone(), true)]).unwrap(), en);
+        assert_eq!(best(vec![(tr, true), (en.clone(), true)]).unwrap(), en);
+        // a Turkish word that begins with it has another one, or a letter of its own
+        let (plain, own) = (text(&["isi", "isik"]), text(&["ısı", "ışık"]));
+        assert_eq!(best(vec![(plain, true), (own.clone(), true)]).unwrap(), own);
     }
 
     #[test]
