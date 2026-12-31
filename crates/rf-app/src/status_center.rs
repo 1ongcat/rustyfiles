@@ -827,6 +827,9 @@ fn start_tracked(
                 }
             };
             asking.store(false, Ordering::Relaxed);
+            if again {
+                rf_win::preview_host::keep_off(items);
+            }
             again
         })
     }));
