@@ -271,9 +271,11 @@ pub fn layout(s: &Shown) -> Layout {
     let (before, covered, mut after) = if upwards { (Vec::new(), all, tail) } else { (all, tail, Vec::new()) };
     after.push(Section::Bottom);
     let room = covered.iter().map(section_height).sum::<f32>() + GAP * covered.len().saturating_sub(1) as f32;
-    // (two-line rows make a short list taller, up to what the most rows shown without scrolling take)
-    let wants = detail_height(rows.min(DETAIL_USABLE_ROWS)) + s.tall_rows as f32 * (DETAIL_TWO_LINE_ROW_H - DETAIL_ROW_H);
-    let area = Area { kind, height: room.max(wants.min(detail_height(DETAIL_USABLE_ROWS))), covered, room, upwards };
+    // (two-line rows make the card taller. It was no taller than five rows of ONE line, so four devices, two of them connected, pushed
+    // the link to Windows' Bluetooth page under the card's edge)
+    let usable = rows.min(DETAIL_USABLE_ROWS);
+    let wants = detail_height(usable) + s.tall_rows.min(usable) as f32 * (DETAIL_TWO_LINE_ROW_H - DETAIL_ROW_H);
+    let area = Area { kind, height: room.max(wants), covered, room, upwards };
     Layout { before, area: Some(area), after }
 }
 
@@ -1510,11 +1512,16 @@ mod tests {
     /// a machine has and has not, a detail has a place, a folded detail is the panel without one, and an open one never makes the
     /// panel shorter.
     #[test]
-    fn two_line_rows_make_a_short_list_taller_and_a_long_one_scrolls() {
+    fn two_line_rows_make_the_card_taller_and_a_long_list_scrolls() {
         let list = |rows, tall_rows| Shown { tiles: 2, detail: Some((Detail::Bluetooth, rows)), tall_rows, ..Default::default() };
         let tall = |s: &Shown| layout(s).area.unwrap().height;
         assert_eq!(tall(&list(3, 1)), detail_height(3) + DETAIL_TWO_LINE_ROW_H - DETAIL_ROW_H);
-        assert_eq!(tall(&list(6, 2)), detail_height(DETAIL_USABLE_ROWS));
+        let more = |rows: usize| rows as f32 * (DETAIL_TWO_LINE_ROW_H - DETAIL_ROW_H);
+        // four devices, two of them connected, and the link under them: all five rows are seen
+        assert_eq!(tall(&list(5, 2)), detail_height(5) + more(2));
+        // a longer list is as tall as five rows, however many are connected
+        assert_eq!(tall(&list(6, 2)), detail_height(DETAIL_USABLE_ROWS) + more(2));
+        assert_eq!(tall(&list(12, 9)), detail_height(DETAIL_USABLE_ROWS) + more(DETAIL_USABLE_ROWS));
     }
 
     #[test]
