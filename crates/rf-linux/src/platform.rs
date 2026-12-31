@@ -1840,6 +1840,23 @@ pub mod fileactions {
         out
     }
 
+    /// Xfce keeps a picture for every screen and workspace, under a name with the screen's own ("monitoreDP-1"): the command for each of
+    /// those that `listing` (`xfconf-query -l`) has. The one name it was sent to is of old versions, and nothing changed (#8679). With
+    /// none in the listing the command stays as it is. Pure.
+    fn for_every_xfce_screen(command: &WallpaperCommand, listing: &str) -> Vec<WallpaperCommand> {
+        let found: Vec<WallpaperCommand> = listing
+            .lines()
+            .map(str::trim)
+            .filter(|name| name.starts_with("/backdrop/") && name.ends_with("/last-image"))
+            .map(|name| WallpaperCommand {
+                program: command.program.clone(),
+                // (the name stands after "-p")
+                args: command.args.iter().enumerate().map(|(i, a)| if i > 0 && command.args[i - 1] == "-p" { name.to_string() } else { a.clone() }).collect(),
+            })
+            .collect();
+        if found.is_empty() { vec![command.clone()] } else { found }
+    }
+
     /// Puts `path` on the background with the first tool that works ([`wallpaper_commands`]). The picture must be a file of its
     /// own: a picture inside an archive is extracted by the app before this is called.
     pub fn set_wallpaper(path: &Path) -> anyhow::Result<()> {
@@ -1851,7 +1868,13 @@ pub mod fileactions {
             std::env::var("XDG_SESSION_DESKTOP").ok().as_deref(),
             std::env::var("DESKTOP_SESSION").ok().as_deref(),
         );
-        let commands = wallpaper_commands(path, &desktops, &crate::on_path);
+        let mut commands = wallpaper_commands(path, &desktops, &crate::on_path);
+        if let [c] = &commands[..]
+            && c.program == "xfconf-query"
+            && let Ok(out) = std::process::Command::new(&c.program).args(["-c", "xfce4-desktop", "-l"]).output()
+        {
+            commands = for_every_xfce_screen(c, &String::from_utf8_lossy(&out.stdout));
+        }
         if commands.is_empty() {
             anyhow::bail!(
                 "no program here sets the wallpaper (desktop: {})",
@@ -2009,6 +2032,21 @@ pub mod fileactions {
             assert_eq!(argv(&own[0])[..3], ["output", "*", "bg"]);
             let fallback = wallpaper_commands(p, &["sway".into()], &tools(&["feh"]));
             assert_eq!(fallback[0].program, "feh");
+        }
+
+        #[test]
+        fn xfce_gets_the_picture_on_every_screen_and_workspace() {
+            // (a picture can lie in a folder that is called like the setting)
+            let picture = Path::new("/backdrop/sea.png");
+            let cmds = wallpaper_commands(picture, &["xfce".into()], &tools(&["xfconf-query", "feh"]));
+            let [one] = &cmds[..] else { panic!("{cmds:?}") };
+            let listing = "/backdrop/screen0/monitoreDP-1/workspace0/color-style\n/backdrop/screen0/monitoreDP-1/workspace0/last-image\n\
+                /backdrop/screen0/monitorHDMI-1/workspace0/last-image\n/desktop-icons/style\n";
+            let all = for_every_xfce_screen(one, listing);
+            let names: Vec<&str> = all.iter().map(|c| argv(c)[3]).collect();
+            assert_eq!(names, ["/backdrop/screen0/monitoreDP-1/workspace0/last-image", "/backdrop/screen0/monitorHDMI-1/workspace0/last-image"]);
+            assert!(all.iter().all(|c| c.program == "xfconf-query" && argv(c)[4..] == ["-s", "/backdrop/sea.png"]), "{all:?}");
+            assert_eq!(for_every_xfce_screen(one, "/desktop-icons/style\n"), cmds, "nothing listed: as before");
         }
 
         #[test]
