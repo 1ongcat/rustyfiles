@@ -407,6 +407,67 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
             add(c)
         }
 
+        if folder {
+            let isVol = (try? u.resourceValues(forKeys: [.isVolumeKey]).isVolume) ?? false
+            if isVol {
+                let nvmeList = sampleNvmeHealth()
+                let topo = sampleApfsTopologySummary()
+                if !nvmeList.isEmpty || topo != nil {
+                    section(String(localized: "Storage Health"))
+                    var rows: [(String, NSView)] = []
+                    for d in nvmeList.prefix(2) {
+                        var parts: [String] = []
+                        if let t = d.temperatureCelsius { parts.append(String(format: "%.0f°C", t)) }
+                        parts.append("\(d.percentageUsed)% used")
+                        parts.append(String(format: "%.1f TBW", d.tbw))
+                        if d.powerOnHours > 0 { parts.append("\(d.powerOnHours)h") }
+                        rows.append((d.model, value(parts.joined(separator: " · "))))
+                    }
+                    if let topo {
+                        let summary = "\(topo.containerCount) containers · \(topo.volumeCount) volumes (\(topo.encryptedVolumes) encrypted)"
+                        rows.append((String(localized: "APFS"), value(summary)))
+                    }
+                    card(rows)
+                }
+            } else if let vol = probeVolume(path: u.path), vol.supportsClone {
+                section(String(localized: "APFS"))
+                let status = value(String(localized: "Convert identical files into space-saving APFS CoW clones."))
+                var dedupBtn: NSButton?
+                let btn = button(String(localized: "Deduplicate Clones…")) {
+                    dedupBtn?.isEnabled = false
+                    status.stringValue = String(localized: "Scanning for identical files…")
+                    let path = u.path
+                    DispatchQueue.global(qos: .utility).async {
+                        let res = Result { try deduplicateApfsClones(root: path, minBytes: 4096) }
+                        DispatchQueue.main.async {
+                            MainActor.assumeIsolated {
+                                dedupBtn?.isEnabled = true
+                                switch res {
+                                case .success(let r):
+                                    if r.clonedFiles > 0 {
+                                        status.stringValue = "Cloned \(r.clonedFiles) files, saved \(formatSize(bytes: r.bytesSaved)) (\(r.alreadySharedClones) already shared)."
+                                    } else {
+                                        status.stringValue = "Scanned \(r.scannedFiles) files: no new duplicates (\(r.alreadySharedClones) already shared)."
+                                    }
+                                case .failure(let e):
+                                    status.stringValue = e.localizedDescription
+                                }
+                            }
+                        }
+                    }
+                }
+                btn.controlSize = .small
+                dedupBtn = btn
+                let col = NSStackView(views: [status, btn])
+                col.orientation = .vertical
+                col.alignment = .leading
+                col.spacing = 6
+                let c = PropertiesCard()
+                c.fill(col)
+                add(c)
+            }
+        }
+
         if Self.quarantined(u) {
             section(String(localized: "Security"))
             let note = value(String(localized: "This item came from another computer or the internet. macOS checks it with Gatekeeper and asks before opening it."))

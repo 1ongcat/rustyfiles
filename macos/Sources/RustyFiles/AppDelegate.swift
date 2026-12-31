@@ -414,6 +414,7 @@ private final class XnuPressureListener: MemoryPressureListener, @unchecked Send
         } else {
             _ = PreviewPane.blobCache.demoteCold()
         }
+        MediaPreviewEngine.handleMemoryPressure(level: level)
     }
 }
 

@@ -3184,6 +3184,9 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         tile.onStripedLine = { [weak self, weak item] in item.map { self?.onStripedLine($0) ?? false } ?? false }
         let thumbKey = ThumbnailCache.key(path, size: entry.size, modifiedMs: entry.modifiedMs)
         item.thumbKey = thumbKey
+        tile.resetVideoScrub()
+        tile.videoPath = tile.isVideo && archive == nil ? path : nil
+        tile.videoThumbKey = tile.isVideo && archive == nil ? thumbKey : nil
         let isLink = entry.link
         if AppSettings.showThumbnails, let thumb = ThumbnailCache.shared.cached(thumbKey) {
             tile.picture.image = isLink ? display.withLinkBadge(thumb) : thumb

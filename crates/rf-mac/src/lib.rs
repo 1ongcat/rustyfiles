@@ -33,15 +33,19 @@ pub use yazi_xnu::{
     VnodeDirListener, VnodeDirWatcher, WorkerOutput, dds_publish, set_thread_lane_qos,
 };
 pub use xnu_ops::{
-    ApfsFileInfo, AppleCompression, FsEventWatcher, FsWatchListener, MemoryPressureListener,
-    PressureGuard, PurgeableByteCache, RemoveHandle, TextFileStats, VolumeInfo,
-    VolumeWatchListener, VolumeWatcher, atomic_rename_excl, atomic_swap, barrier_fsync_file,
-    clone_file_at_beneath, clone_item, compress_bytes_native, compress_file_native,
-    decompress_bytes_native, decompress_file_native, enable_nocache_write_blksize,
-    fast_crc32c_file, get_xattr_utf8, inspect_apfs_file, inspect_text_file_neon,
-    keychain_read_secret, preallocate_file_contiguous, probe_volume, relieve_memory_pressure,
-    remove_path_secure_zero, remove_path_slim, remove_xattr_named, safe_write_file_beneath,
-    set_xattr_utf8, transfer_file_extents,
+    ApfsDedupReport, ApfsDirStats, ApfsFileInfo, ApfsTopologySummary, AppleCompression,
+    FsEventWatcher, FsWatchListener, MemoryPressureListener, NvmeHealthInfo, OcrSearchHit,
+    PeerNetworkPath, PressureGuard, PurgeableByteCache, RemoveHandle, TextFileStats, VolumeInfo,
+    VolumeThumbnailBudget, VolumeWatchListener, VolumeWatcher, apfs_fast_dir_stats,
+    atomic_rename_excl, atomic_swap, barrier_fsync_file, clone_file_at_beneath, clone_item,
+    compress_bytes_native, compress_file_native, decompress_bytes_native, decompress_file_native,
+    deduplicate_apfs_clones, enable_nocache_write_blksize, evaluate_peer_network_path,
+    fast_crc32c_file, files_share_apfs_extents, get_xattr_utf8, inspect_apfs_file,
+    inspect_text_file_neon, keychain_read_secret, ocr_index_search, ocr_index_upsert,
+    preallocate_file_contiguous, probe_volume, relieve_memory_pressure, remove_path_secure_zero,
+    remove_path_slim, remove_xattr_named, safe_write_file_beneath, sample_apfs_topology_summary,
+    sample_nvme_health, sendfile_to_peer_tcp, set_xattr_utf8, transfer_file_extents,
+    volume_thumbnail_budget,
 };
 pub use ferry::{
     Ferry, FerryConfig, FerryError, FerryEstimate, FerryLink, FerryListener, FerryOffer, FerryPeer, FerryResult, FerrySpeed, FerryStatus,
@@ -578,6 +582,14 @@ pub fn folder_size_with(path: String, on_disk: bool) -> u64 {
     // which drive it is on, first: the limits below are per drive, so a walk stuck on one (a share
     // that stopped answering) never holds up the sizes of another (issue 963)
     let root = Path::new(&path);
+    // O(1) APFS dir-stats fast path when logical size is requested and the directory
+    // has APFS dir-stats maintained (`fast_only = true` avoids any kernel tree walk).
+    if !on_disk
+        && let Ok(st) = aapl_io::storage::apfs_fsctl::dir_stats(root, true)
+        && st.total_size_bytes > 0
+    {
+        return st.total_size_bytes;
+    }
     let Ok(m) = fs::metadata(root) else { return 0 };
     let dev = m.dev();
     let profile = xnu_ops::volume_io_profile(root);

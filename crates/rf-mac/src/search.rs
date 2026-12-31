@@ -142,6 +142,12 @@ impl SearchJob {
                     let walk_done = Arc::new(AtomicBool::new(false));
                     std::thread::scope(|scope| {
                         if let Some(terms) = content_terms.as_deref() {
+                            // Fold local Vision OCR FTS5 hits (screenshots & photos) into results.
+                            let ocr_query = terms.join(" ");
+                            let ocr_hits = crate::xnu_ops::ocr_search_paths_under(root_path, &ocr_query, 200);
+                            if !ocr_hits.is_empty() {
+                                sink.push_batch(ocr_hits);
+                            }
                             let sink_md = sink.clone();
                             let q_md = q.clone();
                             let cancelled_md = cancelled.clone();

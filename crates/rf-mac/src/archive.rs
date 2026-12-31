@@ -67,11 +67,16 @@ fn is_apple_archive(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("aar"))
 }
 
+/// Whether `path` is a native Apple Encrypted Archive (`.aea`).
+fn is_apple_encrypted_archive(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("aea"))
+}
+
 /// Whether rustyfiles can open `path` as a folder (by its name).
 #[uniffi::export]
 pub fn is_archive(path: String) -> bool {
     let p = Path::new(&path);
-    is_apple_archive(p) || rf_archive::is_supported(p)
+    is_apple_archive(p) || is_apple_encrypted_archive(p) || rf_archive::is_supported(p)
 }
 
 /// A listed archive.
@@ -98,9 +103,27 @@ impl Archive {
         let opts = rf_archive::Options { password: password.map(Into::into), ..Default::default() };
         let mut tree: BTreeMap<String, BTreeMap<String, Entry>> = BTreeMap::new();
         tree.entry(String::new()).or_default();
-        if is_apple_archive(&p) {
-            let entries = aapl_io::storage::apple_archive::list_archive(&p, None)
-                .map_err(|e| ArchiveError::Failed { message: e.to_string() })?;
+        if is_apple_archive(&p) || is_apple_encrypted_archive(&p) {
+            let entries = if is_apple_encrypted_archive(&p) {
+                let Some(pw) = opts.password.as_ref().map(|pw| pw.as_str().to_string()) else {
+                    return Err(ArchiveError::PasswordNeeded);
+                };
+                let dec = aapl_io::storage::apple_archive::AeaDecryptOptions {
+                    password: Some(pw),
+                    ..Default::default()
+                };
+                aapl_io::storage::apple_archive::aea_list_archive(&p, &dec, None).map_err(|e| {
+                    let msg = e.to_string();
+                    if msg.contains("AEADecryption") || msg.contains("password") || msg.contains("key") {
+                        ArchiveError::PasswordNeeded
+                    } else {
+                        ArchiveError::Failed { message: msg }
+                    }
+                })?
+            } else {
+                aapl_io::storage::apple_archive::list_archive(&p, None)
+                    .map_err(|e| ArchiveError::Failed { message: e.to_string() })?
+            };
             for e in &entries {
                 let full = norm(&e.path);
                 if full.is_empty() {
@@ -128,7 +151,7 @@ impl Archive {
                 }
             }
             let tree = tree.into_iter().map(|(k, v)| (k, v.into_values().collect())).collect();
-            return Ok(Arc::new(Archive { path: p, password: None, tree }));
+            return Ok(Arc::new(Archive { path: p, password: opts.password, tree }));
         }
         let entries = rf_archive::list_with(&p, &opts).map_err(ArchiveError::from_anyhow)?;
         for e in &entries {
@@ -247,9 +270,43 @@ impl Archive {
     fn extract_into(
         &self, inner_paths: Vec<String>, dest: String, max_bytes: Option<u64>, progress: &mut dyn FnMut(rf_archive::Progress), stopped: &dyn Fn() -> bool,
     ) -> Result<u64, ArchiveError> {
-        if is_apple_archive(&self.path) {
+        if is_apple_archive(&self.path) || is_apple_encrypted_archive(&self.path) {
             let dest_path = Path::new(&dest);
             std::fs::create_dir_all(dest_path).map_err(|e| ArchiveError::Failed { message: e.to_string() })?;
+            if is_apple_encrypted_archive(&self.path) {
+                let Some(pw) = self.password.as_ref().map(|pw| pw.as_str().to_string()) else {
+                    return Err(ArchiveError::PasswordNeeded);
+                };
+                let dec = aapl_io::storage::apple_archive::AeaDecryptOptions {
+                    password: Some(pw),
+                    ..Default::default()
+                };
+                if inner_paths.is_empty() {
+                    let n = aapl_io::storage::apple_archive::aea_decrypt_directory(&self.path, dest_path, &dec, None)
+                        .map_err(|e| ArchiveError::Failed { message: e.to_string() })?;
+                    return Ok(n as u64);
+                }
+                let mut extracted = 0u64;
+                for raw in &inner_paths {
+                    let rel = norm(raw);
+                    if rel.is_empty() {
+                        continue;
+                    }
+                    if let Ok(bytes) = aapl_io::storage::apple_archive::aea_extract_entry_bytes(&self.path, &rel, &dec, None) {
+                        let out = dest_path.join(&rel);
+                        if let Some(parent) = out.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        if std::fs::write(&out, &bytes).is_ok() {
+                            extracted += 1;
+                        }
+                    }
+                }
+                if extracted == 0 {
+                    return Err(ArchiveError::Failed { message: rf_archive::tr::tr("Öğe bulunamadı").into() });
+                }
+                return Ok(extracted);
+            }
             if inner_paths.is_empty() {
                 let report = aapl_io::storage::apple_archive::extract_archive(
                     &self.path,
@@ -495,6 +552,8 @@ pub enum ArchiveFormat {
     Tar,
     /// Native macOS Apple Archive (`.aar`, LZFSE hardware-accelerated via `libAppleArchive`).
     AppleArchive,
+    /// Native macOS Apple Encrypted Archive (`.aea`, hardware AES-CTR + HMAC + LZFSE).
+    AppleEncryptedArchive,
 }
 
 impl ArchiveFormat {
@@ -505,7 +564,7 @@ impl ArchiveFormat {
             ArchiveFormat::TarZst => Some(rf_archive::Format::TarZst),
             ArchiveFormat::TarGz => Some(rf_archive::Format::TarGz),
             ArchiveFormat::Tar => Some(rf_archive::Format::Tar),
-            ArchiveFormat::Rar | ArchiveFormat::AppleArchive => None,
+            ArchiveFormat::Rar | ArchiveFormat::AppleArchive | ArchiveFormat::AppleEncryptedArchive => None,
         }
     }
 }
@@ -515,15 +574,17 @@ impl ArchiveFormat {
 pub fn archive_extension(format: ArchiveFormat) -> String {
     match format {
         ArchiveFormat::AppleArchive => "aar".to_string(),
+        ArchiveFormat::AppleEncryptedArchive => "aea".to_string(),
         other => other.core().map_or("rar", |f| f.extension()).to_string(),
     }
 }
 
-/// Whether the format can carry a password (zip and 7z with AES-256, RAR).
+/// Whether the format can carry a password (zip and 7z with AES-256, RAR, AEA).
 #[uniffi::export]
 pub fn archive_encrypts(format: ArchiveFormat) -> bool {
     match format {
         ArchiveFormat::AppleArchive => false,
+        ArchiveFormat::AppleEncryptedArchive => true,
         other => other.core().is_none_or(|f| f.encrypts()),
     }
 }
@@ -542,6 +603,32 @@ fn compress_apple_archive(sources: &[PathBuf], dest: &Path) -> Result<String, Ar
     let report = aapl_io::storage::apple_archive::pack_directory(&sources[0], dest, &opts)
         .map_err(|message| ArchiveError::Failed { message })?;
     Ok(report.archive_path)
+}
+
+/// Packs and encrypts a single source directory into a native `.aea` Apple Encrypted Archive
+/// (`AeaProfile::Scrypt`, hardware AES-CTR + HMAC-SHA256 + LZFSE).
+fn compress_apple_encrypted_archive(
+    sources: &[PathBuf],
+    dest: &Path,
+    password: Option<String>,
+) -> Result<String, ArchiveError> {
+    if sources.len() != 1 || !sources[0].is_dir() {
+        return Err(ArchiveError::Failed {
+            message: "Apple Encrypted Archive (.aea) currently packs a single source folder".into(),
+        });
+    }
+    let Some(pw) = password.filter(|p| !p.is_empty()) else {
+        return Err(ArchiveError::PasswordNeeded);
+    };
+    let opts = aapl_io::storage::apple_archive::AeaEncryptOptions {
+        profile: aapl_io::storage::apple_archive::AeaProfile::Scrypt,
+        algorithm: aapl_io::storage::apple_archive::ArchiveCompression::Lzfse,
+        password: Some(pw),
+        ..Default::default()
+    };
+    aapl_io::storage::apple_archive::aea_encrypt_directory(&sources[0], dest, &opts, None)
+        .map_err(|e| ArchiveError::Failed { message: e.to_string() })?;
+    Ok(dest.display().to_string())
 }
 
 /// "Create archive…" (ctx_menu.rs `create_archive_dialog`): any format at `level` 0-9, with a
@@ -571,6 +658,9 @@ pub fn compress_archive(
     if format == ArchiveFormat::AppleArchive {
         return compress_apple_archive(&sources, dest);
     }
+    if format == ArchiveFormat::AppleEncryptedArchive {
+        return compress_apple_encrypted_archive(&sources, dest, password);
+    }
     let result = match format.core() {
         Some(f) => {
             let opts = rf_archive::CompressOptions { password, dict_size, volume_size };
@@ -592,6 +682,9 @@ pub fn compress(sources: Vec<String>, dest: String, format: ArchiveFormat) -> Re
     let level = 5;
     if format == ArchiveFormat::AppleArchive {
         return compress_apple_archive(&sources, dest).map(|_| ());
+    }
+    if format == ArchiveFormat::AppleEncryptedArchive {
+        return Err(ArchiveError::PasswordNeeded);
     }
     let result = match format.core() {
         Some(f) => rf_archive::compress(&sources, dest, f, level, &mut |_| {}, &|| false),
@@ -684,6 +777,25 @@ mod create_tests {
         let aar_out = d.join("aar_out");
         assert!(aar.extract_all(aar_out.display().to_string()).unwrap() >= 1);
         assert_eq!(std::fs::read(aar_out.join("a.txt")).unwrap(), b"hello");
+        // Native Apple Encrypted Archive (.aea) roundtrip (password required)
+        let aea_path = d.join("secret.aea");
+        let aea_made = compress_archive(
+            vec![d.join("src").display().to_string()],
+            aea_path.display().to_string(),
+            ArchiveFormat::AppleEncryptedArchive,
+            5,
+            Some("correct-horse-battery-staple".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(is_archive(aea_made.clone()));
+        assert!(matches!(Archive::open(aea_made.clone(), None), Err(ArchiveError::PasswordNeeded)));
+        let aea = Archive::open(aea_made, Some("correct-horse-battery-staple".into())).unwrap();
+        let aea_out = d.join("aea_out");
+        assert!(aea.extract_all(aea_out.display().to_string()).unwrap() >= 1);
+        assert_eq!(std::fs::read(aea_out.join("a.txt")).unwrap(), b"hello");
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

@@ -267,6 +267,32 @@ impl VolumeIoProfile {
         matches!(self, Self::SolidState)
     }
 
+    /// Adaptive thumbnail decode concurrency & scrubbing policy for Swift UI.
+    pub(crate) fn thumbnail_budget(self) -> VolumeThumbnailBudget {
+        match self {
+            Self::SolidState => VolumeThumbnailBudget {
+                max_concurrent_decodes: 8,
+                prefer_embedded_only: false,
+                allow_video_scrub: true,
+            },
+            Self::Network => VolumeThumbnailBudget {
+                max_concurrent_decodes: 2,
+                prefer_embedded_only: true,
+                allow_video_scrub: false,
+            },
+            Self::RemovableSlow => VolumeThumbnailBudget {
+                max_concurrent_decodes: 2,
+                prefer_embedded_only: true,
+                allow_video_scrub: false,
+            },
+            Self::Rotational => VolumeThumbnailBudget {
+                max_concurrent_decodes: 1,
+                prefer_embedded_only: true,
+                allow_video_scrub: false,
+            },
+        }
+    }
+
     /// Pure classification helper from `statfs` locality and IOKit properties.
     pub(crate) fn classify(
         is_local: bool,
@@ -513,6 +539,19 @@ fn iokit_probe_disk_characteristics(bsd_name: &str) -> (Option<String>, Option<S
     let interconnect =
         search_dict_string(service.0, "Protocol Characteristics", "Physical Interconnect");
     (medium, interconnect)
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct VolumeThumbnailBudget {
+    pub max_concurrent_decodes: u32,
+    pub prefer_embedded_only: bool,
+    pub allow_video_scrub: bool,
+}
+
+/// Returns the cached adaptive thumbnail decode & video-scrubbing budget for `path`.
+#[uniffi::export]
+pub fn volume_thumbnail_budget(path: String) -> VolumeThumbnailBudget {
+    volume_io_profile(Path::new(&path)).thumbnail_budget()
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -1047,6 +1086,403 @@ pub fn inspect_text_file_neon(path: String, max_bytes: u64) -> Result<TextFileSt
     })
 }
 
+// ---------------------------------------------------------------------------
+// Wave 5-1: APFS O(1) dir_stats + IOKit NVMe SMART & APFS Topology
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ApfsDirStats {
+    pub total_size_bytes: u64,
+    pub descendants: u64,
+}
+
+/// Queries O(1) APFS directory statistics via `APFSIOC_GET_DIR_STATS_EXT` (`fast_only = true`).
+/// Returns `None` if the directory does not have APFS dir-stats maintained.
+#[uniffi::export]
+pub fn apfs_fast_dir_stats(path: String) -> Option<ApfsDirStats> {
+    let st = aapl_io::storage::apfs_fsctl::dir_stats(Path::new(&path), true).ok()?;
+    Some(ApfsDirStats {
+        total_size_bytes: st.total_size_bytes,
+        descendants: st.descendants,
+    })
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct NvmeHealthInfo {
+    pub model: String,
+    pub interconnect: String,
+    pub is_internal: bool,
+    pub temperature_celsius: Option<f64>,
+    pub available_spare_pct: u8,
+    pub percentage_used: u8,
+    pub tbw: f64,
+    pub power_on_hours: u64,
+    pub media_errors: u64,
+}
+
+/// Samples NVMe SMART health across all attached NVMe SSDs via pure IOKit (no root required).
+#[uniffi::export]
+pub fn sample_nvme_health() -> Vec<NvmeHealthInfo> {
+    aapl_io::storage::nvme_smart::sample_nvme_smart()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|h| NvmeHealthInfo {
+            model: h.model.unwrap_or_else(|| "NVMe SSD".to_string()),
+            interconnect: h.interconnect.unwrap_or_default(),
+            is_internal: h.is_internal,
+            temperature_celsius: h.temperature_celsius,
+            available_spare_pct: h.available_spare_pct,
+            percentage_used: h.percentage_used,
+            tbw: h.tbw,
+            power_on_hours: h.power_on_hours.min(u64::MAX as u128) as u64,
+            media_errors: h.media_errors.min(u64::MAX as u128) as u64,
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ApfsTopologySummary {
+    pub container_count: u32,
+    pub volume_count: u32,
+    pub encrypted_volumes: u32,
+    pub filevault_volumes: u32,
+    pub total_bytes_read: u64,
+    pub total_bytes_written: u64,
+}
+
+/// Samples AppleAPFSContainer + AppleAPFSVolume topology telemetry via pure IOKit.
+#[uniffi::export]
+pub fn sample_apfs_topology_summary() -> Option<ApfsTopologySummary> {
+    let snap = aapl_io::storage::nvme_smart::sample_apfs_topology().ok()?;
+    let encrypted_volumes =
+        snap.volumes.iter().filter(|v| v.encrypted == Some(true)).count() as u32;
+    let filevault_volumes =
+        snap.volumes.iter().filter(|v| v.filevault == Some(true)).count() as u32;
+    let total_bytes_read =
+        snap.containers.iter().filter_map(|c| c.bytes_read).fold(0u64, u64::saturating_add);
+    let total_bytes_written =
+        snap.containers.iter().filter_map(|c| c.bytes_written).fold(0u64, u64::saturating_add);
+    Some(ApfsTopologySummary {
+        container_count: snap.containers.len() as u32,
+        volume_count: snap.volumes.len() as u32,
+        encrypted_volumes,
+        filevault_volumes,
+        total_bytes_read,
+        total_bytes_written,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Wave 5-2: APFS CoW Clone Deduplication (shares_physical_extent + CRC32C + clonefile)
+// ---------------------------------------------------------------------------
+
+/// Returns `true` if `path_a` and `path_b` already share physical APFS extents
+/// (i.e. are CoW clones that occupy no extra disk blocks).
+#[uniffi::export]
+pub fn files_share_apfs_extents(path_a: String, path_b: String) -> bool {
+    let Ok(fa) = std::fs::File::open(&path_a) else { return false };
+    let Ok(fb) = std::fs::File::open(&path_b) else { return false };
+    aapl_io::storage::apfs_ext::shares_physical_extent(&fa, &fb).unwrap_or(false)
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ApfsDedupReport {
+    pub scanned_files: u64,
+    pub duplicate_groups: u64,
+    pub cloned_files: u64,
+    pub already_shared_clones: u64,
+    pub bytes_saved: u64,
+}
+
+/// Scans `root` on a single APFS volume for identical regular files `>= min_bytes`
+/// and atomically converts non-shared duplicates into CoW clones via `clonefile(2)`
+/// + `renamex_np(RENAME_SWAP)` so all file paths remain intact while freeing disk blocks.
+#[uniffi::export]
+pub fn deduplicate_apfs_clones(root: String, min_bytes: u64) -> Result<ApfsDedupReport, FsError> {
+    use std::collections::HashMap;
+    use std::io::Read;
+    use std::os::macos::fs::MetadataExt as _;
+
+    const SF_DATALESS: u32 = 0x4000_0000;
+    let root_path = Path::new(&root);
+    let root_meta = std::fs::metadata(root_path).map_err(|e| FsError::from_io(root_path, e))?;
+    let dev = root_meta.dev();
+    let min_len = min_bytes.max(4096);
+
+    let mut by_size: HashMap<u64, Vec<std::path::PathBuf>> = HashMap::new();
+    let mut stack = vec![root_path.to_path_buf()];
+    let mut scanned_files = 0u64;
+
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
+            if m.dev() != dev || (m.st_flags() & SF_DATALESS) != 0 {
+                continue;
+            }
+            if m.is_dir() {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str())
+                    && !name.starts_with('.')
+                {
+                    stack.push(p);
+                }
+            } else if m.is_file() {
+                scanned_files += 1;
+                if m.len() >= min_len {
+                    by_size.entry(m.len()).or_default().push(p);
+                }
+            }
+        }
+    }
+
+    let bytes_equal = |a: &Path, b: &Path| -> bool {
+        let (Ok(mut fa), Ok(mut fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
+            return false;
+        };
+        let mut ba = [0u8; 64 * 1024];
+        let mut bb = [0u8; 64 * 1024];
+        loop {
+            let Ok(na) = fa.read(&mut ba) else { return false };
+            let Ok(nb) = fb.read(&mut bb) else { return false };
+            if na != nb {
+                return false;
+            }
+            if na == 0 {
+                return true;
+            }
+            if ba[..na] != bb[..nb] {
+                return false;
+            }
+        }
+    };
+
+    let mut duplicate_groups = 0u64;
+    let mut cloned_files = 0u64;
+    let mut already_shared_clones = 0u64;
+    let mut bytes_saved = 0u64;
+
+    for (size, paths) in by_size {
+        if paths.len() < 2 {
+            continue;
+        }
+        let mut by_crc: HashMap<u32, Vec<std::path::PathBuf>> = HashMap::new();
+        for p in paths {
+            if let Ok(crc) = fast_crc32c_file(p.display().to_string()) {
+                by_crc.entry(crc).or_default().push(p);
+            }
+        }
+        for group in by_crc.into_values() {
+            if group.len() < 2 {
+                continue;
+            }
+            let canonical = &group[0];
+            let mut group_had_dup = false;
+            for dup in &group[1..] {
+                let (Ok(fa), Ok(fb)) = (std::fs::File::open(canonical), std::fs::File::open(dup))
+                else {
+                    continue;
+                };
+                if aapl_io::storage::apfs_ext::shares_physical_extent(&fa, &fb).unwrap_or(false) {
+                    already_shared_clones += 1;
+                    group_had_dup = true;
+                    continue;
+                }
+                drop(fa);
+                drop(fb);
+                if !bytes_equal(canonical, dup) {
+                    continue;
+                }
+                group_had_dup = true;
+                let Some(parent) = dup.parent() else { continue };
+                let tmp = parent.join(format!(
+                    ".rf-dedup-{}-{}.tmp",
+                    std::process::id(),
+                    cloned_files
+                ));
+                let _ = std::fs::remove_file(&tmp);
+                if aapl_io::storage::apfs::clone_file(canonical, &tmp).is_ok() {
+                    if aapl_io::storage::file_ops::atomic_swap(&tmp, dup).is_ok() {
+                        let _ = std::fs::remove_file(&tmp);
+                        cloned_files += 1;
+                        bytes_saved = bytes_saved.saturating_add(size);
+                    } else {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                }
+            }
+            if group_had_dup {
+                duplicate_groups += 1;
+            }
+        }
+    }
+
+    Ok(ApfsDedupReport {
+        scanned_files,
+        duplicate_groups,
+        cloned_files,
+        already_shared_clones,
+        bytes_saved,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Wave 5-4: Ferry Zero-Copy sendfile(2) + Network.framework nw_path_eval
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct PeerNetworkPath {
+    pub is_satisfied: bool,
+    pub is_local: bool,
+    pub is_direct: bool,
+    pub uses_wired: bool,
+    pub uses_wifi: bool,
+    pub uses_loopback: bool,
+    pub mtu: i32,
+    pub recommended_mss: u32,
+    pub interface_label: String,
+}
+
+/// Evaluates the macOS `Network.framework` route to `(host, port)` without opening
+/// a socket, identifying wired/Thunderbolt vs Wi-Fi vs loopback and path MTU.
+#[uniffi::export]
+pub fn evaluate_peer_network_path(host: String, port: u16) -> Option<PeerNetworkPath> {
+    let snap = aapl_io::net::nw_path_eval::evaluate_endpoint_path(&host, port)?;
+    let interface_label = if snap.uses_loopback {
+        "Loopback".to_string()
+    } else if snap.uses_wired {
+        "Wired / Thunderbolt".to_string()
+    } else if snap.uses_wifi {
+        "Wi-Fi".to_string()
+    } else if snap.uses_cellular {
+        "Cellular".to_string()
+    } else {
+        "Other".to_string()
+    };
+    Some(PeerNetworkPath {
+        is_satisfied: snap.is_satisfied,
+        is_local: snap.is_local,
+        is_direct: snap.is_direct,
+        uses_wired: snap.uses_wired,
+        uses_wifi: snap.uses_wifi,
+        uses_loopback: snap.uses_loopback,
+        mtu: snap.mtu,
+        recommended_mss: snap.recommended_mss,
+        interface_label,
+    })
+}
+
+/// Streams up to `len` bytes (`0` = until EOF) of `file_path` starting at `offset`
+/// directly from XNU page cache to a TCP peer via zero-copy `sendfile(2)`.
+#[uniffi::export]
+pub fn sendfile_to_peer_tcp(
+    file_path: String,
+    host: String,
+    port: u16,
+    offset: u64,
+    len: u64,
+) -> Result<u64, FsError> {
+    use std::net::TcpStream;
+    use std::os::fd::AsRawFd;
+
+    let p = Path::new(&file_path);
+    let file = std::fs::File::open(p).map_err(|e| FsError::from_io(p, e))?;
+    let stream = TcpStream::connect((host.as_str(), port)).map_err(|e| FsError::from_io(p, e))?;
+    let _ = stream.set_nodelay(true);
+    aapl_io::net::sendfile::sendfile_zero_copy(file.as_raw_fd(), stream.as_raw_fd(), offset, len)
+        .map_err(|e| FsError::from_io(p, e))
+}
+
+// ---------------------------------------------------------------------------
+// Wave 5-5: Offline Vision OCR SQLite FTS5 Search Index
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct OcrSearchHit {
+    pub path: String,
+    pub title: String,
+    pub rank: f64,
+}
+
+fn ocr_fts_db_path() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let dir = std::path::PathBuf::from(home).join("Library/Caches/rustyfiles");
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir.join("ocr_fts5.sqlite"))
+}
+
+fn with_ocr_fts<R>(f: impl FnOnce(&mut aapl_io::storage::sqlite_fts::FtsIndex) -> R) -> Option<R> {
+    use std::sync::{Mutex, OnceLock};
+
+    static DB: OnceLock<Mutex<Option<aapl_io::storage::sqlite_fts::FtsIndex>>> = OnceLock::new();
+    let lock = DB.get_or_init(|| {
+        let idx = ocr_fts_db_path().and_then(|p| aapl_io::storage::sqlite_fts::open_fts_index(&p).ok());
+        Mutex::new(idx)
+    });
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_mut().map(f)
+}
+
+/// Upserts offline Vision OCR text for `path` into the local SQLite FTS5 index
+/// so screenshots and photos become searchable by their text content.
+#[uniffi::export]
+pub fn ocr_index_upsert(path: String, text: String) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let title = Path::new(&path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_string();
+    with_ocr_fts(|db| db.upsert(&path, &title, trimmed).is_ok()).unwrap_or(false)
+}
+
+/// Searches the local Vision OCR FTS5 index, optionally restricted to paths under `root_prefix`.
+#[uniffi::export]
+pub fn ocr_index_search(
+    query: String,
+    root_prefix: Option<String>,
+    limit: u32,
+) -> Vec<OcrSearchHit> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let lim = (limit as usize).clamp(1, 500);
+    let prefix = root_prefix.map(|r| {
+        if r.ends_with('/') {
+            r
+        } else {
+            format!("{r}/")
+        }
+    });
+    with_ocr_fts(|db| {
+        db.search(q, lim.saturating_mul(2))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|h| {
+                prefix
+                    .as_deref()
+                    .is_none_or(|p| h.doc_id.starts_with(p) || h.doc_id == p.trim_end_matches('/'))
+            })
+            .take(lim)
+            .map(|h| OcrSearchHit { path: h.doc_id, title: h.title, rank: h.rank })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// Internal helper used by `SearchJob` to fold OCR-indexed screenshot hits into content searches.
+pub(crate) fn ocr_search_paths_under(root: &Path, query: &str, limit: usize) -> Vec<String> {
+    ocr_index_search(query.to_string(), Some(root.display().to_string()), limit as u32)
+        .into_iter()
+        .filter(|h| Path::new(&h.path).exists())
+        .map(|h| h.path)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1250,6 +1686,9 @@ mod tests {
         assert_eq!(hdd.folder_size_threads(), 1);
         assert_eq!(hdd.folder_size_slots(), 1);
         assert!(!hdd.allow_prefetch());
+        assert_eq!(hdd.thumbnail_budget().max_concurrent_decodes, 1);
+        assert!(hdd.thumbnail_budget().prefer_embedded_only);
+        assert!(!hdd.thumbnail_budget().allow_video_scrub);
 
         // Network share caps walks to 4 threads (hides RTT without flooding SMB) and skips prefetch.
         let net = VolumeIoProfile::Network;
@@ -1259,6 +1698,9 @@ mod tests {
         assert_eq!(net.search_threads(), 4);
         assert_eq!(net.folder_size_threads(), 4);
         assert!(!net.allow_prefetch());
+        assert_eq!(net.thumbnail_budget().max_concurrent_decodes, 2);
+        assert!(net.thumbnail_budget().prefer_embedded_only);
+        assert!(!net.thumbnail_budget().allow_video_scrub);
 
         // Local SSD keeps full concurrency and viewport prefetch.
         let ssd = VolumeIoProfile::SolidState;
@@ -1269,6 +1711,9 @@ mod tests {
         assert_eq!(ssd.folder_size_threads(), 2);
         assert_eq!(ssd.folder_size_slots(), 2);
         assert!(ssd.allow_prefetch());
+        assert_eq!(ssd.thumbnail_budget().max_concurrent_decodes, 8);
+        assert!(!ssd.thumbnail_budget().prefer_embedded_only);
+        assert!(ssd.thumbnail_budget().allow_video_scrub);
     }
 
     #[test]
@@ -1279,5 +1724,59 @@ mod tests {
         assert!(tmp_vol.is_local);
         assert_eq!(tmp_vol.is_rotational, volume_io_profile(&std::env::temp_dir()).is_rotational());
         assert_eq!(tmp_vol.is_slow_volume, volume_io_profile(&std::env::temp_dir()).is_slow());
+    }
+
+    #[test]
+    fn wave5_nvme_smart_apfs_dedup_sendfile_and_ocr_fts() {
+        // 1. NVMe SMART & APFS topology (live IOKit, non-root)
+        let nvme = sample_nvme_health();
+        assert!(!nvme.is_empty(), "expected at least one NVMe drive on Apple Silicon");
+        let topo = sample_apfs_topology_summary().unwrap();
+        assert!(topo.container_count >= 1 && topo.volume_count >= 1);
+
+        // 2. APFS CoW Clone deduplication
+        let d = scratch("apfs-dedup");
+        let payload = vec![0x5Au8; 64 * 1024];
+        let f1 = d.join("orig.bin");
+        let f2 = d.join("copy.bin");
+        std::fs::write(&f1, &payload).unwrap();
+        std::fs::write(&f2, &payload).unwrap();
+        assert!(!files_share_apfs_extents(f1.display().to_string(), f2.display().to_string()));
+        let report = deduplicate_apfs_clones(d.display().to_string(), 4096).unwrap();
+        assert_eq!(report.duplicate_groups, 1);
+        assert_eq!(report.cloned_files, 1);
+        assert_eq!(report.bytes_saved, payload.len() as u64);
+        assert!(files_share_apfs_extents(f1.display().to_string(), f2.display().to_string()));
+        assert_eq!(std::fs::read(&f2).unwrap(), payload);
+        // Second pass sees them as already shared clones.
+        let report2 = deduplicate_apfs_clones(d.display().to_string(), 4096).unwrap();
+        assert_eq!(report2.cloned_files, 0);
+        assert_eq!(report2.already_shared_clones, 1);
+
+        // 3. Network.framework path evaluation + zero-copy sendfile(2) over loopback TCP
+        let path_info = evaluate_peer_network_path("127.0.0.1".into(), 80);
+        assert!(path_info.is_some());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let receiver = std::thread::spawn(move || {
+            use std::io::Read;
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut got = Vec::new();
+            sock.read_to_end(&mut got).unwrap();
+            got
+        });
+        let sent = sendfile_to_peer_tcp(f1.display().to_string(), "127.0.0.1".into(), port, 0, 0).unwrap();
+        assert_eq!(sent, payload.len() as u64);
+        assert_eq!(receiver.join().unwrap(), payload);
+
+        // 4. SQLite FTS5 OCR index upsert & scoped search
+        let img = d.join("receipt_screenshot.png");
+        std::fs::write(&img, b"fake").unwrap();
+        assert!(ocr_index_upsert(img.display().to_string(), "Apple Silicon M4 Max Invoice 987654".into()));
+        let hits = ocr_index_search("987654".into(), Some(d.display().to_string()), 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, img.display().to_string());
+
+        let _ = remove_path_slim(d.display().to_string());
     }
 }

@@ -5,6 +5,7 @@ import QuickLookThumbnailing
 @MainActor
 final class GalleryStageView: FlippedView {
     private let imageView = NSImageView()
+    private let edrImageView = EDRImageView()
     private let titleLabel = NSTextField(labelWithString: "")
     private let metaLabel = NSTextField(labelWithString: "")
     private let divider = NSBox()
@@ -16,6 +17,8 @@ final class GalleryStageView: FlippedView {
         imageView.imageScaling = .scaleProportionallyUpOrDown
         imageView.imageAlignment = .alignCenter
         addSubview(imageView)
+        edrImageView.isHidden = true
+        addSubview(edrImageView)
 
         titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
         titleLabel.alignment = .center
@@ -39,7 +42,9 @@ final class GalleryStageView: FlippedView {
         let b = bounds
         let footerH: CGFloat = 44
         let pad: CGFloat = 18
-        imageView.frame = NSRect(x: pad, y: pad, width: max(0, b.width - pad * 2), height: max(0, b.height - footerH - pad * 2))
+        let stageRect = NSRect(x: pad, y: pad, width: max(0, b.width - pad * 2), height: max(0, b.height - footerH - pad * 2))
+        imageView.frame = stageRect
+        edrImageView.frame = stageRect
         titleLabel.frame = NSRect(x: pad, y: b.height - footerH + 4, width: max(0, b.width - pad * 2), height: 18)
         metaLabel.frame = NSRect(x: pad, y: b.height - footerH + 22, width: max(0, b.width - pad * 2), height: 16)
         divider.frame = NSRect(x: 0, y: b.height - 1, width: b.width, height: 1)
@@ -53,6 +58,9 @@ final class GalleryStageView: FlippedView {
 
         guard let url else {
             imageView.image = nil
+            edrImageView.cgImage = nil
+            edrImageView.isHidden = true
+            imageView.isHidden = false
             titleLabel.stringValue = ""
             metaLabel.stringValue = ""
             return
@@ -60,7 +68,38 @@ final class GalleryStageView: FlippedView {
 
         titleLabel.stringValue = FileManager.default.displayName(atPath: url.path)
         metaLabel.stringValue = sizeText
+        edrImageView.cgImage = nil
+        edrImageView.isHidden = true
+        imageView.isHidden = false
         imageView.image = NSWorkspace.shared.icon(forFile: url.path)
+
+        if !FileListController.isOnlineOnly(url.path), MediaPreviewEngine.isImage(url.path) {
+            edrImageView.isHidden = false
+            imageView.isHidden = true
+            DispatchQueue.global(qos: .userInitiated).async {
+                if let fast = MediaPreviewEngine.decodeImageThumbnailSync(
+                    path: url.path, maxPixelSize: 512, preferEmbeddedFirst: true
+                ) {
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            guard self.token == myToken else { return }
+                            if self.edrImageView.cgImage == nil {
+                                self.edrImageView.cgImage = fast
+                            }
+                        }
+                    }
+                }
+                if let full = MediaPreviewEngine.decodePreviewImage(url: url, maxPixelSize: 2048, preferHDR: true) {
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            guard self.token == myToken else { return }
+                            self.edrImageView.cgImage = full
+                        }
+                    }
+                }
+            }
+            return
+        }
 
         let scale = window?.backingScaleFactor ?? 2
         let req = QLThumbnailGenerator.Request(

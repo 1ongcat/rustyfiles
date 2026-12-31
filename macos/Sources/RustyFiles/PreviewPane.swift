@@ -18,6 +18,9 @@ final class PreviewPane: FlippedView {
 
     private let visualBox = FlippedView()
     private var quickLook: QLPreviewView?
+    private let edrImageView = EDRImageView()
+    private let ocrButton = NSButton(title: "", target: nil, action: nil)
+    private var recognizedText: String?
     private var probeWorker: IsolatedWorker?
     private let iconView = NSImageView()
     private let nameLabel = NSTextField(wrappingLabelWithString: "")
@@ -41,6 +44,19 @@ final class PreviewPane: FlippedView {
         visualBox.layer?.masksToBounds = true
         iconView.imageScaling = .scaleProportionallyUpOrDown
         visualBox.addSubview(iconView)
+        edrImageView.isHidden = true
+        visualBox.addSubview(edrImageView)
+        ocrButton.bezelStyle = .recessed
+        ocrButton.isBordered = true
+        ocrButton.controlSize = .small
+        ocrButton.font = Metrics.textXs
+        ocrButton.image = NSImage(systemSymbolName: "text.viewfinder", accessibilityDescription: nil)
+        ocrButton.imagePosition = .imageLeading
+        ocrButton.title = String(localized: "Copy Text")
+        ocrButton.target = self
+        ocrButton.action = #selector(copyRecognizedText)
+        ocrButton.isHidden = true
+        visualBox.addSubview(ocrButton)
         nameLabel.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
         nameLabel.maximumNumberOfLines = 4
         nameLabel.isSelectable = true
@@ -106,6 +122,8 @@ final class PreviewPane: FlippedView {
             let w = scroll.contentSize.width, h = scroll.contentSize.height
             visualBox.frame = NSRect(x: 12, y: 12, width: w - 24, height: h - 24)
             quickLook?.frame = visualBox.bounds
+            edrImageView.frame = visualBox.bounds
+            layoutOcrButton()
             iconView.frame = NSRect(x: (w - 24 - 96) / 2, y: (h - 24 - 96) / 2, width: 96, height: 96)
             content.frame = NSRect(x: 0, y: 0, width: w, height: h)
             return
@@ -117,6 +135,8 @@ final class PreviewPane: FlippedView {
         let visualH: CGFloat = 232
         visualBox.frame = NSRect(x: 12, y: y, width: inner, height: visualH)
         quickLook?.frame = visualBox.bounds
+        edrImageView.frame = visualBox.bounds
+        layoutOcrButton()
         iconView.frame = NSRect(x: (inner - 96) / 2, y: (visualH - 96) / 2, width: 96, height: 96)
         y += visualH + 12
         nameLabel.preferredMaxLayoutWidth = inner
@@ -134,6 +154,8 @@ final class PreviewPane: FlippedView {
         let side = min(h - 24, 320, w * 0.4)
         visualBox.frame = NSRect(x: 12, y: 12, width: side, height: side)
         quickLook?.frame = visualBox.bounds
+        edrImageView.frame = visualBox.bounds
+        layoutOcrButton()
         iconView.frame = NSRect(x: (side - 96) / 2, y: (side - 96) / 2, width: 96, height: 96)
         let x = 12 + side + 16, inner = w - x - 12
         nameLabel.preferredMaxLayoutWidth = inner
@@ -177,8 +199,17 @@ final class PreviewPane: FlippedView {
         emptyIcon.isHidden = !none
         guard let url else {
             quickLook?.previewItem = nil
+            edrImageView.cgImage = nil
+            edrImageView.isHidden = true
+            ocrButton.isHidden = true
+            recognizedText = nil
             return
         }
+        edrImageView.cgImage = nil
+        edrImageView.isHidden = true
+        ocrButton.isHidden = true
+        ocrButton.title = String(localized: "Copy Text")
+        recognizedText = nil
         let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
         let folder = values?.isDirectory == true && values?.isPackage != true
         nameLabel.stringValue = FileManager.default.displayName(atPath: url.path)
@@ -202,6 +233,49 @@ final class PreviewPane: FlippedView {
                     Task { @MainActor [weak self] in
                         guard let self, self.shown == url else { return }
                         self.iconView.image = img
+                    }
+                }
+            }
+        } else if MediaPreviewEngine.isImage(url.path) {
+            quickLook?.isHidden = true
+            quickLook?.previewItem = nil
+            iconView.isHidden = true
+            edrImageView.isHidden = false
+            let gen = generation
+            let v = Self.quickPropertiesRaw(url)
+            let ocrKey = "\(url.path):\(v?.fileSize ?? 0):\(v?.contentModificationDate?.timeIntervalSince1970 ?? 0)"
+            // Stage 1: fast low-res preview (~5ms), Stage 2: full HDR/EDR hardware decode.
+            DispatchQueue.global(qos: .userInitiated).async {
+                if let fast = MediaPreviewEngine.decodeImageThumbnailSync(
+                    path: url.path, maxPixelSize: 512, preferEmbeddedFirst: true
+                ) {
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            guard gen == self.generation else { return }
+                            if self.edrImageView.cgImage == nil {
+                                self.edrImageView.cgImage = fast
+                            }
+                        }
+                    }
+                }
+                if let full = MediaPreviewEngine.decodePreviewImage(url: url, maxPixelSize: 2048, preferHDR: true) {
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            guard gen == self.generation else { return }
+                            self.edrImageView.cgImage = full
+                        }
+                    }
+                }
+            }
+            // Offline ANE Vision OCR cached in VM_PURGABLE_VOLATILE blobCache.
+            DispatchQueue.global(qos: .utility).async {
+                guard let text = MediaPreviewEngine.recognizeImageText(url: url, cacheKey: ocrKey) else { return }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard gen == self.generation else { return }
+                        self.recognizedText = text
+                        self.ocrButton.isHidden = false
+                        self.layoutOcrButton()
                     }
                 }
             }
@@ -232,6 +306,34 @@ final class PreviewPane: FlippedView {
             }
         }
         needsLayout = true
+    }
+
+    private func layoutOcrButton() {
+        ocrButton.sizeToFit()
+        let bw = max(ocrButton.frame.width + 8, 76)
+        let bh: CGFloat = 22
+        ocrButton.frame = NSRect(
+            x: max(6, visualBox.bounds.width - bw - 8),
+            y: max(6, visualBox.bounds.height - bh - 8),
+            width: bw,
+            height: bh
+        )
+    }
+
+    @objc private func copyRecognizedText() {
+        guard let text = recognizedText, !text.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        ocrButton.title = String(localized: "Copied")
+        layoutOcrButton()
+        let gen = generation
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.generation == gen else { return }
+                self.ocrButton.title = String(localized: "Copy Text")
+                self.layoutOcrButton()
+            }
+        }
     }
 
     /// Runs an isolated, cancellable preview probe via `posix_spawn` + `kqueue(EVFILT_PROC)`,
@@ -402,6 +504,9 @@ final class PreviewPane: FlippedView {
             let w = props[kCGImagePropertyPixelWidth] as? Int, let h = props[kCGImagePropertyPixelHeight] as? Int
         {
             out.append((String(localized: "Dimensions"), "\(w) × \(h)"))
+            if let color = MediaPreviewEngine.imageColorSummary(props: props, source: src) {
+                out.append((String(localized: "Color"), color))
+            }
             if let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any], let taken = exif[kCGImagePropertyExifDateTimeOriginal] as? String {
                 out.append((String(localized: "Taken"), taken))
             }

@@ -70,10 +70,8 @@ final class ThumbnailCache {
         }
         pending[key] = [done]
         let side = TileMetrics.visual
-        let request = QLThumbnailGenerator.Request(
-            fileAt: URL(fileURLWithPath: path), size: CGSize(width: side, height: side), scale: scale, representationTypes: .thumbnail)
-        QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { rep, _ in
-            let cg = rep?.cgImage
+        let maxPx = Int((side * scale).rounded(.up))
+        let finish: @Sendable (CGImage?) -> Void = { cg in
             Task { @MainActor in
                 let waiting = ThumbnailCache.shared.pending.removeValue(forKey: key) ?? []
                 guard let cg else {
@@ -84,6 +82,20 @@ final class ThumbnailCache {
                 ThumbnailCache.shared.images.setObject(image, forKey: key as NSString, cost: cg.bytesPerRow * cg.height)
                 ThumbnailCache.shared.keys.insert(key)
                 waiting.forEach { $0(image) }
+            }
+        }
+        MediaPreviewEngine.decodeThumbnailFast(path: path, cacheKey: key, maxPixelSize: maxPx) { fastCG in
+            if let fastCG {
+                finish(fastCG)
+                return
+            }
+            let request = QLThumbnailGenerator.Request(
+                fileAt: URL(fileURLWithPath: path), size: CGSize(width: side, height: side), scale: scale, representationTypes: .thumbnail)
+            QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { rep, _ in
+                if let cg = rep?.cgImage {
+                    MediaPreviewEngine.storePurgeableThumbnail(cg, forKey: key)
+                }
+                finish(rep?.cgImage)
             }
         }
     }
@@ -197,6 +209,7 @@ final class ThumbnailCache {
         images.removeAllObjects()
         failed = []
         keys = []
+        MediaPreviewEngine.clearCaches()
     }
 
     /// Forgets a folder's thumbnails (its files changed). Only the paths kept are looked at: the
@@ -247,6 +260,12 @@ final class TileView: HoverView, NSViewToolTipOwner {
     /// A small play mark on a video's picture, so it is told from a photo (Windows' video_badge).
     let badge = NSImageView()
     var isVideo = false { didSet { if isVideo != oldValue { applyStyle(); needsLayout = true } } }
+    /// File path & thumbnail cache key used for SSD-only hover filmstrip scrubbing on video tiles.
+    var videoPath: String?
+    var videoThumbKey: String?
+    private var scrubFrames: [NSImage]?
+    private var baseThumbnail: NSImage?
+    private let scrubBar = NSView()
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -275,6 +294,62 @@ final class TileView: HoverView, NSViewToolTipOwner {
         badge.isHidden = true
         badge.unregisterDraggedTypes()
         addSubview(badge)
+        scrubBar.wantsLayer = true
+        scrubBar.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.9).cgColor
+        scrubBar.layer?.cornerRadius = 1.5
+        scrubBar.isHidden = true
+        addSubview(scrubBar)
+    }
+
+    func resetVideoScrub() {
+        if let base = baseThumbnail {
+            picture.image = base
+        }
+        baseThumbnail = nil
+        scrubFrames = nil
+        scrubBar.isHidden = true
+    }
+
+    override func hoverChanged() {
+        super.hoverChanged()
+        guard hovered else {
+            resetVideoScrub()
+            return
+        }
+        guard style == .tiles, isVideo, AppSettings.showThumbnails,
+              let path = videoPath, let key = videoThumbKey else { return }
+        if baseThumbnail == nil {
+            baseThumbnail = picture.image
+        }
+        let scale = window?.backingScaleFactor ?? 2
+        let maxPx = Int((TileMetrics.visual * scale).rounded(.up))
+        MediaPreviewEngine.requestVideoFilmstrip(path: path, cacheKey: key, scale: scale, maxPixelSize: maxPx) { [weak self] frames in
+            guard let frames, frames.count >= 2 else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.hovered, self.videoThumbKey == key else { return }
+                    self.scrubFrames = frames
+                    self.updateScrubFrame()
+                }
+            }
+        }
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        updateScrubFrame()
+    }
+
+    private func updateScrubFrame() {
+        guard hovered, let frames = scrubFrames, frames.count >= 2,
+              let pt = hoverPoint, picture.frame.width > 0 else { return }
+        let frac = min(max((pt.x - picture.frame.minX) / picture.frame.width, 0), 1)
+        let idx = min(Int(frac * CGFloat(frames.count)), frames.count - 1)
+        picture.image = frames[idx]
+        isThumbnail = true
+        let barW = max(6, picture.frame.width * frac)
+        scrubBar.frame = NSRect(x: picture.frame.minX, y: picture.frame.maxY - 3, width: barW, height: 3)
+        scrubBar.isHidden = false
     }
 
     private func applyStyle() {
@@ -390,6 +465,9 @@ final class TileItem: NSCollectionViewItem {
 
     override func prepareForReuse() {
         super.prepareForReuse()
+        tile.resetVideoScrub()
+        tile.videoPath = nil
+        tile.videoThumbKey = nil
         tile.hoverPoint = nil
         tile.hovered = false
         tile.showsFullName = false

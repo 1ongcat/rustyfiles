@@ -24,7 +24,10 @@ let package = Package(
                 // The static library by full path, so the linker never picks the .dylib next to it.
                 .unsafeFlags([rustLib]),
                 .linkedFramework("AppKit"),
+                .linkedFramework("AVFoundation"),
+                .linkedFramework("Network"),
                 .linkedFramework("Quartz"),
+                .linkedFramework("Vision"),
                 .linkedFramework("CoreWLAN"),
                 .linkedFramework("CoreFoundation"),
                 .linkedFramework("CoreServices"),
