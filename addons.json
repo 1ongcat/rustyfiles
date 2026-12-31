@@ -171,24 +171,28 @@
     {
       "id": "battray",
       "name": "BatTray",
-      "version": "2.7.0",
+      "version": "2.32.3",
       "license": "MIT",
       "by": "community",
       "author": "MertBak",
       "source": "https://github.com/MertBak/battray",
       "files": {
         "x64": {
-          "url": "https://github.com/MertBak/battray/releases/download/v2.7.0/battray-2.7.0-x64.zip",
-          "sha256": "68d1ebc3c39fab90d7622543e6b3f897bd6172b7a044c3227df2f2a54ea96a9b",
-          "size": 364366
+          "url": "https://github.com/MertBak/battray/releases/download/v2.32.3/battray-2.32.3-x64.zip",
+          "sha256": "48ee5c5ae3ee81739d5008189c52fb1a4d3d3618bbf8dc20321b1d6415430b32",
+          "size": 666504
         }
       },
-      "icon": "https://raw.githubusercontent.com/MertBak/battray/v2.7.0/docs/icon.png",
+      "uninstall": "--uninstall",
+      "icon": "https://raw.githubusercontent.com/MertBak/battray/v2.32.3/docs/icon.png",
+      "summary": "Lightweight native Rust + Win32 battery widget for wireless mice, keyboards, headsets, controllers, and Bluetooth devices",
+      "description": "BatTray shows battery levels for wireless mice, keyboards, headsets, controllers and Bluetooth devices directly in the Windows taskbar (and in the rustyfiles Dock) with a compact native flyout and settings. When installed from the rustyfiles Add-on store it follows rustyfiles' look.json (theme, accent, font, text size, language, and Mica/Acrylic/HyperGlass materials); portable and standalone copies keep their own interface. In add-on mode BatTray makes no update network requests and is updated by rustyfiles. Standalone builds check GitHub Releases only for updates and open GitHub links in the browser when you ask for them. No telemetry.",
+      "usage": "Open it from rustyfiles Settings > Add-ons, the Start menu, or the taskbar widget (left-click the widget or press Ctrl+Alt+B). Open Settings from the flyout gear to choose the taskbar style, notifications, providers and backups. In add-on mode appearance and language follow rustyfiles (look.json), and updates are managed in rustyfiles Settings > Add-ons.",
       "locales": {
         "zh-Hans": {
           "summary": "Windows 任务栏里的轻量电池小组件，显示无线鼠标、键盘、耳机、手柄等设备的电量",
-          "description": "BatTray 用原生 Rust + Win32 直接通过 HID、SetupAPI 和 BLE GATT 读取无线设备电量，无需安装 Armoury Crate、Synapse、G HUB、iCUE 等厂商套件。单个 exe 约 1 MB、内存约 2 MB、空闲 CPU 0%，不含 Electron 或 WebView2。支持任务栏嵌入（含 rustyfiles 四边 Dock）、多种图标样式与低电量提醒、设备重命名与自定义 HID 设备，并支持简体中文等界面语言；可选笔记本电池与 UPS，提供 --probe --json 导出供脚本或 OBS/Stream Deck 使用。无遥测，程序未签名。",
-          "usage": "安装后点击“打开”即可运行，已连接的无线设备电量直接显示在任务栏，首次启动默认开启随 Windows 启动。左键（或 Ctrl+Alt+B）打开详细电量面板，中键立即刷新，右键打开菜单（刷新、设置、显示设备开关、检查更新、退出）。首次运行若 Windows SmartScreen 提示，选择“更多信息 → 仍要运行”。设置中可调整位置、样式、通知、刷新间隔和语言；在 battray.exe 旁放空 portable.txt 可启用便携模式。"
+          "description": "BatTray 用原生 Rust + Win32 直接通过 HID、SetupAPI 和 BLE GATT 读取无线设备电量，无需安装 Armoury Crate、Synapse、G HUB、iCUE 等厂商套件。单个 exe 约 1.3 MB、内存约 2 MB、空闲 CPU 0%，不含 Electron 或 WebView2。从 rustyfiles 扩展商店安装时，会实时跟随 look.json（主题、强调色、字体、文字大小与语言），禁用应用内更新检查并由 rustyfiles 管理更新；独立版和便携版保留原有界面。支持任务栏嵌入（含 rustyfiles 四边 Dock）、多种图标样式与低电量提醒、设备重命名与自定义 HID 设备，可选笔记本电池与 UPS，并提供 --probe --json 导出。无遥测。",
+          "usage": "在 rustyfiles 设置 › 扩展、开始菜单或任务栏小组件中打开（左键点击小组件或按 Ctrl+Alt+B），中键立即刷新，右键打开菜单。在扩展模式下，外观和语言跟随 rustyfiles（look.json），更新由 rustyfiles 管理；可在设置 › 外观中一键切换回经典界面。使用 --uninstall 可清理 BatTray 自身的开机启动与任务栏小组件注册并保留设置。"
         }
       }
     },
