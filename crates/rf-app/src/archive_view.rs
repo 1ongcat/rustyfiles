@@ -1072,16 +1072,38 @@ pub fn extract_items_into_asking(
 }
 
 /// Creates a temporary staging folder inside `dest` for unpacking archive items onto the destination drive (issue 6749).
-/// Returns `None` if `dest` is not a local writable directory.
+/// Returns `None` if `dest` is not a local writable directory, or is on the drive of the usual temporary folder: nothing is gained
+/// there, and the folder of the user (one a cloud program follows, say) stays free of ours. The folder is hidden while it is there.
 pub fn staging_dir_on(dest: &Path) -> Option<PathBuf> {
-    if !dest.is_dir() {
+    if !dest.is_dir() || on_one_drive(dest, &std::env::temp_dir()) {
         return None;
     }
+    staging_dir_in(dest)
+}
+
+/// By the drive letter or `\\server\share` alone: a mounted folder that leads to another disk is unpacked in the usual place.
+#[cfg(windows)]
+fn on_one_drive(a: &Path, b: &Path) -> bool {
+    let root = |p: &Path| p.components().next().map(|c| c.as_os_str().to_string_lossy().trim_start_matches(r"\\?\").to_lowercase());
+    root(a) == root(b)
+}
+
+#[cfg(not(windows))]
+fn on_one_drive(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let drive = |p: &Path| std::fs::metadata(p).ok().map(|m| m.dev());
+    drive(a) == drive(b)
+}
+
+fn staging_dir_in(dest: &Path) -> Option<PathBuf> {
     static SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let n = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = dest.join(format!(".rustyfiles-unpack-{}-{stamp:x}{n}", std::process::id()));
     std::fs::create_dir(&dir).ok()?;
+    // (elsewhere the dot in front of the name hides it)
+    #[cfg(windows)]
+    let _ = rf_win::fileinfo::set_flags(&dir, None, Some(true));
     Some(dir)
 }
 
@@ -2617,7 +2639,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dest);
         assert!(staging_dir_on(&dest).is_none(), "non-existent dest falls back");
         std::fs::create_dir_all(&dest).unwrap();
-        let stage = staging_dir_on(&dest).unwrap();
+        assert!(staging_dir_on(&dest).is_none(), "on the drive of TEMP there is nothing to gain");
+        let stage = staging_dir_in(&dest).unwrap();
         assert!(stage.is_dir());
         assert_eq!(stage.parent(), Some(dest.as_path()));
         let _ = std::fs::remove_dir_all(&dest);
