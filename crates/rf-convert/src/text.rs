@@ -628,6 +628,17 @@ fn html_to_plain(html: &str) -> String {
             }
             continue;
         }
+        // (the to-do list of a page, written as in the text of a Markdown file; what follows a box still stands beside the dash)
+        if name == "input" {
+            if let Some(mark) = crate::doc_read::tick_box(&crate::doc_read::parse_attrs(&tag[name.len()..])) {
+                let at_start = mark_end > 0 && out.len() == mark_end;
+                push_text(&mut out, mark, pre > 0, lists.len());
+                if at_start {
+                    mark_end = out.len();
+                }
+            }
+            continue;
+        }
         level_tag(&name, closing, &mut out, &mut level);
         if name == "pre" {
             pre = if closing { pre.saturating_sub(1) } else { pre + 1 };
@@ -896,6 +907,15 @@ mod tests {
         let md = "See [the *docs*][1], [Home] and [none].\n\n> [quoted][1]\n\n[1]: https://a.com\n[home]: https://b.com \"title\"\n[1]: https://second.com\n";
         let txt = convert_text(md, TextFormat::Md, TextFormat::Txt, "").unwrap();
         assert_eq!(txt, "See the docs (https://a.com), Home (https://b.com) and [none].\n\nquoted (https://a.com)\n");
+    }
+
+    #[test]
+    fn a_pages_to_do_list_keeps_its_ticks_in_text() {
+        let md = "- [ ] milk\n- [x] bread\n  - [x] white\n";
+        let page = convert_text(md, TextFormat::Md, TextFormat::Html, "list").unwrap();
+        assert_eq!(html_to_plain(&page), md);
+        let boxes = "<ul><li><input type='checkbox' checked><p>One</p><li><p><input type=checkbox>two</p></ul><input type=text value=x>";
+        assert_eq!(html_to_plain(boxes), "- [x] One\n\n- [ ] two\n");
     }
 
     #[test]

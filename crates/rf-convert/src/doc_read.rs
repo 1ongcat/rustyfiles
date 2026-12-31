@@ -891,6 +891,12 @@ pub(crate) fn parse_attrs(s: &str) -> Vec<(String, String)> {
     out
 }
 
+/// The mark of a page's `<input type="checkbox">` with these attributes, ticked or not. `None` for any other field.
+pub(crate) fn tick_box(attrs: &[(String, String)]) -> Option<&'static str> {
+    let is_box = attrs.iter().any(|(k, v)| k == "type" && v.trim().eq_ignore_ascii_case("checkbox"));
+    is_box.then(|| if attrs.iter().any(|(k, _)| k == "checked") { "[x] " } else { "[ ] " })
+}
+
 /// Where a page's pictures come from: a folder, or the entries of a container (an EPUB).
 enum Pictures<'a> {
     Folder(Option<&'a Path>),
@@ -1112,6 +1118,8 @@ fn html_run(nodes: &[Node], out: &mut Vec<Block>, cur: &mut Vec<Span>, style: &S
         }
         match name {
             "br" => cur.push(Span::line_break()),
+            // (the to-do list of a page, written as in one read from Markdown: issue #8638)
+            "input" => cur.extend(tick_box(&e.attrs).map(|mark| style.span(mark))),
             "img" => {
                 flush(cur, out);
                 let alt = e.attr("alt").unwrap_or("");
@@ -2746,6 +2754,16 @@ mod tests {
         write!(z, "<w:document xmlns:w=\"w\"><w:body>{body}</w:body></w:document>").unwrap();
         let d = docx(&z.finish().unwrap().into_inner()).unwrap();
         assert!(matches!(&d.blocks[..], [Block::Para(s)] if spans_text(s) == "one two three"), "{:?}", d.blocks);
+    }
+
+    #[test]
+    fn the_ticks_of_a_pages_to_do_list_are_kept() {
+        // (the page the converter itself makes of a Markdown file)
+        let page = crate::text::convert_text("- [ ] milk\n- [x] bread\n", crate::text::TextFormat::Md, crate::text::TextFormat::Html, "list").unwrap();
+        let d = html(&page, None);
+        assert_eq!(crate::doc_write::txt(&d, &mut Vec::new()), "- [ ] milk\n- [x] bread\n");
+        let form = html("<p><label><input value=a TYPE=CheckBox CHECKED>One</label> <input type=text value=b> <input type=\"checkbox\">two</p>", None);
+        assert!(matches!(&form.blocks[..], [Block::Para(s)] if spans_text(s) == "[x] One [ ] two"), "{:?}", form.blocks);
     }
 
     #[test]
