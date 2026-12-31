@@ -1312,6 +1312,8 @@ struct DocxCx {
     styles: HashMap<String, String>,
     /// style id → the list its paragraphs belong to ("List Bullet": the numbering is in the style, not in the paragraph)
     style_nums: HashMap<String, (String, u32)>,
+    /// character style id → how it makes words look ("Strong" is bold)
+    word_styles: HashMap<String, Style>,
     /// numId → abstractNumId, and (abstractNumId, level) → (numFmt, start)
     nums: HashMap<String, String>,
     levels: HashMap<(String, u32), (String, u32)>,
@@ -1325,7 +1327,7 @@ struct DocxCx {
 
 pub fn docx(bytes: &[u8]) -> anyhow::Result<Document> {
     let zip = open_zip(bytes)?;
-    let mut cx = DocxCx { zip, rels: HashMap::new(), styles: HashMap::new(), style_nums: HashMap::new(), nums: HashMap::new(), levels: HashMap::new(), restarts: HashMap::new(), begun: Default::default(), next: HashMap::new(), lost: Lost::default() };
+    let mut cx = DocxCx { zip, rels: HashMap::new(), styles: HashMap::new(), style_nums: HashMap::new(), word_styles: HashMap::new(), nums: HashMap::new(), levels: HashMap::new(), restarts: HashMap::new(), begun: Default::default(), next: HashMap::new(), lost: Lost::default() };
     if zip_read(&mut cx.zip, "EncryptedPackage").is_some() || zip_read(&mut cx.zip, "\u{6}DataSpaces/DataSpaceMap").is_some() {
         bail!("the document is protected with a password");
     }
@@ -1373,6 +1375,20 @@ pub fn docx(bytes: &[u8]) -> anyhow::Result<Document> {
                 if let Some(num) = num {
                     cx.style_nums.insert(start.clone(), (num.clone(), lvl.unwrap_or(0)));
                 }
+            }
+            // (the look of words is in their style alone when they were given one, with nothing beside it in the paragraph: issue #8593)
+            for st in d.descendants().filter(|n| is_el(*n, "style") && attr(*n, "type") == Some("character")) {
+                let mut looks = Vec::new();
+                let mut at = Some(st);
+                // (a file may base two styles on each other)
+                while let Some(s) = at.filter(|_| looks.len() < 16) {
+                    looks.push(s.children().find(|c| is_el(*c, "rPr")));
+                    let base = s.children().find(|c| is_el(*c, "basedOn")).and_then(|c| attr(c, "val"));
+                    at = base.and_then(|b| d.descendants().find(|n| is_el(*n, "style") && attr(*n, "styleId") == Some(b)));
+                }
+                let mut look = Style::default();
+                looks.into_iter().rev().flatten().for_each(|rpr| docx_look(rpr, &mut look));
+                cx.word_styles.insert(attr(st, "styleId").unwrap_or("").to_string(), look);
             }
             // (a style of the user's own that is a heading through its base or its outline level is read under a heading's name)
             let own: Vec<(String, u8)> = bases.keys().filter_map(|id| Some((id.clone(), inherited_heading(id, &bases, &cx.styles)?))).collect();
@@ -1629,6 +1645,26 @@ fn heading_level(style_id_lower: &str, name_lower: &str) -> Option<u8> {
     None
 }
 
+/// Changes `s` by the properties of a run or of a character style.
+fn docx_look(rpr: roxmltree::Node<'_, '_>, s: &mut Style) {
+    let on = |name: &str| rpr.children().find(|c| is_el(*c, name)).map(|c| !matches!(attr(c, "val"), Some("0" | "false" | "off")));
+    s.bold = on("b").unwrap_or(s.bold);
+    s.italic = on("i").unwrap_or(s.italic);
+    s.strike = on("strike").into_iter().chain(on("dstrike")).reduce(|a, b| a || b).unwrap_or(s.strike);
+    match rpr.children().find(|c| is_el(*c, "vertAlign")).and_then(|c| attr(c, "val")) {
+        Some("superscript") => s.level = Level::Above,
+        Some("subscript") => s.level = Level::Below,
+        Some("baseline") => s.level = Level::Line,
+        _ => {}
+    }
+    if let Some(f) = rpr.children().find(|c| is_el(*c, "rFonts")) {
+        let font = attr(f, "ascii").unwrap_or("").to_ascii_lowercase();
+        if font.contains("consolas") || font.contains("courier") || font.contains("mono") {
+            s.code = true;
+        }
+    }
+}
+
 fn docx_runs(parent: roxmltree::Node<'_, '_>, style: &Style, spans: &mut Vec<Span>, images: &mut Vec<Image>, cx: &mut DocxCx) {
     // a field's instruction, read as the runs go by (a HYPERLINK field carries a link too)
     let mut instr = String::new();
@@ -1644,21 +1680,12 @@ fn docx_runs(parent: roxmltree::Node<'_, '_>, style: &Style, spans: &mut Vec<Spa
                 }
                 if let Some(rpr) = n.children().find(|c| is_el(*c, "rPr")) {
                     let on = |name: &str| rpr.children().find(|c| is_el(*c, name)).is_some_and(|c| !matches!(attr(c, "val"), Some("0" | "false" | "off")));
-                    s.bold |= on("b");
-                    s.italic |= on("i");
-                    s.strike |= on("strike") || on("dstrike");
-                    match rpr.children().find(|c| is_el(*c, "vertAlign")).and_then(|c| attr(c, "val")) {
-                        Some("superscript") => s.level = Level::Above,
-                        Some("subscript") => s.level = Level::Below,
-                        _ => {}
-                    }
                     hidden = on("vanish");
-                    if let Some(f) = rpr.children().find(|c| is_el(*c, "rFonts")) {
-                        let font = attr(f, "ascii").unwrap_or("").to_ascii_lowercase();
-                        if font.contains("consolas") || font.contains("courier") || font.contains("mono") {
-                            s.code = true;
-                        }
+                    let named = rpr.children().find(|c| is_el(*c, "rStyle")).and_then(|c| attr(c, "val")).and_then(|id| cx.word_styles.get(id));
+                    if let Some(look) = named {
+                        s = Style { link: s.link, ..look.clone() };
                     }
+                    docx_look(rpr, &mut s);
                 }
                 for c in n.children().filter(|c| c.is_element()) {
                     match c.tag_name().name() {
@@ -2243,6 +2270,30 @@ mod tests {
         let [Block::Image(i), rest @ ..] = &d.blocks[..] else { panic!("{:?}", d.blocks) };
         let text: Vec<String> = rest.iter().map(|b| if let Block::Para(s) = b { spans_text(s) } else { panic!("{b:?}") }).collect();
         assert_eq!((i.width, text), (3, ["first line", "second line", "in a shape", "body"].map(String::from).to_vec()));
+    }
+
+    #[test]
+    fn words_given_the_strong_or_emphasis_style_in_word_stay_bold_or_italic() {
+        use std::io::Write as _;
+        let w = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"";
+        let style = |id: &str, base: &str, look: &str| format!("<w:style w:type=\"character\" w:styleId=\"{id}\"><w:basedOn w:val=\"{base}\"/><w:rPr>{look}</w:rPr></w:style>");
+        let styles = [
+            style("Strong", "DefaultParagraphFont", "<w:b/><w:bCs/>"),
+            style("Emphasis", "DefaultParagraphFont", "<w:i/>"),
+            style("Loud", "Strong", "<w:i/>"),
+            style("Code", "DefaultParagraphFont", "<w:rFonts w:ascii=\"Consolas\"/>"),
+        ]
+        .concat();
+        let run = |id: &str, more: &str, text: &str| format!("<w:r><w:rPr><w:rStyle w:val=\"{id}\"/>{more}</w:rPr><w:t>{text}</w:t></w:r><w:r><w:t xml:space=\"preserve\"> </w:t></w:r>");
+        let runs = [run("Strong", "", "strong"), run("Emphasis", "", "slanted"), run("Loud", "", "both"), run("Code", "", "code"), run("Strong", "<w:b w:val=\"0\"/>", "plain")].concat();
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let o = zip::write::SimpleFileOptions::default();
+        z.start_file("word/styles.xml", o).unwrap();
+        write!(z, "<w:styles {w}>{styles}</w:styles>").unwrap();
+        z.start_file("word/document.xml", o).unwrap();
+        write!(z, "<w:document {w}><w:body><w:p>{runs}</w:p></w:body></w:document>").unwrap();
+        let d = docx(&z.finish().unwrap().into_inner()).unwrap();
+        assert_eq!(crate::doc_write::markdown(&d, &mut Vec::new()), "**strong** *slanted* ***both*** `code` plain\n");
     }
 
     #[test]
