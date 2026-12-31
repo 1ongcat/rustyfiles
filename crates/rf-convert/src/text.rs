@@ -171,19 +171,57 @@ pub fn convert_text_file(source: &Path, to: TextFormat) -> anyhow::Result<PathBu
     Ok(crate::write_new(dir, &crate::target_name(source, to.ext()), out.as_bytes())?)
 }
 
+/// Whether a web address that Markdown makes a link by itself begins at `rest`; `before` is the character in front of it.
+fn begins_address(rest: &str, before: Option<char>) -> bool {
+    let starts = |with: &str| rest.get(..with.len()).is_some_and(|s| s.eq_ignore_ascii_case(with));
+    !before.is_some_and(char::is_alphanumeric) && (starts("http://") || starts("https://") || starts("www."))
+}
+
+/// Whether the last word of `text` holds a web address.
+pub(crate) fn ends_in_address(text: &str) -> bool {
+    let word = text.rsplit(char::is_whitespace).next().unwrap_or("");
+    let mut before = None;
+    word.char_indices().any(|(i, c)| begins_address(&word[i..], before.replace(c)))
+}
+
+/// `text` with the signs Markdown acts on escaped. Not those inside a web address: Markdown makes it a link by itself, and there a
+/// backslash is a part of the address, so the link led nowhere (issue #8591).
+pub(crate) fn escape_markdown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / 8);
+    let mut before = None;
+    let mut address = false;
+    for (i, c) in text.char_indices() {
+        let rest = &text[i..];
+        if !address {
+            address = begins_address(rest, before);
+        } else if c == '>' {
+            // (`<https://…>` in a text: this way it is no part of the address either)
+            out.push_str("&gt;");
+            (address, before) = (false, Some(c));
+            continue;
+        } else if c.is_whitespace() || matches!(c, '\\' | '`' | '[' | ']' | '<' | '|') {
+            address = false;
+        }
+        // (`&copy;` would be read as its sign in an address too)
+        let reference = || rest[1..].split_once(';').is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '#'));
+        let kept = address && (matches!(c, '*' | '_' | '~') || c == '&' && !reference());
+        if !kept && matches!(c, '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '~' | '&') {
+            out.push('\\');
+        }
+        out.push(c);
+        before = Some(c);
+    }
+    out
+}
+
 /// Plain text that reads back the same as Markdown: the signs Markdown acts on are escaped, a line that would start a heading, a
-/// quote or a list is escaped at its start, and every line break inside a paragraph is kept (a backslash at its end).
+/// quote or a list is escaped at its start, and every line break inside a paragraph is kept (a backslash at its end, or two spaces
+/// after a web address, which would take the backslash in).
 fn plain_to_markdown(text: &str) -> String {
     let lines: Vec<&str> = text.split('\n').collect();
     let mut out = String::with_capacity(text.len() + text.len() / 8);
     for (i, line) in lines.iter().enumerate() {
-        let mut esc = String::with_capacity(line.len());
-        for c in line.chars() {
-            if matches!(c, '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '~' | '&') {
-                esc.push('\\');
-            }
-            esc.push(c);
-        }
+        let esc = escape_markdown(line);
         // a line's start that would make it a heading, a list item or a rule
         let lead = esc.len() - esc.trim_start().len();
         let (pad, rest) = esc.split_at(lead);
@@ -210,7 +248,7 @@ fn plain_to_markdown(text: &str) -> String {
         if i + 1 < lines.len() {
             // a line inside a paragraph: a hard break keeps it a line of its own
             if !line.trim().is_empty() && !next_blank {
-                out.push('\\');
+                out.push_str(if ends_in_address(line) { "  " } else { "\\" });
             }
             out.push('\n');
         }
@@ -779,6 +817,23 @@ pub(crate) fn decode_entities(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Markdown makes a link of an address by itself, and a backslash before a sign in it, or right after it, was a part of that link.
+    #[test]
+    fn web_addresses_in_a_text_still_lead_where_they_did_as_markdown() {
+        let text = "See https://example.com/my_file?a=1&b=2, please\nwww.example.com/a_b\n(https://example.com/~me/x_y)\n<https://example.com/c_d>\nmy_file *here*\nlast &copy; line";
+        let html = |md: &str| convert_text(md, TextFormat::Md, TextFormat::Html, "").unwrap();
+        let links = |html: &str| html.split("href=\"").skip(1).map(|h| h.split('"').next().unwrap().replace("&amp;", "&")).collect::<Vec<_>>();
+        let want = ["https://example.com/my_file?a=1&b=2", "http://www.example.com/a_b", "https://example.com/~me/x_y", "https://example.com/c_d"];
+        let page = html(&convert_text(text, TextFormat::Txt, TextFormat::Md, "").unwrap());
+        assert_eq!(links(&page), want);
+        assert_eq!(page.matches("<br />").count(), 5, "every line stays a line: {page}");
+        assert!(page.contains("my_file *here*") && page.contains("last &amp;copy; line"), "{page}");
+        // a table and a document go the same way
+        let sheet = crate::table::Sheet { name: String::new(), rows: vec![vec![crate::table::Cell::Text("site".into())], vec![crate::table::Cell::Text(want[0].into())]] };
+        assert_eq!(links(&html(&String::from_utf8(crate::table_out::markdown(&sheet)).unwrap())), want[..1]);
+        assert_eq!(links(&html(&crate::doc_write::markdown(&crate::doc_read::plain(text), &mut Vec::new()))), want);
+    }
 
     #[test]
     fn the_old_windows_numbers_of_a_page_are_its_quotes_and_dashes() {
