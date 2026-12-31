@@ -16151,15 +16151,19 @@ impl Render for Workspace {
             backdrop_layers.push(div().absolute().inset_0().bg(h).into_any_element());
         }
         if let Some(path) = bg_image {
-            backdrop_layers.push(
-                img(crate::background_picture::source(path))
+            if let Some(picture) = crate::background_picture::for_window(&path, window, cx) {
+                // Multi-frame backgrounds need an element id so GPUI keeps the current frame in element state.
+                let animated = picture.frame_count() > 1;
+                let pic = img(picture)
                     .absolute()
                     .inset_0()
                     .size_full()
                     .object_fit(ObjectFit::Cover)
-                    .opacity(bg_opacity.clamp(0.05, 0.6))
-                    .into_any_element(),
-            );
+                    .opacity(bg_opacity.clamp(0.05, 0.6));
+                backdrop_layers.push(if animated { pic.id("bg-image").into_any_element() } else { pic.into_any_element() });
+            }
+        } else {
+            crate::background_picture::clear(cx);
         }
         let frame_key = (p.dark, window.appearance());
         if self.frame_dark != Some(frame_key) {
