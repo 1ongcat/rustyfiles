@@ -814,6 +814,10 @@ fn delete_tree(p: &Path, run: &mut Run) -> bool {
         }
     };
     if md.is_dir() {
+        // (nothing can be taken out of a read-only folder, and Go keeps its downloads in such ones: emptying the trash does the same)
+        if md.mode() & 0o700 != 0o700 {
+            let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(md.mode() & 0o7777 | 0o700));
+        }
         if let Ok(rd) = std::fs::read_dir(p) {
             for e in rd.flatten() {
                 if !delete_tree(&e.path(), run) {
@@ -1486,6 +1490,30 @@ mod tests {
         std::fs::write(d.join("x/y/z"), b"1").unwrap();
         assert!(delete_permanent(&[d.join("x")], &tracker()).unwrap());
         assert!(!d.join("x").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Go keeps its downloads in read-only folders. (Root can delete anything, so this says something only as another user.)
+    #[test]
+    fn read_only_folders_are_deleted_and_a_link_in_them_is_not_followed() {
+        let d = scratch("delete-read-only");
+        let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        let (module, outside) = (d.join("mod"), d.join("outside"));
+        std::fs::create_dir_all(module.join("sub")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("kept.txt"), "kept").unwrap();
+        std::fs::write(module.join("sub/a.go"), "a").unwrap();
+        std::os::unix::fs::symlink(&outside, module.join("link")).unwrap();
+        for p in [&module.join("sub"), &module, &outside] {
+            mode(p, 0o555);
+        }
+        let done = delete_permanent(&[module.clone()], &tracker());
+        let left = std::fs::metadata(&outside).unwrap().mode() & 0o777;
+        mode(&outside, 0o755);
+        assert!(done.unwrap());
+        assert!(!exists(&module));
+        assert_eq!(left, 0o555, "a folder the link leads to keeps its permissions");
+        assert!(outside.join("kept.txt").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 
