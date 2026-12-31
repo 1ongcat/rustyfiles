@@ -366,7 +366,8 @@ impl FolderView {
             fluent_menu::show_context_at_once(menu, pos, act(&me, move |v, w, cx| v.show_native_menu(background, w, cx)), window, cx)
         };
         let kind = if background { "folder background" } else if self.selected_are_dirs() { "folders" } else { "files" };
-        menu_view.update(cx, |m, _| m.expect_rows(kind));
+        let file_type = if kind == "files" { file_type_of(&items) } else { String::new() };
+        menu_view.update(cx, |m, _| m.expect_rows(kind, file_type));
         if !background {
             self.prepare_again_after(&menu_view, items.clone(), cx);
         }
@@ -3671,6 +3672,14 @@ fn tidy(items: Vec<ShellItem>) -> Vec<ShellItem> {
 }
 
 /// The item's own names, which programs write into their commands, as the file list's menu takes them out (`variable_names`).
+/// The extension all these files have, in small letters; empty when they differ or have none. For
+/// [`fluent_menu::MenuView::expect_rows`].
+pub(crate) fn file_type_of(items: &[PathBuf]) -> String {
+    let ext = |p: &PathBuf| p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let Some(first) = items.first().map(ext) else { return String::new() };
+    if items.iter().all(|p| ext(p) == first) { first } else { String::new() }
+}
+
 pub(crate) fn names_of_target(target: &ShellTarget) -> Vec<String> {
     match target {
         ShellTarget::One(p) | ShellTarget::Background(p) | ShellTarget::Desktop(p) => variable_names(std::slice::from_ref(p), p.parent().unwrap_or(p)),
@@ -3687,7 +3696,7 @@ pub fn load_shell_more(menu: WeakEntity<fluent_menu::MenuView>, target: ShellTar
     if inline && let Some(m) = menu.upgrade() {
         m.update(cx, |m, _| m.hold_back("more"));
     }
-    let _ = menu.update(cx, |m, _| m.expect_rows("sidebar"));
+    let _ = menu.update(cx, |m, _| m.expect_rows("sidebar", String::new()));
     let names = names_of_target(&target);
     let (tx, rx) = oneshot::channel();
     rf_win::sta::run_menu(move |owner| {
@@ -3917,7 +3926,7 @@ impl FolderView {
         } else {
             fluent_menu::show_context(menu, window.mouse_position(), window, cx)
         };
-        menu_view.update(cx, |m, _| m.expect_rows(if background { "device background" } else { "device items" }));
+        menu_view.update(cx, |m, _| m.expect_rows(if background { "device background" } else { "device items" }, String::new()));
         let target = match items.as_slice() {
             [] => ShellTarget::Background(PathBuf::from(&parsing)),
             [one] => ShellTarget::One(one.clone()),

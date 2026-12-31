@@ -355,7 +355,32 @@ const EDGE: f32 = 8.;
 /// Bound the entire wait through merging the shell rows, including Send to (issues 1998, 4146, 4058).
 const SHELL_WAIT: Duration = Duration::from_millis(120);
 /// How much higher Windows' rows made the menu itself the last time, for each kind of menu ([`MenuView::expect_rows`]).
-static ROOM: std::sync::LazyLock<parking_lot::Mutex<BTreeMap<&'static str, f32>>> = std::sync::LazyLock::new(Default::default);
+static ROOM: std::sync::LazyLock<parking_lot::Mutex<LateRows>> = std::sync::LazyLock::new(Default::default);
+
+/// The kind of a menu, and the type of the files it is for (empty where that says nothing: a folder, an empty space).
+type MenuKind = (&'static str, String);
+
+/// The heights behind [`ROOM`].
+///
+/// WHY by file type too (issue 7866, on 1.3.6-beta.3): a video has more of Windows' rows than a picture, so the first menu of an mp4
+/// after one of a jpg kept the picture's room free and had to scroll.
+#[derive(Default)]
+struct LateRows {
+    of_type: BTreeMap<MenuKind, f32>,
+    last: BTreeMap<&'static str, f32>,
+}
+
+impl LateRows {
+    fn remember(&mut self, kind: &MenuKind, h: f32) {
+        self.of_type.insert(kind.clone(), h);
+        self.last.insert(kind.0, h);
+    }
+
+    /// The last height for this type of file, else the last one of the same kind of menu, else nothing.
+    fn expected(&self, kind: &MenuKind) -> f32 {
+        self.of_type.get(kind).or_else(|| self.last.get(kind.0)).copied().unwrap_or(0.)
+    }
+}
 const HOVER_DELAY: Duration = Duration::from_millis(220);
 /// Delay before closing submenus after the pointer leaves every open menu panel (issue 6491).
 const LEAVE_DELAY: Duration = Duration::from_millis(300);
@@ -387,7 +412,7 @@ pub struct MenuView {
     /// Rows held back until their lazy items arrive (`hold_back`): added at the end, after a line, only when something came.
     held: std::collections::HashMap<&'static str, Item>,
     /// The kind of menu Windows' rows were asked for ([`MenuView::expect_rows`]).
-    kind: Option<&'static str>,
+    kind: Option<MenuKind>,
     /// The height of the rows just before Windows' rows came.
     own_h: f32,
     hover_gen: u64,
@@ -699,7 +724,7 @@ fn present_menu(mut state: HostState, window: &mut Window, cx: &mut App) {
             let waited = m.first_shell.take().is_some();
             let late_shell = waited || m.classic.is_some();
             let full_width = rows_may_join(late_shell, m.held.contains_key("more"), in_submenu);
-            let late = m.kind.filter(|_| waited).and_then(|kind| ROOM.lock().get(kind).copied()).unwrap_or(0.);
+            let late = m.kind.as_ref().filter(|_| waited).map_or(0., |kind| ROOM.lock().expected(kind));
             let h = popup_height(&m.root, !m.quick.is_empty(), &liquid::metrics(m.surface.glass()), m.bordered());
             let room = room_for_late_rows(f32::from(area.bottom()), f32::from(anchor.y), h, late);
             m.popup = Some(PopupState { anchor, area, display, wins, late_shell, full_width, room });
@@ -1593,8 +1618,9 @@ impl MenuView {
 
     /// Names the kind of menu Windows' rows were asked for. Menus of one kind get about as many rows each time, so the next one that
     /// opens before its rows are there knows how much room they take. Called before the menu is on the screen.
-    pub fn expect_rows(&mut self, kind: &'static str) {
-        self.kind = Some(kind);
+    /// `file_type`: the extension of the files it is for, empty where there is none.
+    pub fn expect_rows(&mut self, kind: &'static str, file_type: String) {
+        self.kind = Some((kind, file_type));
     }
 
     fn rows_height(&self) -> f32 {
@@ -1603,8 +1629,8 @@ impl MenuView {
     }
 
     fn remember_room(&self) {
-        if let Some(kind) = self.kind {
-            ROOM.lock().insert(kind, (self.rows_height() - self.own_h).max(0.));
+        if let Some(kind) = &self.kind {
+            ROOM.lock().remember(kind, (self.rows_height() - self.own_h).max(0.));
         }
     }
 
@@ -2751,6 +2777,20 @@ mod tests {
         assert_eq!(root_placement(-914., 0., -100., 260., Some((-268., 260.))), (-268., 260.));
         assert_eq!(root_placement(0., 914., 501., 300., Some((501., 90.))), (501., 300.));
         assert_eq!(root_placement(0., 1400., 501., 411., Some((501., 370.))), (501., 411.), "room below: no scroll bar");
+    }
+
+    /// Issue 7866: an mp4 after a jpg.
+    #[test]
+    fn late_rows_are_remembered_for_each_type_of_file() {
+        let of = |t: &str| ("files", t.to_string());
+        let mut rows = super::LateRows::default();
+        assert_eq!(rows.expected(&of("mp4")), 0.);
+        rows.remember(&of("mp4"), 512.);
+        rows.remember(&of("jpg"), 320.);
+        assert_eq!(rows.expected(&of("mp4")), 512., "The picture's menu in between changes nothing");
+        assert_eq!(rows.expected(&of("jpg")), 320.);
+        assert_eq!(rows.expected(&of("txt")), 320., "A type not seen yet: as the last menu of a file");
+        assert_eq!(rows.expected(&("folders", String::new())), 0.);
     }
 
     #[test]
