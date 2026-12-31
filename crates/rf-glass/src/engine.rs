@@ -3454,7 +3454,7 @@ mod tests {
         a.care = Care::Behind;
         e.wins.insert(1, a);
         e.last_activity = Instant::now();
-        assert_eq!(e.frame_wait_ms(), QUIET_WAIT_MS);
+        assert_eq!(e.frame_wait_ms(), rest::BEHIND_QUIET_WAIT_MS, "the same wait as on a quiet desktop with nothing in front");
         // recently active and something IS in front (the user may be dragging it): the short wait
         let mut b = settled_window(2, geo_at(500, 0, 400, 300, 1));
         b.care = Care::Front;
