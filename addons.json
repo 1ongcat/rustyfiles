@@ -814,7 +814,7 @@
     {
       "id": "obriva",
       "name": "Obriva",
-      "version": "0.2.0",
+      "version": "0.2.7",
       "license": "MIT",
       "by": "community",
       "author": "ItsJhonAlex",
@@ -822,13 +822,13 @@
       "source": "https://github.com/ItsJhonAlex/Obriva",
       "files": {
         "x64": {
-          "url": "https://github.com/ItsJhonAlex/Obriva/releases/download/v0.2.0/obriva-windows-x64.zip",
-          "sha256": "7ebadd88ff57701320b4d78bab5abf19b6a6ef24f6f5922eb825dc02a8d2da39",
-          "size": 6465080
+          "url": "https://github.com/ItsJhonAlex/Obriva/releases/download/v0.2.7/obriva-windows-x64.zip",
+          "sha256": "96b6afdcdf93e15c80a1869ad7824194cf153cea4e720cb65d88f8a13163e973",
+          "size": 6457696
         }
       },
       "uninstall": "--uninstall",
-      "icon": "https://github.com/ItsJhonAlex/Obriva/releases/download/v0.2.0/obriva.png",
+      "icon": "https://github.com/ItsJhonAlex/Obriva/releases/download/v0.2.7/obriva.png",
       "summary": "A local planner for tasks, projects, Kanban boards, a calendar and appointments, with reminders.",
       "description": "Obriva is a personal planner that keeps everything in a local SQLite database on your PC. Organize your work into spaces and projects, and view each project as a checklist or a Kanban board. Tasks can have priorities, due dates, tags, subtasks and repetition. Today shows what is overdue and what is coming up, the monthly calendar shows your tasks and timed appointments, and Windows notifications remind you before each appointment. Ctrl+K searches everything and runs commands, and Ctrl+Z undoes changes. It follows the rustyfiles look: theme, colours, accent, font, text size, language and window material. It saves a backup every day, and you can optionally let an assistant such as Cursor or Claude work with your data through MCP. It sends nothing over the network.",
       "usage": "Install it, then Open it. Create a space, add a project, and add tasks with Ctrl+N. Switch between Checklist and Kanban, or open Today (Ctrl+Shift+T) and Calendar (Ctrl+Shift+C). Settings (Ctrl+,) holds the language, theme, backups and assistant access. Data stays in %APPDATA%\\Obriva.",
