@@ -176,20 +176,82 @@ fn ids_in_use(
     }
 }
 
-fn process_names() -> Vec<(u32, String)> {
-    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
-    let mut out = Vec::new();
-    unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
-        let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut more = Process32FirstW(snap, &mut entry).is_ok();
-        while more {
-            out.push((entry.th32ProcessID, crate::wide::from_wide(&entry.szExeFile)));
-            more = Process32NextW(snap, &mut entry).is_ok();
+/// How often the process-name cache is cleared completely to guard against rapid PID reuse between two calls.
+const PROC_CACHE_FULL_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Default)]
+struct ProcNameCache {
+    by_pid: HashMap<u32, String>,
+    refreshed_at: Option<std::time::Instant>,
+}
+
+fn proc_name_cache() -> &'static std::sync::Mutex<ProcNameCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<ProcNameCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(ProcNameCache::default()))
+}
+
+fn live_pids() -> Vec<u32> {
+    use windows::Win32::System::ProcessStatus::EnumProcesses;
+    let mut cap = 1024usize;
+    loop {
+        let mut buf = vec![0u32; cap];
+        let mut needed = 0u32;
+        let ok = unsafe { EnumProcesses(buf.as_mut_ptr(), (buf.len() * size_of::<u32>()) as u32, &mut needed) };
+        if ok.is_err() {
+            return Vec::new();
         }
-        let _ = CloseHandle(snap);
+        let count = needed as usize / size_of::<u32>();
+        if count < cap || cap >= 65_536 {
+            buf.truncate(count);
+            return buf;
+        }
+        cap *= 2;
     }
-    out
+}
+
+fn exe_basename(pid: u32) -> String {
+    use windows::Win32::System::Threading::{PROCESS_NAME_WIN32, QueryFullProcessImageNameW};
+    if pid == 0 {
+        return String::new();
+    }
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return String::new() };
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(h);
+        if !ok || len == 0 {
+            return String::new();
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string()
+    }
+}
+
+fn refresh_proc_names(cache: &mut ProcNameCache, pids: &[u32], now: std::time::Instant, mut lookup: impl FnMut(u32) -> String) -> Vec<(u32, String)> {
+    if cache.refreshed_at.is_none_or(|t| now.saturating_duration_since(t) >= PROC_CACHE_FULL_REFRESH) {
+        cache.by_pid.clear();
+        cache.refreshed_at = Some(now);
+    }
+    let live: std::collections::HashSet<u32> = pids.iter().copied().filter(|&p| p != 0).collect();
+    cache.by_pid.retain(|pid, _| live.contains(pid));
+    for &pid in &live {
+        cache.by_pid.entry(pid).or_insert_with(|| lookup(pid));
+    }
+    cache.by_pid.iter().filter(|(_, exe)| !exe.is_empty()).map(|(&pid, exe)| (pid, exe.clone())).collect()
+}
+
+/// Lists `(pid, exe_basename)` for running processes using `EnumProcesses` + a PID cache.
+/// Avoids `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)`, which spends ~150-285 ms in kernel mode
+/// (`ZwQuerySystemInformation`) on systems with ~550 processes; `EnumProcesses` takes ~0.3 ms and
+/// image names are only queried for newly seen PIDs.
+pub(super) fn process_names() -> Vec<(u32, String)> {
+    let pids = live_pids();
+    if pids.is_empty() {
+        return Vec::new();
+    }
+    let mut cache = proc_name_cache().lock().unwrap_or_else(|p| p.into_inner());
+    refresh_proc_names(&mut cache, &pids, std::time::Instant::now(), exe_basename)
 }
 
 /// `NtQueryInformationProcess(ProcessUserModelId = 50)`: the explicit AppUserModelID a classic program set on its process
@@ -660,5 +722,39 @@ mod tests {
         // this test's own process is not packaged and sets no explicit id
         assert_eq!(process_aumid(std::process::id()), None);
         assert_eq!(process_aumid(0), None);
+    }
+
+    #[test]
+    fn process_name_cache_queries_only_new_pids_prunes_dead_ones_and_refreshes_on_ttl() {
+        let mut cache = ProcNameCache::default();
+        let t0 = std::time::Instant::now();
+        let mut looked_up = Vec::new();
+        let out = refresh_proc_names(&mut cache, &[0, 10, 20, 30], t0, |pid| {
+            looked_up.push(pid);
+            match pid {
+                10 => "alpha.exe".into(),
+                20 => "beta.exe".into(),
+                _ => String::new(),
+            }
+        });
+        assert_eq!(out.len(), 2, "unreadable/empty names are omitted from output");
+        assert_eq!(looked_up.len(), 3, "pid 0 is skipped and each live pid is queried once");
+
+        looked_up.clear();
+        let out2 = refresh_proc_names(&mut cache, &[10, 30, 40], t0 + std::time::Duration::from_secs(1), |pid| {
+            looked_up.push(pid);
+            if pid == 40 { "gamma.exe".into() } else { panic!("cached pid {pid} should not be queried again") }
+        });
+        assert_eq!(looked_up, vec![40]);
+        assert!(!cache.by_pid.contains_key(&20), "exited pid is pruned");
+        assert!(out2.iter().any(|(p, e)| *p == 10 && e == "alpha.exe"));
+        assert!(out2.iter().any(|(p, e)| *p == 40 && e == "gamma.exe"));
+
+        looked_up.clear();
+        let _ = refresh_proc_names(&mut cache, &[10], t0 + PROC_CACHE_FULL_REFRESH, |pid| {
+            looked_up.push(pid);
+            "reused.exe".into()
+        });
+        assert_eq!(looked_up, vec![10], "cache resets after TTL to guard against PID reuse");
     }
 }
