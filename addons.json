@@ -1421,7 +1421,7 @@
     {
       "id": "rustyfences",
       "name": "RustyFences",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "by": "community",
       "author": "MakotoPD",
       "license": "AGPL-3.0-only",
@@ -1429,18 +1429,18 @@
       "source": "https://github.com/MakotoPD/RustyFences",
       "files": {
         "x64": {
-          "url": "https://github.com/MakotoPD/RustyFences/releases/download/v0.1.0/rustyfences-0.1.0-x64.zip",
-          "sha256": "dd0b99fc179b220dce83d852ef09b23b76e2c81cd02d6b73e164ddea851e0015",
-          "size": 6513759
+          "url": "https://github.com/MakotoPD/RustyFences/releases/download/v0.1.1/rustyfences-0.1.1-x64.zip",
+          "sha256": "4f4301b649152dff318a28e1c2cba232b730a54060c7ffa85195a8ebc395b211",
+          "size": 6517310
         },
         "arm64": {
-          "url": "https://github.com/MakotoPD/RustyFences/releases/download/v0.1.0/rustyfences-0.1.0-arm64.zip",
-          "sha256": "431ce99e01bc18653c6d4c1a1297cebfb46b2c31a8763683d664661a525c8965",
-          "size": 6154093
+          "url": "https://github.com/MakotoPD/RustyFences/releases/download/v0.1.1/rustyfences-0.1.1-arm64.zip",
+          "sha256": "ecdcaaaec84bbe66aa73eee0cd2189b359322778772b3cfd1a2f111618e1f6c2",
+          "size": 6157733
         }
       },
       "uninstall": "--uninstall",
-      "icon": "https://github.com/MakotoPD/RustyFences/releases/download/v0.1.0/rustyfences.png",
+      "icon": "https://github.com/MakotoPD/RustyFences/releases/download/v0.1.1/rustyfences.png",
       "screenshots": [
         "https://raw.githubusercontent.com/MakotoPD/RustyFences/8fd1df4bd74b645166a5d439eaf665cef587fb26/assets/showcase/liquid-glass-dark.png",
         "https://raw.githubusercontent.com/MakotoPD/RustyFences/8fd1df4bd74b645166a5d439eaf665cef587fb26/assets/showcase/liquid-glass-light.png"
