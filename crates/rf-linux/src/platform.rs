@@ -1798,7 +1798,10 @@ pub mod fileactions {
             out.push(cmd("gsettings", &["set", "org.cinnamon.desktop.background", "picture-uri", &uri]));
         } else if named(&["mate"]) && has("gsettings") {
             out.push(cmd("gsettings", &["set", "org.mate.background", "picture-filename", &plain]));
-        } else if named(&["kde", "plasma"]) && has("qdbus") {
+        } else if named(&["kde", "plasma"])
+            // (Qt 6 has it under a name of its own, so a computer with Plasma 6 often has no `qdbus`, #8678)
+            && let Some(qdbus) = ["qdbus", "qdbus6", "qdbus-qt6"].into_iter().find(|p| has(p))
+        {
             // each desktop's background is its own plasma item: a script asks every one for its configuration.
             // The URI is percent-encoded, so no quote of the user's file name can end the script's string.
             let script = format!(
@@ -1811,7 +1814,10 @@ pub mod fileactions {
                 ),
                 uri
             );
-            out.push(cmd("qdbus", &["org.kde.plasmashell", "/PlasmaShell", "org.kde.PlasmaShell.evaluateScript", &script]));
+            out.push(cmd(qdbus, &["org.kde.plasmashell", "/PlasmaShell", "org.kde.PlasmaShell.evaluateScript", &script]));
+        } else if named(&["kde", "plasma"]) && has("plasma-apply-wallpaperimage") {
+            // Plasma's own tool, always there since 5.21; second, as it refuses a name with an apostrophe
+            out.push(cmd("plasma-apply-wallpaperimage", &[&plain]));
         } else if named(&["xfce", "xfce5"]) && has("xfconf-query") {
             out.push(cmd("xfconf-query", &["-c", "xfce4-desktop", "-p", "/backdrop/screen0/monitor0/workspace0/last-image", "-s", &plain]));
         } else if named(&["sway"]) && has("swaymsg") {
@@ -1979,6 +1985,19 @@ pub mod fileactions {
             assert_eq!(cmds[0].program, "qdbus");
             let script = cmds[0].args.last().unwrap();
             assert!(script.contains("org.kde.image") && script.contains("file:///tmp/a%20b.png"), "{script}");
+        }
+
+        #[test]
+        fn plasma_6_is_asked_through_the_tools_it_has() {
+            let p = Path::new("/tmp/a b.png");
+            for tool in [&["qdbus6", "feh"], &["qdbus-qt6", "feh"]] {
+                let cmds = wallpaper_commands(p, &["kde".into()], &tools(tool));
+                assert_eq!(cmds.len(), 1);
+                assert_eq!(cmds[0].program, tool[0]);
+                assert!(cmds[0].args.last().unwrap().contains("file:///tmp/a%20b.png"));
+            }
+            let own = wallpaper_commands(p, &["kde".into()], &tools(&["plasma-apply-wallpaperimage", "feh"]));
+            assert_eq!((own.len(), own[0].program.as_str(), argv(&own[0])), (1, "plasma-apply-wallpaperimage", vec!["/tmp/a b.png"]));
         }
 
         #[test]
