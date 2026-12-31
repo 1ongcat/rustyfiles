@@ -96,7 +96,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -840,16 +840,60 @@ impl<R: Read> Read for Counting<R> {
     }
 }
 
+/// The content of a gz or bz2 file: one compressed stream, or several one after another. Zeros after the last one are filling, as a
+/// tape or a disk image leaves it, and gzip and bzip2 pass over them: the decoders took them for a broken stream, and nothing was extracted.
+struct Members<R, D> {
+    /// The stream being read; none once the last one is over.
+    now: Option<D>,
+    open: fn(R) -> D,
+    back: fn(D) -> R,
+}
+
+impl<R: BufRead, D: Read> Members<R, D> {
+    fn new(from: R, open: fn(R) -> D, back: fn(D) -> R) -> Self {
+        Members { now: Some(open(from)), open, back }
+    }
+}
+
+impl<R: BufRead, D: Read> Read for Members<R, D> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while let Some(stream) = &mut self.now {
+            let n = stream.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            let Some(mut rest) = self.now.take().map(self.back) else { break };
+            loop {
+                let bytes = rest.fill_buf()?;
+                if bytes.is_empty() {
+                    return Ok(0);
+                }
+                let zeros = bytes.iter().take_while(|b| **b == 0).count();
+                let filling = zeros == bytes.len();
+                rest.consume(zeros);
+                if !filling {
+                    break;
+                }
+            }
+            self.now = Some((self.open)(rest));
+        }
+        Ok(0)
+    }
+}
+
 /// Opens the (decompressed) byte stream of a tar / single-file archive.
 fn open_stream(kind: Kind, path: &Path, counter: Rc<Cell<u64>>) -> Result<Box<dyn Read>> {
     let f = open_source(path).with_context(|| crate::tr::tr("Arşiv açılamadı: {path}").replace("{path}", &path.display().to_string()))?;
     let raw = BufReader::with_capacity(CHUNK, Counting { inner: f, n: counter });
     Ok(match kind {
         Kind::Tar => Box::new(raw),
-        Kind::TarGz | Kind::Gz => Box::new(BufReader::with_capacity(CHUNK, flate2::read::MultiGzDecoder::new(raw))),
+        Kind::TarGz | Kind::Gz => Box::new(BufReader::with_capacity(CHUNK, Members::new(raw, flate2::bufread::GzDecoder::new, flate2::bufread::GzDecoder::into_inner))),
         Kind::TarZst | Kind::Zst => Box::new(BufReader::with_capacity(CHUNK, zstd::Decoder::with_buffer(raw)?)),
         Kind::TarXz | Kind::Xz => Box::new(BufReader::with_capacity(CHUNK, lzma_rust2::XzReader::new(raw, true))),
-        Kind::TarBz2 | Kind::Bz2 => Box::new(BufReader::with_capacity(CHUNK, bzip2::read::MultiBzDecoder::new(raw))),
+        Kind::TarBz2 | Kind::Bz2 => Box::new(BufReader::with_capacity(CHUNK, Members::new(raw, bzip2::bufread::BzDecoder::new, bzip2::bufread::BzDecoder::into_inner))),
         Kind::Zip | Kind::SevenZ | Kind::Rar | Kind::Iso => unreachable!("not a stream format"),
     })
 }
@@ -4554,6 +4598,41 @@ mod tests {
         assert_eq!(dest.file_name().unwrap(), "p");
         extract(&tgz, &dest, &mut |_| {}, &|| false).unwrap();
         assert_eq!(fs::read(dest.join("k/x.txt")).unwrap(), b"abc");
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    /// Zeros after the end are filling, as a tape or a disk image leaves it: gzip and bzip2 pass over them.
+    #[test]
+    fn a_gz_or_bz2_filled_up_with_zeros_is_extracted() {
+        let out = tmp("padded");
+        let gz = |data: &[u8]| {
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            e.write_all(data).unwrap();
+            e.finish().unwrap()
+        };
+        let bz = |data: &[u8]| {
+            let mut e = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+            e.write_all(data).unwrap();
+            e.finish().unwrap()
+        };
+        for (name, one, two) in [("a.txt.gz", gz(b"one "), gz(b"two")), ("b.txt.bz2", bz(b"one "), bz(b"two"))] {
+            let path = out.join(name);
+            // (more zeros than are read at a time)
+            let zeros = vec![0; CHUNK * 2 + 5];
+            let extracted = |bytes: Vec<u8>| {
+                fs::write(&path, bytes).unwrap();
+                let dest = out.join(format!("{name} d"));
+                let _ = fs::remove_dir_all(&dest);
+                extract(&path, &dest, &mut |_| {}, &|| false)?;
+                Ok::<_, anyhow::Error>(fs::read(dest.join(&name[..5])).unwrap())
+            };
+            assert_eq!(extracted([&one[..], &two, &zeros].concat()).unwrap(), b"one two", "{name}");
+            assert_eq!(list(&path).unwrap().len(), 1, "{name}");
+            // anything else there is still an error, and so is a file that was cut
+            assert!(extracted([&one[..], b"what is this?"].concat()).is_err(), "{name}");
+            assert!(extracted([&one[..], &two[..two.len() - 3]].concat()).is_err(), "{name}");
+            assert!(extracted(Vec::new()).is_err(), "{name}");
+        }
         let _ = fs::remove_dir_all(&out);
     }
 
