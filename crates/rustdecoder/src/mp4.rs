@@ -979,7 +979,10 @@ fn parse_stsd(b: &[u8], t: &mut Track) -> Result<()> {
                 // QuickTime LPCM: flags 1 = float, 2 = big endian
                 b"lpcm" => Codec::Pcm { bits, float: lpcm_flags & 1 != 0, big_endian: lpcm_flags & 2 != 0 },
                 b"ipcm" | b"fpcm" => {
-                    let le = child(&kids, b"pcmC").and_then(|p| p.get(4)).is_some_and(|f| f & 1 != 0);
+                    let pcmc = child(&kids, b"pcmC").unwrap_or_default();
+                    let le = pcmc.get(4).is_some_and(|f| f & 1 != 0);
+                    // (the sample entry says 16 for any size: 24-bit sound was read as 16-bit and played as noise, #8670)
+                    let bits = pcmc.get(5).map_or(bits, |&b| u16::from(b));
                     Codec::Pcm { bits, float: &fourcc == b"fpcm", big_endian: !le }
                 }
                 _ => Codec::Other,

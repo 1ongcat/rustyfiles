@@ -134,6 +134,25 @@ fn mp2_and_mp3_sound_are_told_apart() {
     }
 }
 
+/// An MP4 says 16 bits for uncompressed sound of any size; the real size is in its `pcmC` box.
+#[test]
+fn uncompressed_mp4_sound_of_any_size_plays_as_in_ffmpeg() {
+    if !common::have_ffmpeg() {
+        eprintln!("skipped: ffmpeg not found");
+        return;
+    }
+    for codec in ["pcm_s16le", "pcm_s24le", "pcm_s24be", "pcm_s32le", "pcm_f32le", "pcm_f64le"] {
+        let clip = common::temp_dir().join(format!("s_{codec}.mp4"));
+        let made = std::process::Command::new("ffmpeg").args(["-y", "-v", "error", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=1", "-ac", "2", "-c:a", codec]).arg(&clip).status().unwrap();
+        assert!(made.success(), "{codec}");
+        let mut dec = rustdecoder::audio::AudioDecoder::open(&clip).unwrap_or_else(|e| panic!("{codec}: {e}")).expect("a sound track");
+        assert!((dec.info().duration - 1.0).abs() < 0.001, "{codec}: {} s", dec.info().duration);
+        let (ours, theirs) = (dec.decode_all().unwrap().1, common::av::ffmpeg_audio(&clip));
+        assert_eq!(ours.len(), theirs.len(), "{codec}: length");
+        assert!(ours == theirs, "{codec}: samples");
+    }
+}
+
 /// QuickTime writes 1 as the sample size of uncompressed sound and says the frame's size in the sample description only.
 #[test]
 fn quicktime_uncompressed_sound_is_read_whole() {
