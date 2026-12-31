@@ -1464,23 +1464,24 @@
     {
       "id": "rustyviewer",
       "name": "rustyviewer",
-      "version": "0.2.4",
+      "version": "0.3.5",
       "license": "MIT",
       "source": "https://github.com/imczars-exe/rustyviewer",
       "by": "community",
       "author": "imczars-exe",
       "experimental": true,
+      "uninstall": "--uninstall",
       "files": {
         "x64": {
-          "url": "https://github.com/imczars-exe/rustyviewer/releases/download/v0.2.4/rustyviewer-0.2.4-x64.zip",
-          "sha256": "f1cc441d27d134b4e7d147db828e5bddc644d366eb91a69f04f69dcd10be8daf",
-          "size": 312675
+          "url": "https://github.com/imczars-exe/rustyviewer/releases/download/v0.3.5/rustyviewer-0.3.5-x64.zip",
+          "sha256": "0443f1d69ba97d3229d0c3e778c0ba7aedb444607ab017419cddea5d846d4488",
+          "size": 2067150
         }
       },
-      "icon": "https://raw.githubusercontent.com/imczars-exe/rustyviewer/v0.2.4/assets/icono.png",
+      "icon": "https://raw.githubusercontent.com/imczars-exe/rustyviewer/v0.3.5/assets/icono.png",
       "summary": "A small, fast photo and video viewer",
-      "description": "Opens JPG, PNG, GIF, WebP, BMP, MP4, MKV, MOV, AVI and WebM with the codecs in Windows and follows the live appearance. Crops a photo and saves the copy where you choose. Moves a file to the Recycle Bin when you press Delete and confirm. No network requests, no settings, no registry changes. 10-bit H.264 and MKV with AC3 audio do not open.",
-      "usage": "Open it to browse your Pictures folder, or drop a file on the window. Removing it leaves nothing behind.",
+      "description": "Opens JPG, PNG, GIF, WebP, AVIF, BMP, HEIC, TIFF, ICO, JPEG XL, MP4, MKV, MOV, AVI and WebM and follows the live appearance. Some formats need Microsoft's free extensions. Crops, rotates, renames and shares. Delete moves the file to the Recycle Bin at once. No network requests of its own. Keeps volume and full screen in its own data folder and writes to the registry only if you register it as a viewer. 10-bit H.264 and MKV with AC3 audio do not open.",
+      "usage": "Open it to browse your Pictures folder, or drop a file on the window. Removing it deletes its registry entries and its data folder.",
       "locales": {
         "es-419": {
           "summary": "Visor de fotos y videos pequeño y rápido"
@@ -1490,8 +1491,8 @@
         },
         "fr-FR": {
           "summary": "Une petite visionneuse rapide de photos et de vidéos",
-          "description": "Ouvre les fichiers JPG, PNG, GIF, WebP, BMP, MP4, MKV, MOV, AVI et WebM avec les codecs de Windows et suit l’apparence en direct. Aucune requête réseau, aucun paramètre, aucune modification du Registre. Les vidéos H.264 10 bits et les fichiers MKV avec audio AC3 ne s’ouvrent pas.",
-          "usage": "Ouvrez-la pour parcourir votre dossier Images, ou déposez un fichier sur la fenêtre. La supprimer ne laisse rien derrière elle."
+          "description": "Ouvre les fichiers JPG, PNG, GIF, WebP, AVIF, BMP, HEIC, TIFF, ICO, JPEG XL, MP4, MKV, MOV, AVI et WebM et suit l’apparence en direct. Certains formats demandent les extensions gratuites de Microsoft. Recadre, pivote, renomme et partage. Suppr envoie aussitôt le fichier à la Corbeille. Aucune requête réseau de sa part. Garde le volume et le plein écran dans son propre dossier de données et n’écrit dans le Registre que si vous l’enregistrez comme visionneuse. Les vidéos H.264 10 bits et les fichiers MKV avec audio AC3 ne s’ouvrent pas.",
+          "usage": "Ouvrez-la pour parcourir votre dossier Images, ou déposez un fichier sur la fenêtre. La supprimer efface ses entrées du Registre et son dossier de données."
         }
       }
     },
