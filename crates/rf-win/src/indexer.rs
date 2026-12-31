@@ -283,8 +283,14 @@ fn clear_stuck(root: &Path) {
 
 struct Service {
     slots: Vec<Arc<Slot>>,
+    workers: Vec<Worker>,
+}
+
+/// The thread of one root, stopped on its own when the root's drive is plugged in again ([`drives_arrived`]).
+struct Worker {
+    root: PathBuf,
     cancel: Arc<AtomicBool>,
-    threads: Vec<std::thread::JoinHandle<()>>,
+    thread: std::thread::JoinHandle<()>,
 }
 
 static SERVICE: OnceLock<Mutex<Option<Service>>> = OnceLock::new();
@@ -302,52 +308,98 @@ fn file_for(dir: &Path, root: &Path) -> PathBuf {
 pub fn start(roots: Vec<PathBuf>, dir: PathBuf) {
     stop();
     let _ = std::fs::create_dir_all(&dir);
-    let cancel = Arc::new(AtomicBool::new(false));
-    let mut slots = Vec::new();
     wake();
-    for root in roots {
-        let journaled = crate::usn::query(&root).is_some();
-        let spinning = crate::drives::seek_penalty(&root) == Some(true);
-        let network = crate::drives::is_network_path(&root);
-        let cloud = !journaled && !network && is_cloud_drive(&root);
-        let slot = Arc::new(Slot {
-            file: file_for(&dir, &root),
-            root,
-            index: RwLock::new(None),
-            asleep: AtomicBool::new(false),
-            slept_entries: AtomicUsize::new(0),
-            state: AtomicU8::new(State::Building as u8),
-            dirty: Mutex::new(HashSet::new()),
-            changed_since_save: AtomicBool::new(false),
-            journaled,
-            spinning,
-            network,
-            cloud,
-            rescanning: AtomicBool::new(false),
-            ignore: dir.clone(),
-            save_lock: Mutex::new(()),
-            hold: Mutex::new(Hold::default()),
-            progress: Arc::new(AtomicUsize::new(0)),
-        });
-        // NTFS: the change journal says which folders changed, once a second (cheaper than a
-        // watcher on a whole drive, which a build floods with events, and it can't overflow)
-        if slot.journaled {
-            slots.push(slot);
-            continue;
-        }
-        // changed folders, collected from the start (a walk running meanwhile misses nothing:
-        // the fresh index is refreshed with them once it's swapped in)
-        slot.hold.lock().watcher = watch(&slot);
-        slots.push(slot);
+    let slots: Vec<Arc<Slot>> = roots.into_iter().map(|root| new_slot(root, &dir)).collect();
+    let workers = slots.iter().filter_map(work).collect();
+    *service().lock() = Some(Service { slots, workers });
+}
+
+fn new_slot(root: PathBuf, dir: &Path) -> Arc<Slot> {
+    let journaled = crate::usn::query(&root).is_some();
+    let spinning = crate::drives::seek_penalty(&root) == Some(true);
+    let network = crate::drives::is_network_path(&root);
+    let cloud = !journaled && !network && is_cloud_drive(&root);
+    let slot = Arc::new(Slot {
+        file: file_for(dir, &root),
+        root,
+        index: RwLock::new(None),
+        asleep: AtomicBool::new(false),
+        slept_entries: AtomicUsize::new(0),
+        state: AtomicU8::new(State::Building as u8),
+        dirty: Mutex::new(HashSet::new()),
+        changed_since_save: AtomicBool::new(false),
+        journaled,
+        spinning,
+        network,
+        cloud,
+        rescanning: AtomicBool::new(false),
+        ignore: dir.to_path_buf(),
+        save_lock: Mutex::new(()),
+        hold: Mutex::new(Hold::default()),
+        progress: Arc::new(AtomicUsize::new(0)),
+    });
+    // NTFS: the change journal says which folders changed, once a second (cheaper than a
+    // watcher on a whole drive, which a build floods with events, and it can't overflow)
+    if slot.journaled {
+        return slot;
     }
-    let mut threads = Vec::with_capacity(slots.len());
-    for slot in &slots {
-        let (slot, cancel) = (slot.clone(), cancel.clone());
-        if let Ok(h) = std::thread::Builder::new().name("rf-indexer".into()).spawn(move || run(slot, cancel)) {
-            threads.push(h);
-        }
+    // changed folders, collected from the start (a walk running meanwhile misses nothing:
+    // the fresh index is refreshed with them once it's swapped in)
+    slot.hold.lock().watcher = watch(&slot);
+    slot
+}
+
+fn work(slot: &Arc<Slot>) -> Option<Worker> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (root, slot, stop) = (slot.root.clone(), slot.clone(), cancel.clone());
+    let thread = std::thread::Builder::new().name("rf-indexer".into()).spawn(move || run(slot, stop)).ok()?;
+    Some(Worker { root, cancel, thread })
+}
+
+/// The drives `letters` were plugged in while the index runs: those of `roots` that are on them are indexed from now on, the
+/// other roots are not touched. A root that was indexed before its drive went away starts over from its saved index, as at the
+/// start of the program: its watcher ended with the drive, and another disk may have the letter now. (What the old one still had
+/// in memory is not saved: the saved index is brought up to date anyway.) Blocks until the old threads have ended.
+pub fn drives_arrived(letters: &[char], roots: Vec<PathBuf>, dir: &Path) {
+    let on_them = |root: &Path| letters.iter().any(|&l| on_drive(root, l));
+    let roots: Vec<PathBuf> = roots.into_iter().filter(|r| on_them(r)).collect();
+    if roots.is_empty() {
+        return;
     }
-    *service().lock() = Some(Service { slots, cancel, threads });
+    let (slots, workers): (Vec<Arc<Slot>>, Vec<Worker>) = {
+        let mut g = service().lock();
+        let Some(s) = g.as_mut() else { return };
+        let (slots, keep) = std::mem::take(&mut s.slots).into_iter().partition(|slot| on_them(&slot.root));
+        s.slots = keep;
+        let (workers, keep) = std::mem::take(&mut s.workers).into_iter().partition(|w| on_them(&w.root));
+        s.workers = keep;
+        (slots, workers)
+    };
+    end(&slots, workers);
+    let slots: Vec<Arc<Slot>> = roots.into_iter().map(|root| new_slot(root, dir)).collect();
+    let mut g = service().lock();
+    // (stopped meanwhile: the program is closing)
+    let Some(s) = g.as_mut() else { return };
+    for slot in slots {
+        log::info!("indexer: {} was plugged in", slot.root.display());
+        s.workers.extend(work(&slot));
+        s.slots.push(slot);
+    }
+}
+
+/// Stops the threads of `slots` and waits for them.
+fn end(slots: &[Arc<Slot>], workers: Vec<Worker>) {
+    for w in &workers {
+        w.cancel.store(true, Ordering::Relaxed);
+    }
+    for slot in slots {
+        // (the watcher's callback only holds the slot weakly, but the slot holds the watcher: let it go here)
+        let watcher = slot.hold.lock().watcher.take();
+        drop(watcher);
+    }
+    for w in workers {
+        let _ = w.thread.join();
+    }
 }
 
 /// Throws away the saved indexes in `dir` that were made while other folders were left out than `left_out` (the user's choices:
@@ -401,15 +453,7 @@ fn remove_saved(file: &Path) -> bool {
 /// Stops indexing (the indexes are dropped; saved files stay).
 pub fn stop() {
     if let Some(s) = service().lock().take() {
-        s.cancel.store(true, Ordering::Relaxed);
-        for slot in &s.slots {
-            // (the watcher's callback only holds the slot weakly, but the slot holds the watcher: let it go here)
-            let watcher = slot.hold.lock().watcher.take();
-            drop(watcher);
-        }
-        for h in s.threads {
-            let _ = h.join();
-        }
+        end(&s.slots, s.workers);
         for slot in &s.slots {
             save(slot);
         }
@@ -864,7 +908,7 @@ pub fn local_roots(hard_drives: bool) -> Vec<PathBuf> {
 
 /// The roots of the drive letters the user picked (Settings): every listed letter that is
 /// mounted, whatever its kind — a letter asked for by name is indexed even when it is a USB
-/// disk or a share. A letter that is not mounted now is left out (and comes back when it is).
+/// disk or a share. A letter that is not mounted now is left out (and comes in when it is: [`drives_arrived`]).
 pub fn roots_for_letters(letters: &[String]) -> Vec<PathBuf> {
     let want: HashSet<String> = letters
         .iter()
