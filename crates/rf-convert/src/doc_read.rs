@@ -1661,6 +1661,15 @@ fn heading_level(style_id_lower: &str, name_lower: &str) -> Option<u8> {
     None
 }
 
+/// The whole address of a link of a Word file. Word keeps what stands after the `#`, the place on the page, apart from the rest
+/// (issue #8666).
+fn link_to(address: String, place: Option<&str>) -> String {
+    match place {
+        Some(place) if !place.is_empty() && !address.contains('#') => format!("{address}#{place}"),
+        _ => address,
+    }
+}
+
 /// Changes `s` by the properties of a run or of a character style.
 fn docx_look(rpr: roxmltree::Node<'_, '_>, s: &mut Style) {
     let on = |name: &str| rpr.children().find(|c| is_el(*c, name)).map(|c| !matches!(attr(c, "val"), Some("0" | "false" | "off")));
@@ -1739,8 +1748,10 @@ fn docx_runs(parent: roxmltree::Node<'_, '_>, style: &Style, spans: &mut Vec<Spa
                                 if t.get(..9).is_some_and(|f| f.eq_ignore_ascii_case("HYPERLINK")) {
                                     let url = t[9..].trim().trim_matches('"').trim().to_string();
                                     let url = url.split('"').next().unwrap_or("").to_string();
-                                    if !url.is_empty() && !t.contains("\\l ") {
-                                        field_link = Some(url);
+                                    let place = t.split_once("\\l ").and_then(|(_, p)| p.trim_start().trim_start_matches('"').split('"').next());
+                                    // (a link to a place in the document itself names no address: its switch comes first)
+                                    if !url.is_empty() && !url.starts_with('\\') {
+                                        field_link = Some(link_to(url, place));
                                     }
                                 }
                             }
@@ -1775,9 +1786,7 @@ fn docx_runs(parent: roxmltree::Node<'_, '_>, style: &Style, spans: &mut Vec<Spa
             "hyperlink" => {
                 let mut s = style.clone();
                 if let Some((target, true)) = attr(n, "id").and_then(|id| cx.rels.get(id)).cloned() {
-                    s.link = Some(target);
-                } else if let Some(a) = attr(n, "anchor") {
-                    let _ = a;
+                    s.link = Some(link_to(target, attr(n, "anchor")));
                 }
                 docx_runs(n, &s, spans, images, cx);
             }
@@ -2754,6 +2763,34 @@ mod tests {
         let text: Vec<(String, bool)> = d.blocks.iter().map(|b| if let Block::Para(s) = b { (spans_text(s), s[0].bold) } else { panic!("{b:?}") }).collect();
         let text: Vec<(&str, bool)> = text.iter().map(|(t, b)| (t.as_str(), *b)).collect();
         assert_eq!(text, [("CPU", true), ("a chip", false), ("RAM", true), ("memory", false), ("DDR", true), ("a kind", false)]);
+    }
+
+    #[test]
+    fn a_link_of_a_word_file_leads_to_its_place_on_the_page() {
+        use std::io::Write as _;
+        let run = |t: &str| format!("<w:r><w:t>{t}</w:t></w:r>");
+        let mark = |kind: &str| format!("<w:r><w:fldChar w:fldCharType=\"{kind}\"/></w:r>");
+        let field = |code: &str| format!("<w:p>{}<w:r><w:instrText> {code} </w:instrText></w:r>{}{}{}</w:p>", mark("begin"), mark("separate"), run("x"), mark("end"));
+        let link = |id: &str, more: &str| format!("<w:p><w:hyperlink r:id=\"{id}\"{more}>{}</w:hyperlink></w:p>", run("x"));
+        let body = [
+            link("a", " w:anchor=\"use\""),
+            link("a", ""),
+            link("b", " w:anchor=\"use\""),
+            field("HYPERLINK \"https://a.example/page\" \\l \"use\""),
+            field("HYPERLINK \"https://a.example/page\" \\o \"a tip\""),
+            field("HYPERLINK \\l \"use\""),
+            format!("<w:p><w:hyperlink w:anchor=\"use\">{}</w:hyperlink></w:p>", run("x")),
+        ];
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        z.start_file("word/_rels/document.xml.rels", zip::write::SimpleFileOptions::default()).unwrap();
+        let rel = |id: &str, to: &str| format!("<Relationship Id=\"{id}\" Type=\"x/hyperlink\" Target=\"{to}\" TargetMode=\"External\"/>");
+        write!(z, "<Relationships>{}{}</Relationships>", rel("a", "https://a.example/page"), rel("b", "https://a.example/page#top")).unwrap();
+        z.start_file("word/document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        write!(z, "<w:document xmlns:w=\"w\" xmlns:r=\"r\"><w:body>{}</w:body></w:document>", body.concat()).unwrap();
+        let d = docx(&z.finish().unwrap().into_inner()).unwrap();
+        let links: Vec<Option<&str>> = d.blocks.iter().map(|b| if let Block::Para(s) = b { s[0].link.as_deref() } else { panic!("{b:?}") }).collect();
+        let (whole, page) = (Some("https://a.example/page#use"), Some("https://a.example/page"));
+        assert_eq!(links, [whole, page, Some("https://a.example/page#top"), whole, page, None, None]);
     }
 
     #[test]
