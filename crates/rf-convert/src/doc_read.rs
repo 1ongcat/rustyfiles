@@ -251,6 +251,13 @@ fn trim_code(blocks: &mut [Block]) {
     }
 }
 
+/// The reading that stands above a word in Japanese and Chinese texts (furigana, pinyin), as words of the line: in brackets after its
+/// word, as a browser that cannot set it above shows it. Nothing for an empty one (issue #8634).
+pub(crate) fn reading(words: &str) -> String {
+    let words = collapse_ws(words.trim());
+    if words.is_empty() { words } else { format!("({words})") }
+}
+
 fn spans_blank(spans: &[Span]) -> bool {
     spans.iter().all(|s| s.text.trim().is_empty())
 }
@@ -810,6 +817,11 @@ fn parse_html(html: &str) -> Vec<Node> {
                     }
                 }
             }
+            "rt" | "rp" => {
+                if stack.last().is_some_and(|e| matches!(e.name.as_str(), "rt" | "rp")) {
+                    close_top(&mut stack, &mut root);
+                }
+            }
             "p" | "div" | "ul" | "ol" | "table" | "pre" | "blockquote" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "hr" | "dl" | "section" | "article" => {
                 if stack.last().is_some_and(|e| e.name == "p") {
                     close_top(&mut stack, &mut root);
@@ -1207,6 +1219,12 @@ fn html_run(nodes: &[Node], out: &mut Vec<Block>, cur: &mut Vec<Span>, style: &S
             "li" | "tr" | "td" | "th" | "caption" => {
                 flush(cur, out);
                 html_blocks(&e.kids, out, style, pre, cx);
+            }
+            // (a page can bring the brackets around a reading itself, in `<rp>`)
+            "rt" if !nodes.iter().any(|n| matches!(n, Node::El(e) if e.name == "rp")) => {
+                let mut words = String::new();
+                html_text(&e.kids, &mut words);
+                cur.push(style.span(&reading(&words)));
             }
             _ => html_run(&e.kids, out, cur, style, pre, cx),
         }
@@ -1706,7 +1724,7 @@ fn docx_runs(parent: roxmltree::Node<'_, '_>, style: &Style, spans: &mut Vec<Spa
                 for c in n.children().filter(|c| c.is_element()) {
                     match c.tag_name().name() {
                         // (text the writer hid: Word neither shows nor prints it)
-                        "t" | "tab" | "br" | "cr" | "noBreakHyphen" | "sym" | "drawing" | "pict" | "object" if hidden => {}
+                        "t" | "tab" | "br" | "cr" | "noBreakHyphen" | "sym" | "ruby" | "drawing" | "pict" | "object" if hidden => {}
                         "sym" => match attr(c, "char").and_then(|v| u32::from_str_radix(v, 16).ok()).and_then(|code| symbol_char(attr(c, "font").unwrap_or(""), code)) {
                             Some(sign) => spans.push(s.span(&sign.to_string())),
                             None => cx.lost.other("some characters of a symbol font are not carried"),
@@ -1723,6 +1741,15 @@ fn docx_runs(parent: roxmltree::Node<'_, '_>, style: &Style, spans: &mut Vec<Spa
                             }
                         }
                         "noBreakHyphen" => spans.push(s.span("-")),
+                        // (a word with its reading above it: Word keeps both in here, the word as runs of its own)
+                        "ruby" => {
+                            let part = |name: &str| c.children().find(|x| is_el(*x, name));
+                            if let Some(word) = part("rubyBase") {
+                                docx_runs(word, &s, spans, images, cx);
+                            }
+                            let words: String = part("rt").into_iter().flat_map(|x| x.descendants()).filter(|x| is_el(*x, "t")).filter_map(|x| x.text()).collect();
+                            spans.push(s.span(&reading(&words)));
+                        }
                         "instrText" => {
                             if let Some(t) = c.text() {
                                 instr.push_str(t);
@@ -2213,6 +2240,7 @@ fn odt_inline(parent: roxmltree::Node<'_, '_>, style: &Style, spans: &mut Vec<Sp
             "tab" => spans.push(style.span("    ")),
             "line-break" => spans.push(Span::line_break()),
             "note" => cx.lost.footnotes = true,
+            "ruby-text" => spans.push(style.span(&reading(&n.descendants().filter(|x| x.is_text()).filter_map(|x| x.text()).collect::<String>()))),
             // (a picture's or a shape's own title and description; `text:title`, a field, is words of the page)
             "desc" | "title" if n.tag_name().namespace().is_some_and(|ns| ns.contains("svg")) => {}
             "image" => {
@@ -2254,6 +2282,35 @@ mod tests {
         let d = odt(&z.finish().unwrap().into_inner()).unwrap();
         let text: Vec<String> = d.blocks.iter().map(|b| if let Block::Para(s) = b { spans_text(s) } else { panic!("{b:?}") }).collect();
         assert_eq!(text, kinds.map(|k| [k.to_string(), format!("entry of {k}")]).concat());
+    }
+
+    /// The Word and the ODT text are as LibreOffice writes them, the pages with and without brackets and end tags.
+    #[test]
+    fn a_word_with_its_reading_above_it_keeps_both() {
+        use std::io::Write as _;
+        let file = |name: &str, text: &str| {
+            let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            z.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            z.write_all(text.as_bytes()).unwrap();
+            z.finish().unwrap().into_inner()
+        };
+        let run = |t: &str| format!("<w:r><w:t>{t}</w:t></w:r>");
+        let ruby = format!("<w:r><w:ruby><w:rubyPr/><w:rt>{}</w:rt><w:rubyBase>{}</w:rubyBase></w:ruby></w:r>", run("かんじ"), run("漢字"));
+        let word = format!("<w:document xmlns:w=\"w\"><w:body><w:p>{}{ruby}{}</w:p></w:body></w:document>", run("これは"), run("です。"));
+        let odt_ruby = "<t:ruby><t:ruby-base>漢字</t:ruby-base><t:ruby-text>かんじ</t:ruby-text></t:ruby>";
+        let odt_text = format!("<o:c xmlns:o=\"o\" xmlns:t=\"t\"><o:text><t:p>これは{odt_ruby}です。</t:p></o:text></o:c>");
+        let page = |ruby: &str| html(&format!("<p>これは<ruby>{ruby}</ruby>です。</p>"), None);
+        let all = [
+            docx(&file("word/document.xml", &word)).unwrap(),
+            odt(&file("content.xml", &odt_text)).unwrap(),
+            page("漢字<rt>かんじ</rt>"),
+            page("漢字<rp>(</rp><rt>かんじ</rt><rp>)</rp>"),
+            page("漢字<rp>(<rt>かんじ<rp>)"),
+        ];
+        for d in all {
+            assert!(matches!(&d.blocks[..], [Block::Para(s)] if spans_text(s) == "これは漢字(かんじ)です。"), "{:?}", d.blocks);
+        }
+        assert!(matches!(&page("漢<rt>かん<rt></rt>").blocks[..], [Block::Para(s)] if spans_text(s) == "これは漢(かん)です。"));
     }
 
     #[test]
