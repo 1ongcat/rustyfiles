@@ -1333,15 +1333,15 @@
       "source": "https://github.com/UCursor/hasp",
       "files": {
         "x64": {
-          "url": "https://github.com/UCursor/hasp/releases/download/v0.7.1/hasp-windows-x86_64.zip",
-          "sha256": "0bd473c718b4e691015cd9422b41e96ebc98ba43292621134698818e22d9a40e",
-          "size": 508953
+          "url": "https://github.com/UCursor/hasp/releases/download/v0.7.1/toolbx-plus-x64.zip",
+          "sha256": "aed3881c9c065c4aef4a87fc28ca5ef57ef3563db10470df8946fd5ada44d45b",
+          "size": 509138
         }
       },
       "uninstall": "--uninstall",
       "icon": "https://raw.githubusercontent.com/UCursor/hasp/v0.7.1/assets/toolbx-plus-256.png",
       "summary": "Fast, offline utility tools for designers and AI workflows: color picker, ruler, screen zoom, element pin, shortcut guide, and app launcher.",
-      "description": "hasp (formerly toolbx+) is a fast, 100% offline native Rust utility suite for designers and AI workflows. Includes an exact color picker, UI-wrapping screen ruler, smooth whole-screen bilinear zoom, Element Pin (multi-select UI controls with PNG crops and AI-readable uimap/1 code wireframes), a translucent Ctrl/Alt hold shortcut guide, and a searchable Start Menu app launcher. Follows rustyfiles' look.json live with zero network calls, zero telemetry, zero background keyhooks, and no WebView runtime.",
+      "description": "hasp (formerly toolbx+) is a fast, 100% offline native Rust utility suite for designers and AI workflows. Includes an exact color picker, UI-wrapping screen ruler, smooth whole-screen bilinear zoom, Element Pin (multi-select UI controls with PNG crops and AI-readable uimap/1 text maps saved under %LOCALAPPDATA%\\toolbx-plus\\pins by default), a translucent Ctrl/Alt hold shortcut guide, and a searchable Start Menu app launcher. Uses a local Ctrl/Alt key hook (WH_KEYBOARD_LL) only for the hold-key shortcut guide and while the color picker is open; it stores no keys and sends nothing. Follows rustyfiles' look.json live with zero network calls, zero telemetry, and no WebView runtime.",
       "usage": "Install it and open it from rustyfiles or the tray icon. Defaults: Alt+Q Color Picker, Alt+W Ruler, Alt+E Screen Zoom, Alt+X Element Pin, Alt+D App Launcher. Every shortcut can be rebound or turned off individually. Hold Ctrl or Alt without moving the mouse to view shortcuts. In Element Pin, click controls to pin, press N for a note, Ctrl+C or Enter to copy, or Esc / shake / triple-click for the white cancel bubble.",
       "screenshots": [
         "https://raw.githubusercontent.com/UCursor/hasp/v0.7.1/assets/screenshots/onboarding.png",
