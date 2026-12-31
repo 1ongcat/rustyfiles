@@ -1306,7 +1306,7 @@ fn html_table(table: &El, style: &Style, pictures: &mut Vec<Block>, cx: &mut Htm
 
 struct DocxCx {
     zip: Zip,
-    /// relationship id → (target, external)
+    /// relationship id → (target, external); one that is not external is a file of the container
     rels: HashMap<String, (String, bool)>,
     /// style id → (name lower-case, outline level from its paragraph properties)
     styles: HashMap<String, String>,
@@ -1331,17 +1331,33 @@ pub fn docx(bytes: &[u8]) -> anyhow::Result<Document> {
     if zip_read(&mut cx.zip, "EncryptedPackage").is_some() || zip_read(&mut cx.zip, "\u{6}DataSpaces/DataSpaceMap").is_some() {
         bail!("the document is protected with a password");
     }
-    let main = zip_text(&mut cx.zip, "word/document.xml").context("this is not a Word document (word/document.xml is missing)")?;
-    if let Some(r) = zip_text(&mut cx.zip, "word/_rels/document.xml.rels") {
+    // (the container says which file holds the text: Word on Office 365 can name it `word/document2.xml`, issue #8594)
+    let named = zip_text(&mut cx.zip, "_rels/.rels").and_then(|r| {
+        let d = xml(&r).ok()?;
+        let main = d.descendants().find(|n| is_el(*n, "Relationship") && attr(*n, "Type").is_some_and(|t| t.ends_with("/officeDocument")))?;
+        Some(resolve_in_zip("", attr(main, "Target")?))
+    });
+    let main_name = named.filter(|name| cx.zip.index_for_name(name).is_some()).unwrap_or_else(|| "word/document.xml".to_string());
+    let main = zip_text(&mut cx.zip, &main_name).context("this is not a Word document (word/document.xml is missing)")?;
+    // the files that go with the text (its styles, its lists) have a number in their names then too
+    let mut parts: HashMap<String, String> = HashMap::new();
+    let (folder, name) = main_name.rsplit_once('/').unwrap_or(("", &main_name));
+    if let Some(r) = zip_text(&mut cx.zip, format!("{folder}/_rels/{name}.rels").trim_start_matches('/')) {
         if let Ok(d) = xml(&r) {
             for n in d.descendants().filter(|n| is_el(*n, "Relationship")) {
                 if let (Some(id), Some(target)) = (attr(n, "Id"), attr(n, "Target")) {
-                    cx.rels.insert(id.to_string(), (target.to_string(), attr(n, "TargetMode") == Some("External")));
+                    let external = attr(n, "TargetMode") == Some("External");
+                    let target = if external { target.to_string() } else { resolve_in_zip(&main_name, target) };
+                    if let Some(kind) = attr(n, "Type").and_then(|t| t.rsplit('/').next()) {
+                        parts.insert(kind.to_string(), target.clone());
+                    }
+                    cx.rels.insert(id.to_string(), (target, external));
                 }
             }
         }
     }
-    if let Some(s) = zip_text(&mut cx.zip, "word/styles.xml") {
+    let part = |kind: &str| parts.get(kind).cloned().unwrap_or_else(|| format!("word/{kind}.xml"));
+    if let Some(s) = zip_text(&mut cx.zip, &part("styles")) {
         if let Ok(d) = xml(&s) {
             // style id → (the style it is based on, its own outline level: 9 is body text)
             let mut bases: HashMap<String, (String, Option<u8>)> = HashMap::new();
@@ -1397,7 +1413,7 @@ pub fn docx(bytes: &[u8]) -> anyhow::Result<Document> {
             }
         }
     }
-    if let Some(s) = zip_text(&mut cx.zip, "word/numbering.xml") {
+    if let Some(s) = zip_text(&mut cx.zip, &part("numbering")) {
         if let Ok(d) = xml(&s) {
             for a in d.descendants().filter(|n| is_el(*n, "abstractNum")) {
                 let aid = attr(a, "abstractNumId").unwrap_or("").to_string();
@@ -1438,13 +1454,13 @@ pub fn docx(bytes: &[u8]) -> anyhow::Result<Document> {
     docx_body(body, &mut blocks, &mut cx);
     trim_code(&mut blocks);
     // what the model does not hold
-    if let Some(f) = zip_text(&mut cx.zip, "word/footnotes.xml") {
+    if let Some(f) = zip_text(&mut cx.zip, &part("footnotes")) {
         if let Ok(d) = xml(&f) {
             let real = d.descendants().any(|n| is_el(n, "footnote") && attr(n, "type").is_none() && n.descendants().any(|t| is_el(t, "t") && t.text().is_some_and(|x| !x.trim().is_empty())));
             cx.lost.footnotes |= real;
         }
     }
-    if let Some(f) = zip_text(&mut cx.zip, "word/endnotes.xml") {
+    if let Some(f) = zip_text(&mut cx.zip, &part("endnotes")) {
         if let Ok(d) = xml(&f) {
             let real = d.descendants().any(|n| is_el(n, "endnote") && attr(n, "type").is_none() && n.descendants().any(|t| is_el(t, "t") && t.text().is_some_and(|x| !x.trim().is_empty())));
             cx.lost.footnotes |= real;
@@ -1462,7 +1478,7 @@ pub fn docx(bytes: &[u8]) -> anyhow::Result<Document> {
     if hf {
         cx.lost.other("headers and footers are not carried");
     }
-    if zip_text(&mut cx.zip, "word/comments.xml").is_some_and(|t| t.contains("<w:comment ")) {
+    if zip_text(&mut cx.zip, &part("comments")).is_some_and(|t| t.contains("<w:comment ")) {
         cx.lost.other("comments are not carried");
     }
     // the page the document was set on: the last section properties in the body carry its size, and Word
@@ -1830,8 +1846,7 @@ fn docx_picture(drawing: roxmltree::Node<'_, '_>, images: &mut Vec<Image>, cx: &
                 cx.lost.remote_pictures += 1;
                 continue;
             }
-            let path = resolve_in_zip("word/document.xml", &target);
-            match zip_read(&mut cx.zip, &path).and_then(|b| image_from_bytes(b, alt)) {
+            match zip_read(&mut cx.zip, &target).and_then(|b| image_from_bytes(b, alt)) {
                 Some(img) => images.push(img),
                 None => cx.lost.pictures += 1,
             }
@@ -2239,6 +2254,32 @@ mod tests {
         let d = odt(&z.finish().unwrap().into_inner()).unwrap();
         let text: Vec<String> = d.blocks.iter().map(|b| if let Block::Para(s) = b { spans_text(s) } else { panic!("{b:?}") }).collect();
         assert_eq!(text, kinds.map(|k| [k.to_string(), format!("entry of {k}")]).concat());
+    }
+
+    #[test]
+    fn a_word_file_whose_text_has_another_file_name_is_read_with_its_styles_and_pictures() {
+        use std::io::Write as _;
+        let mut png = Cursor::new(Vec::new());
+        image::RgbaImage::new(3, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let kinds = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let rel = |id: &str, kind: &str, target: &str| format!("<Relationship Id=\"{id}\" Type=\"{kinds}/{kind}\" Target=\"{target}\"/>");
+        let rels = |all: String| format!("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{all}</Relationships>");
+        let w = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"";
+        let picture = "<w:p><w:r><w:drawing><a:blip xmlns:a=\"a\" xmlns:r=\"r\" r:embed=\"rId2\"/></w:drawing></w:r></w:p>";
+        for (main, styles) in [("word/document2.xml", "styles2.xml"), ("word/document.xml", "styles.xml")] {
+            let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let mut put = |name: &str, bytes: &[u8]| {
+                z.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                z.write_all(bytes).unwrap();
+            };
+            put("_rels/.rels", rels(rel("rId1", "officeDocument", &format!("/{main}"))).as_bytes());
+            put(&main.replace("word/", "word/_rels/").replace(".xml", ".xml.rels"), rels(rel("rId1", "styles", styles) + &rel("rId2", "image", "media/a.png")).as_bytes());
+            put(&format!("word/{styles}"), format!("<w:styles {w}><w:style w:type=\"paragraph\" w:styleId=\"a1\"><w:name w:val=\"heading 2\"/></w:style></w:styles>").as_bytes());
+            put("word/media/a.png", png.get_ref());
+            put(main, format!("<w:document {w}><w:body><w:p><w:pPr><w:pStyle w:val=\"a1\"/></w:pPr><w:r><w:t>Plan</w:t></w:r></w:p>{picture}</w:body></w:document>").as_bytes());
+            let d = docx(&z.finish().unwrap().into_inner()).unwrap();
+            assert!(matches!(&d.blocks[..], [Block::Heading(2, s), Block::Image(i)] if spans_text(s) == "Plan" && i.width == 3), "{main}: {:?}", d.blocks);
+        }
     }
 
     #[test]
