@@ -178,6 +178,15 @@
 | `search $FIX/tree_2k content_probe_token` | `20.0 ± 1.2 ms` | **`18.4 ± 0.8 ms`** | **`-8.0%`** | 2,000 純文字檔全量 NEON + 平行 `MDQuery` |
 | `search /Volumes/XG6/handmade Cargo.toml` | `905.9 ± 10.1 ms` | **`352.1 ± 22.1 ms`** | **`-61.1%`** (**`2.57×`**) | 消除等 `mds` 同步 IPC 的 ~550 ms 空等，同時保留檔名 + NEON + Spotlight 內容命中 |
 
+### 8.3 ARM64 NEON 64-byte 4× 展開 + 首尾雙位元組 Prefilter + `vminvq_u8` NUL 探針
+
+*(升級 `namequery.rs`：`contains_ascii_ci_neon` 改為 64-byte 4× 展開 + 首尾雙位元組 `first`/`last` prefilter、`has_nul_byte_neon` 改用 64-byte 4× `vminq_u8`/`vminvq_u8`；新增 `text_100m` fixture = 100 × 1 MiB 純文字檔最壞情況全量掃描；`cargo test` 50/50 全過)*
+
+| 指令 | Wall Time (mean ± σ) | 有效吞吐量 | Sys (ms) | Peak RSS (MiB) | Cycles (M) | IPC | Energy (mJ) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `search $FIX/text_100m needle_never_found_token` *(100 MiB 全掃)* | **`17.0 ± 0.8 ms`** | **`5.88 GB/s`** *(含程序啟動+mmap)* | `6.5` | **`9.8`** | `67.3` | **`3.44`** | **`84.4`** |
+| `search $FIX/tree_2k content_probe_token` *(2k 小檔)* | **`18.0 ± 0.8 ms`** | `111k files/s` | `85.2` | `9.6` | `356.8` | `1.24` | `254.0` |
+
 > **關鍵結論**：
 > - **`DiskScan` 更準且更快**：加入 APFS clone 去重與 `SF_DATALESS` 跳過後，`/Volumes/XG6/handmade` 掃描壓到 **`406.1 ms`**（比 Baseline 快 **16.9%**、Peak RSS 省 **24.0%**、能耗砍 **34.0%**）。
 > - **內容搜尋反超 Baseline 純檔名搜尋**：把 `MDQuery` 改為非同步 + 80 ms 寬限後，`/Volumes/XG6/handmade` 同時跑檔名 + Spotlight + NEON 內容搜尋只需 **`352.1 ms`**，比原本只搜檔名的 Baseline（`460.8 ms`）還快 **23.6%**，Sys 時間少 **78.5%**、Cycles 少 **75.6%**、能耗省 **28.1%**。

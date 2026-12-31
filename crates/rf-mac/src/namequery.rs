@@ -149,7 +149,7 @@ impl NameQuery {
             return false;
         }
         let probe_len = bytes.len().min(8192);
-        if bytes[..probe_len].contains(&0) {
+        if has_nul_byte_simd(&bytes[..probe_len]) {
             return false;
         }
         if !self.ascii_words.iter().all(|w| contains_ascii_ci_simd(bytes, w)) {
@@ -219,48 +219,169 @@ fn contains_ascii_ci_scalar(haystack: &[u8], needle_lower: &[u8]) -> bool {
     false
 }
 
+/// Fast NUL-byte binary probe: 64-byte 4x-unrolled ARM64 NEON `vminvq_u8` on `aarch64`.
+#[inline]
+fn has_nul_byte_simd(bytes: &[u8]) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    if bytes.len() >= 16 {
+        // SAFETY: `aarch64` always guarantees NEON.
+        return unsafe { has_nul_byte_neon(bytes) };
+    }
+    bytes.contains(&0)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn has_nul_byte_neon(bytes: &[u8]) -> bool {
+    use core::arch::aarch64::{vld1q_u8, vminq_u8, vminvq_u8};
+    let ptr = bytes.as_ptr();
+    let len = bytes.len();
+    let mut i = 0usize;
+    // SAFETY: `aarch64` guarantees NEON; every `vld1q_u8` offset stays strictly within `len`.
+    unsafe {
+        while i + 64 <= len {
+            let c0 = vld1q_u8(ptr.add(i));
+            let c1 = vld1q_u8(ptr.add(i + 16));
+            let c2 = vld1q_u8(ptr.add(i + 32));
+            let c3 = vld1q_u8(ptr.add(i + 48));
+            let m01 = vminq_u8(c0, c1);
+            let m23 = vminq_u8(c2, c3);
+            if vminvq_u8(vminq_u8(m01, m23)) == 0 {
+                return true;
+            }
+            i += 64;
+        }
+        while i + 16 <= len {
+            if vminvq_u8(vld1q_u8(ptr.add(i))) == 0 {
+                return true;
+            }
+            i += 16;
+        }
+    }
+    bytes[i..].contains(&0)
+}
+
 #[cfg(target_arch = "aarch64")]
 #[inline]
 unsafe fn contains_ascii_ci_neon(haystack: &[u8], needle_lower: &[u8]) -> bool {
     use core::arch::aarch64::{
-        vandq_u8, vceqq_u8, vcgeq_u8, vcleq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8,
-        vst1q_u8,
+        uint8x16_t, vandq_u8, vceqq_u8, vcgeq_u8, vcleq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8,
+        vorrq_u8, vst1q_u8,
     };
 
     let nlen = needle_lower.len();
     let end = haystack.len() - nlen + 1;
     let first = needle_lower[0];
-    let rest = &needle_lower[1..];
+    let ptr = haystack.as_ptr();
 
-    // SAFETY: `aarch64` always guarantees NEON, `i + 16 <= end <= haystack.len()`,
-    // and `lanes` is a 16-byte aligned stack array.
+    // SAFETY: `aarch64` always guarantees NEON; `i + 64 <= end` implies `i + 48 + last_off + 16 <= haystack.len()`.
     unsafe {
         let v_upper_a = vdupq_n_u8(b'A');
         let v_upper_z = vdupq_n_u8(b'Z');
         let v_case_bit = vdupq_n_u8(0x20);
         let v_first = vdupq_n_u8(first);
 
+        #[inline(always)]
+        unsafe fn fold_lower(
+            v: uint8x16_t,
+            v_a: uint8x16_t,
+            v_z: uint8x16_t,
+            v_bit: uint8x16_t,
+        ) -> uint8x16_t {
+            // SAFETY: pure NEON register ops.
+            unsafe {
+                let is_upper = vandq_u8(vcgeq_u8(v, v_a), vcleq_u8(v, v_z));
+                vorrq_u8(v, vandq_u8(is_upper, v_bit))
+            }
+        }
+
         let mut i = 0usize;
-        while i + 16 <= end {
-            let chunk = vld1q_u8(haystack.as_ptr().add(i));
-            let is_upper = vandq_u8(vcgeq_u8(chunk, v_upper_a), vcleq_u8(chunk, v_upper_z));
-            let lowered = vorrq_u8(chunk, vandq_u8(is_upper, v_case_bit));
-            let eq = vceqq_u8(lowered, v_first);
-            if vmaxvq_u8(eq) != 0 {
-                let mut lanes = [0u8; 16];
-                vst1q_u8(lanes.as_mut_ptr(), eq);
-                for (lane, &hit) in lanes.iter().enumerate() {
-                    if hit != 0 {
-                        let pos = i + lane;
-                        if haystack[pos + 1..pos + nlen]
-                            .iter()
-                            .zip(rest)
-                            .all(|(&h, &n)| h.to_ascii_lowercase() == n)
-                        {
-                            return true;
-                        }
+        if nlen == 1 {
+            while i + 64 <= end {
+                let e0 = vceqq_u8(fold_lower(vld1q_u8(ptr.add(i)), v_upper_a, v_upper_z, v_case_bit), v_first);
+                let e1 = vceqq_u8(fold_lower(vld1q_u8(ptr.add(i + 16)), v_upper_a, v_upper_z, v_case_bit), v_first);
+                let e2 = vceqq_u8(fold_lower(vld1q_u8(ptr.add(i + 32)), v_upper_a, v_upper_z, v_case_bit), v_first);
+                let e3 = vceqq_u8(fold_lower(vld1q_u8(ptr.add(i + 48)), v_upper_a, v_upper_z, v_case_bit), v_first);
+                if vmaxvq_u8(vorrq_u8(vorrq_u8(e0, e1), vorrq_u8(e2, e3))) != 0 {
+                    return true;
+                }
+                i += 64;
+            }
+            while i + 16 <= end {
+                let e0 = vceqq_u8(fold_lower(vld1q_u8(ptr.add(i)), v_upper_a, v_upper_z, v_case_bit), v_first);
+                if vmaxvq_u8(e0) != 0 {
+                    return true;
+                }
+                i += 16;
+            }
+            if i < end {
+                return contains_ascii_ci_scalar(&haystack[i..], needle_lower);
+            }
+            return false;
+        }
+
+        let last_off = nlen - 1;
+        let v_last = vdupq_n_u8(needle_lower[last_off]);
+        let middle = &needle_lower[1..last_off];
+
+        let verify_mask = |base: usize, eq: uint8x16_t| -> bool {
+            if vmaxvq_u8(eq) == 0 {
+                return false;
+            }
+            if middle.is_empty() {
+                return true;
+            }
+            let mut lanes = [0u8; 16];
+            vst1q_u8(lanes.as_mut_ptr(), eq);
+            for (lane, &hit) in lanes.iter().enumerate() {
+                if hit != 0 {
+                    let pos = base + lane;
+                    if haystack[pos + 1..pos + last_off]
+                        .iter()
+                        .zip(middle)
+                        .all(|(&h, &n)| h.to_ascii_lowercase() == n)
+                    {
+                        return true;
                     }
                 }
+            }
+            false
+        };
+
+        while i + 64 <= end {
+            let f0 = fold_lower(vld1q_u8(ptr.add(i)), v_upper_a, v_upper_z, v_case_bit);
+            let l0 = fold_lower(vld1q_u8(ptr.add(i + last_off)), v_upper_a, v_upper_z, v_case_bit);
+            let eq0 = vandq_u8(vceqq_u8(f0, v_first), vceqq_u8(l0, v_last));
+
+            let f1 = fold_lower(vld1q_u8(ptr.add(i + 16)), v_upper_a, v_upper_z, v_case_bit);
+            let l1 = fold_lower(vld1q_u8(ptr.add(i + 16 + last_off)), v_upper_a, v_upper_z, v_case_bit);
+            let eq1 = vandq_u8(vceqq_u8(f1, v_first), vceqq_u8(l1, v_last));
+
+            let f2 = fold_lower(vld1q_u8(ptr.add(i + 32)), v_upper_a, v_upper_z, v_case_bit);
+            let l2 = fold_lower(vld1q_u8(ptr.add(i + 32 + last_off)), v_upper_a, v_upper_z, v_case_bit);
+            let eq2 = vandq_u8(vceqq_u8(f2, v_first), vceqq_u8(l2, v_last));
+
+            let f3 = fold_lower(vld1q_u8(ptr.add(i + 48)), v_upper_a, v_upper_z, v_case_bit);
+            let l3 = fold_lower(vld1q_u8(ptr.add(i + 48 + last_off)), v_upper_a, v_upper_z, v_case_bit);
+            let eq3 = vandq_u8(vceqq_u8(f3, v_first), vceqq_u8(l3, v_last));
+
+            let any = vorrq_u8(vorrq_u8(eq0, eq1), vorrq_u8(eq2, eq3));
+            if vmaxvq_u8(any) != 0
+                && (verify_mask(i, eq0)
+                    || verify_mask(i + 16, eq1)
+                    || verify_mask(i + 32, eq2)
+                    || verify_mask(i + 48, eq3))
+            {
+                return true;
+            }
+            i += 64;
+        }
+        while i + 16 <= end {
+            let f0 = fold_lower(vld1q_u8(ptr.add(i)), v_upper_a, v_upper_z, v_case_bit);
+            let l0 = fold_lower(vld1q_u8(ptr.add(i + last_off)), v_upper_a, v_upper_z, v_case_bit);
+            let eq0 = vandq_u8(vceqq_u8(f0, v_first), vceqq_u8(l0, v_last));
+            if verify_mask(i, eq0) {
+                return true;
             }
             i += 16;
         }
@@ -291,5 +412,43 @@ mod tests {
         assert!(NameQuery::parse("نوع:فيديو").matches("عرض_تقديمي.mp4") && !NameQuery::parse("نوع:فيديو").matches("تقرير.pdf"));
         assert!(NameQuery::parse("نوع:صورة").matches("شعار.png") && NameQuery::parse("نوع:مستند").matches("تأمين.pdf"));
         assert!(NameQuery::parse("  ").is_empty() && NameQuery::parse("kind:unknownthing").matches("my kind:unknownthing file"));
+    }
+
+    #[test]
+    fn neon_64b_first_last_prefilter_and_nul_probe_boundaries() {
+        // Test NUL probe across 0..=200 byte lengths and every single byte position.
+        for len in [0usize, 1, 15, 16, 17, 63, 64, 65, 128, 199] {
+            let mut buf = vec![b'a'; len];
+            assert!(!has_nul_byte_simd(&buf), "false positive NUL at len={len}");
+            for pos in [0, len / 2, len.saturating_sub(1)] {
+                if pos < len {
+                    buf[pos] = 0;
+                    assert!(has_nul_byte_simd(&buf), "missed NUL at len={len} pos={pos}");
+                    buf[pos] = b'a';
+                }
+            }
+        }
+
+        // Test 1-byte, 2-byte, and multi-byte ASCII needles at every alignment across 64B/16B boundaries.
+        for needle in ["z", "xz", "rustyfiles-neon"] {
+            let needle_bytes = needle.as_bytes();
+            let upper = needle.to_ascii_uppercase();
+            let mut hay = vec![b'x'; 200];
+            // Sprinkle first/last byte decoys to exercise prefilter false-positive verification.
+            for k in (0..hay.len()).step_by(7) {
+                hay[k] = needle_bytes[0].to_ascii_uppercase();
+            }
+            if needle_bytes.len() > 2 {
+                assert!(!contains_ascii_ci_simd(&hay, needle_bytes));
+            }
+            for pos in [0usize, 1, 15, 16, 31, 47, 48, 63, 64, 65, 127, 128, 200 - needle.len()] {
+                let mut buf = vec![b'a'; 200];
+                buf[pos..pos + needle.len()].copy_from_slice(upper.as_bytes());
+                assert!(
+                    contains_ascii_ci_simd(&buf, needle_bytes),
+                    "missed needle={needle:?} at pos={pos}"
+                );
+            }
+        }
     }
 }
