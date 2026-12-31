@@ -356,8 +356,9 @@ impl Trash {
             // from its drive keeps it: nothing else would list it, issue #8540.)
             if std::fs::symlink_metadata(&dest).is_err() {
                 let _ = std::fs::remove_file(&info_path);
+                return Err(e);
             }
-            return Err(e);
+            return Err(std::io::Error::new(e.kind(), format!("the folder is in the trash, but a part of it is still on its drive: {e}")));
         }
         Ok(dest)
     }
@@ -1180,12 +1181,14 @@ mod linux_tests {
         let file = drive.join("letter.txt");
         write_file(&file, "text");
         mode(&drive, 0o555);
-        trash.trash(std::slice::from_ref(&kept)).pop().unwrap().1.unwrap_err();
+        let e = trash.trash(std::slice::from_ref(&kept)).pop().unwrap().1.unwrap_err();
+        assert!(e.to_string().contains("still on its drive"), "{e}");
         let listed = trash.list().unwrap();
         assert_eq!(listed.iter().map(|i| i.original_path.clone()).collect::<Vec<_>>(), [kept]);
         assert_eq!(fs::read(listed[0].trashed_path.join("notes.txt")).unwrap(), b"text");
         // a file that cannot be deleted is still at its place, so the trash keeps no copy of it
-        trash.trash(std::slice::from_ref(&file)).pop().unwrap().1.unwrap_err();
+        let e = trash.trash(std::slice::from_ref(&file)).pop().unwrap().1.unwrap_err();
+        assert!(!e.to_string().contains("in the trash"), "{e}");
         assert_eq!(fs::read(&file).unwrap(), b"text");
         assert_eq!(trash.list().unwrap().len(), 1);
         assert_eq!(fs::read_dir(trash.files_dir()).unwrap().count(), 1);
