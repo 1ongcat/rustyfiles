@@ -54,7 +54,7 @@ match the client certificate.
 `items` lists every regular file, every **empty** folder (`dir: true`, `size: 0`) and every symbolic link (`link`: its target as
 it is, no bytes sent). Paths are relative to the offer, parts separated by `/`, in Unicode **NFC**. Optional fields: `mode` (Unix
 permission bits; Windows sends none) and `mtime` (last change, milliseconds since 1970 UTC). Links are sent as links, never
-followed.
+followed. The empty file in which the Mac keeps a folder's own icon (`Icon` and a carriage return) is left out.
 
 A receiver refuses an offer containing a path that is absolute, empty, has an empty part, `.` or `..`, or a control character.
 Any other name is stored as the receiving platform allows: on Windows `<>:"|?*\` become `_`, trailing dots and spaces are dropped,

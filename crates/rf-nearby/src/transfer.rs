@@ -56,7 +56,9 @@ fn walk(path: &Path, rel: &str, items: &mut Vec<Item>, sources: &mut Vec<Option<
         items.push(Item { path: rel, link: Some(target), mtime, ..Default::default() });
         sources.push(None);
     } else if meta.is_dir() {
-        let mut children: Vec<_> = std::fs::read_dir(path)?.flatten().collect();
+        // (the Mac keeps a folder's own icon in a file named "Icon" and a carriage return, which the other side refuses with everything
+        // else in the offer. The picture is in the file's resource fork, which is not sent, so nothing is lost: issue #8544)
+        let mut children: Vec<_> = std::fs::read_dir(path)?.flatten().filter(|e| e.file_name() != "Icon\r").collect();
         children.sort_by_key(|e| e.file_name());
         if children.is_empty() {
             items.push(Item { path: rel.clone(), dir: true, mtime, ..Default::default() });
@@ -1093,6 +1095,22 @@ mod tests {
         assert_eq!(items.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(), ["project/a.txt"]);
         assert_eq!(sources, [Some(folder.join("a.txt"))]);
         assert!(collect(&[folder.join("s")]).is_err(), "nothing to send");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_with_an_icon_of_its_own_on_the_mac_can_be_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("project");
+        std::fs::create_dir_all(folder.join("only an icon")).unwrap();
+        std::fs::write(folder.join("a.txt"), b"x").unwrap();
+        for with_icon in [&folder, &folder.join("only an icon")] {
+            std::fs::write(with_icon.join("Icon\r"), b"").unwrap();
+        }
+        let (items, sources) = collect(&[folder.clone()]).unwrap();
+        assert!(items.iter().all(|i| proto::safe_parts(&i.path).is_some()), "the other side refuses an offer with such a name: {items:?}");
+        assert_eq!(items.iter().map(|i| (i.path.as_str(), i.dir)).collect::<Vec<_>>(), [("project/a.txt", false), ("project/only an icon", true)]);
+        assert_eq!(sources, [Some(folder.join("a.txt")), None]);
     }
 
     #[test]
