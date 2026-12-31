@@ -4956,6 +4956,13 @@ pub mod look {
         /// Windows' codec reads these there; nothing here does.
         pub fn decode_jxl(_path: &Path, _max_side: u32) -> Result<Bgra, JxlProblem> { Err(JxlProblem::Unreadable) }
 
+        /// Pictures stand still here: there is never one.
+        pub enum Animation {}
+        impl Animation {
+            pub fn open(_path: &Path) -> Option<Self> { None }
+            pub fn frames(&self, _max_side: u32) -> impl Iterator<Item = (Bgra, u32)> + use<> { std::iter::empty() }
+        }
+
         pub fn is_raw(_ext: &str) -> bool { false }
         pub fn decode_raw_preview(_path: &Path, _max_side: u32) -> Option<Decoded> { None }
         pub fn dimensions(_path: &Path) -> Option<(u32, u32)> { None }
@@ -7344,4 +7351,5 @@ pub mod window {
     pub fn scale_at_screen(_x: i32, _y: i32) -> f32 { 1.0 }
     pub fn raise_no_activate(_hwnd: isize) {}
     pub fn root_window_at_screen_excluding(_x: i32, _y: i32, _skip: isize) -> isize { 0 }
+    pub fn in_sight(_hwnd: isize) -> bool { true }
 }

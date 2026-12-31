@@ -2,6 +2,7 @@
 
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, anyhow};
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, RgbaImage};
@@ -252,15 +253,19 @@ fn decode_limits() -> image::Limits {
     image::Limits::default()
 }
 
+/// One frame as it is shown, and its time as the file says it (ms): a viewer and the converter each have their own rule for a time too
+/// short to be meant.
+fn frame_of(f: image::Frame, max_side: u32) -> (Bgra, u32) {
+    let (n, d) = f.delay().numer_denom_ms();
+    let ms = if d == 0 { 100 } else { n / d };
+    (to_bgra(shrink(f.into_buffer(), max_side)), ms)
+}
+
 fn frames_of<'a>(frames: image::Frames<'a>, max_side: u32) -> anyhow::Result<Vec<(Bgra, u32)>> {
     let mut out = Vec::new();
     let mut kept = 0usize;
     for f in frames {
-        let f = f?;
-        let (n, d) = f.delay().numer_denom_ms();
-        // (as the file says it: a viewer and the converter each have their own rule for a time too short to be meant)
-        let ms = if d == 0 { 100 } else { n / d };
-        let frame = to_bgra(shrink(f.into_buffer(), max_side));
+        let (frame, ms) = frame_of(f?, max_side);
         kept = kept.saturating_add(frame.data.len());
         out.push((frame, ms));
         if out.len() >= MAX_FRAMES || kept >= MAX_FRAME_BYTES {
@@ -272,32 +277,66 @@ fn frames_of<'a>(frames: image::Frames<'a>, max_side: u32) -> anyhow::Result<Vec
 
 /// Animasyonlu GIF / APNG / WebP: birden çok kare varsa onları döner.
 fn animated(bytes: &[u8], format: image::ImageFormat, max_side: u32) -> Option<Vec<(Bgra, u32)>> {
-    use image::ImageDecoder;
+    let frames = frames_of(animation_frames(Cursor::new(bytes), format)?, max_side).ok()?;
+    (frames.len() > 1).then_some(frames)
+}
+
+/// The frames of a GIF, an animated PNG or an animated WebP, each decoded when it is asked for; `None` for any other picture.
+fn animation_frames<'a>(r: impl std::io::BufRead + Seek + 'a, format: image::ImageFormat) -> Option<image::Frames<'a>> {
     use image::codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder};
-    let frames = match format {
+    match format {
         image::ImageFormat::Gif => {
-            let mut d = GifDecoder::new(Cursor::new(bytes)).ok()?;
+            let mut d = GifDecoder::new(r).ok()?;
             d.set_limits(decode_limits()).ok()?;
-            frames_of(d.into_frames(), max_side).ok()?
+            Some(d.into_frames())
         }
         image::ImageFormat::Png => {
-            let d = PngDecoder::with_limits(Cursor::new(bytes), decode_limits()).ok()?;
+            let d = PngDecoder::with_limits(r, decode_limits()).ok()?;
             if !d.is_apng().ok()? {
                 return None;
             }
-            frames_of(d.apng().ok()?.into_frames(), max_side).ok()?
+            Some(d.apng().ok()?.into_frames())
         }
         image::ImageFormat::WebP => {
-            let mut d = WebPDecoder::new(Cursor::new(bytes)).ok()?;
+            let mut d = WebPDecoder::new(r).ok()?;
             if !d.has_animation() {
                 return None;
             }
             d.set_limits(decode_limits()).ok()?;
-            frames_of(d.into_frames(), max_side).ok()?
+            Some(d.into_frames())
         }
-        _ => return None,
-    };
-    (frames.len() > 1).then_some(frames)
+        _ => None,
+    }
+}
+
+/// A GIF, an animated PNG or an animated WebP for a player that takes the frames one by one ([`decode_full`] decodes them all before
+/// it gives the first).
+pub struct Animation {
+    bytes: Arc<[u8]>,
+    format: image::ImageFormat,
+}
+
+impl Animation {
+    /// `None` for a picture that does not move (told by its header, before the file is read) and for one that cannot be read. A GIF
+    /// says nowhere how many frames it has: one with a single frame is an `Animation` too.
+    pub fn open(path: &Path) -> Option<Self> {
+        let mut file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+        let mut head = Vec::new();
+        file.by_ref().take(16).read_to_end(&mut head).ok()?;
+        let format = image::guess_format(&head).ok()?;
+        if !matches!(format, image::ImageFormat::Gif | image::ImageFormat::Png | image::ImageFormat::WebP) {
+            return None;
+        }
+        file.seek(SeekFrom::Start(0)).ok()?;
+        animation_frames(file, format)?;
+        Some(Self { bytes: std::fs::read(path).ok()?.into(), format })
+    }
+
+    /// The frames from the first one on, each with its time (ms). A frame that cannot be decoded ends them.
+    pub fn frames(&self, max_side: u32) -> impl Iterator<Item = (Bgra, u32)> + use<> {
+        let frames = animation_frames(Cursor::new(self.bytes.clone()), self.format);
+        frames.into_iter().flatten().map_while(move |f| Some(frame_of(f.ok()?, max_side)))
+    }
 }
 
 fn with_image_crate(bytes: &[u8], max_side: u32) -> anyhow::Result<Decoded> {
@@ -1372,6 +1411,21 @@ mod tests {
         let d = decode_full(&data("look/anim.gif"), 4096).unwrap();
         assert_eq!(d.frames.len(), 3);
         assert_eq!(d.frames[0].1, 100);
+    }
+
+    #[test]
+    fn an_animation_gives_the_same_frames_one_by_one() {
+        let whole = decode_full(&data("look/anim.gif"), 4096).unwrap().frames;
+        let film = super::Animation::open(&data("look/anim.gif")).unwrap();
+        // (twice: a long film is read again for every round)
+        for _ in 0..2 {
+            let frames: Vec<_> = film.frames(4096).collect();
+            assert_eq!(frames.len(), whole.len());
+            assert!(frames.iter().zip(&whole).all(|(a, b)| a.0.data == b.0.data && a.1 == b.1));
+        }
+        for still in ["look/a.png", "look/a.webp", "look/rot6.jpg", "look/missing.gif"] {
+            assert!(super::Animation::open(&data(still)).is_none(), "{still}");
+        }
     }
 
     #[test]
