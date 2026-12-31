@@ -2196,7 +2196,8 @@ impl MenuView {
                 }))
                 .on_click(cx.listener(move |m, _, window, cx| m.activate(level, ix, window, cx)))
                 .on_a11y_action(accesskit::Action::Click, { let e = cx.entity(); move |_, window, cx| e.update(cx, |m, cx| m.activate(level, ix, window, cx)) })
-                .on_a11y_action(accesskit::Action::Expand, { let e = cx.entity(); move |_, window, cx| e.update(cx, |m, cx| m.activate(level, ix, window, cx)) })
+                // (Expand only opens the submenu: a click on "Compress" or "Extract" runs the command)
+                .on_a11y_action(accesskit::Action::Expand, { let e = cx.entity(); move |_, window, cx| e.update(cx, |m, cx| m.activate_as(level, ix, true, window, cx)) })
                 .child(row_content(
                     label.clone(),
                     icon.clone(),
