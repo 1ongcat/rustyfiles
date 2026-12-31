@@ -5141,7 +5141,11 @@ impl Workspace {
                 return; // Pickers and Settings stay single-pane (issues 281, 1005)
             }
             let view = self.new_view(loc, window, cx);
-            view.update(cx, |v, _| v.dual = true);
+            let left = self.tabs[ix].left.clone();
+            view.update(cx, |v, cx| {
+                v.dual = true;
+                v.start_from(&left, cx);
+            });
             self.tabs[ix].left.update(cx, |v, _| v.dual = true);
             self.tabs[ix].right = Some(view);
             self.tabs[ix].right_active = true;
