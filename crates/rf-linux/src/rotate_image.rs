@@ -209,7 +209,7 @@ fn replace_with(path: &Path, write: impl FnOnce(&mut std::fs::File) -> Result<()
 
 /// Turns the pixels of a PNG, BMP or one-picture GIF and writes it back in the same format.
 fn turn_pixels(path: &Path, clockwise: bool) -> Result<()> {
-    use image::{ImageDecoder, ImageFormat};
+    use image::{ImageDecoder, ImageEncoder, ImageFormat};
     let format = match ext_of(path).as_str() {
         "png" => ImageFormat::Png,
         "bmp" => ImageFormat::Bmp,
@@ -221,13 +221,22 @@ fn turn_pixels(path: &Path, clockwise: bool) -> Result<()> {
         let decoder = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(std::fs::File::open(path)?))?;
         ensure!(decoder.into_frames().take(2).count() < 2, "an animated GIF cannot be turned");
     }
-    let decoder = image::ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
+    let mut decoder = image::ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
     image::Limits::default().reserve(decoder.total_bytes())?;
+    let profile = decoder.icc_profile().ok().flatten();
     let img = image::DynamicImage::from_decoder(decoder)?;
     let turned = if clockwise { img.rotate90() } else { img.rotate270() };
     replace_with(path, |f| {
         let mut out = std::io::BufWriter::new(&mut *f);
-        turned.write_to(&mut out, format)?;
+        match profile {
+            // (what its colours mean: without it a picture from a wide-gamut screen looks washed out or too strong, #8677)
+            Some(profile) if format == ImageFormat::Png => {
+                let mut encoder = image::codecs::png::PngEncoder::new(&mut out);
+                encoder.set_icc_profile(profile)?;
+                turned.write_with_encoder(encoder)?;
+            }
+            _ => turned.write_to(&mut out, format)?,
+        }
         out.flush()?;
         Ok(())
     })
@@ -475,6 +484,26 @@ mod tests {
         picture().save(&bmp).unwrap();
         rotate(&bmp, true).unwrap();
         assert_eq!(image::open(&bmp).unwrap().dimensions(), (2, 4));
+    }
+
+    #[test]
+    fn a_turned_png_keeps_its_colour_profile() {
+        use image::ImageEncoder;
+        let profile = |path: &Path| image::ImageReader::open(path).unwrap().into_decoder().unwrap().icc_profile().unwrap();
+        let s = Scratch::new("profile");
+        let path = s.file("a.png");
+        let mut encoder = image::codecs::png::PngEncoder::new(std::fs::File::create(&path).unwrap());
+        encoder.set_icc_profile(b"Display P3 would be here".to_vec()).unwrap();
+        picture().write_with_encoder(encoder).unwrap();
+        assert!(profile(&path).is_some());
+        rotate(&path, true).unwrap();
+        assert_eq!(profile(&path).as_deref(), Some(&b"Display P3 would be here"[..]));
+        assert_eq!(image::open(&path).unwrap().dimensions(), (2, 4));
+        // one without a profile gets none
+        let plain = s.file("plain.png");
+        picture().save(&plain).unwrap();
+        rotate(&plain, true).unwrap();
+        assert_eq!(profile(&plain), None);
     }
 
     #[test]
