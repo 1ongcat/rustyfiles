@@ -4431,6 +4431,17 @@ impl Workspace {
         self.tabs[ix].right_active = active;
     }
 
+    /// The panes in front share `room` px of the window's width: each hears what is not its own (`FolderView::set_beside`).
+    fn tell_panes_their_room(&self, room: f32, cx: &mut Context<Self>) {
+        let tab = &self.tabs[self.active];
+        let s = cx.global::<crate::settings::Settings>();
+        let split = Some(s.dual_pane_split).filter(|v| v.is_finite()).map_or(0.5, |v| v.clamp(SPLIT_MIN, SPLIT_MAX));
+        let shares = if tab.right.is_some() && s.dual_pane_vertical { [split, 1. - split] } else { [1., 1.] };
+        for (view, share) in std::iter::once(&tab.left).chain(&tab.right).zip(shares) {
+            view.update(cx, |v, _| v.set_beside(px(self.viewport_w - room * share)));
+        }
+    }
+
     /// The tab's text goes back where it was typed: the filter strip (opened again if another tab closed it) or the search box.
     fn show_query_of_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (q, by_filter) = {
@@ -16778,6 +16789,7 @@ impl Render for Workspace {
             main_row_width,
         );
         let shelf_w = shelf_width(self.shelf_open, main_row_width, right_preview_width);
+        self.tell_panes_their_room(main_row_width - right_preview_width - shelf_w.unwrap_or(0.), cx);
         // (side by side: where the second pane begins, for its part of the status bar)
         let each_pane = {
             let s = cx.global::<crate::settings::Settings>();
