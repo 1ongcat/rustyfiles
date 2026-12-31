@@ -12,7 +12,8 @@
 //!
 //! Handled: unknown-size Segment and Clusters (live WebM), SimpleBlock and BlockGroup (a block
 //! group is a sync sample when it has no `ReferenceBlock`), Xiph, EBML and fixed-size lacing
-//! (every laced frame is its own sample), `DefaultDuration`, `CodecDelay`, the `Colour` element.
+//! (every laced frame is its own sample), `DefaultDuration`, `CodecDelay`, the `Colour` element,
+//! the turn a `Projection` gives a flat picture.
 //! Tracks with `ContentEncodings` (header stripping, compression, encryption) are listed but
 //! have no samples: their frames cannot be given as offset plus size.
 //!
@@ -84,6 +85,11 @@ pub(crate) mod id {
     pub const RANGE: u32 = 0x55B9;
     pub const TRANSFER: u32 = 0x55BA;
     pub const PRIMARIES: u32 = 0x55BB;
+    pub const PROJECTION: u32 = 0x7670;
+    pub const PROJECTION_TYPE: u32 = 0x7671;
+    pub const PROJECTION_YAW: u32 = 0x7673;
+    pub const PROJECTION_PITCH: u32 = 0x7674;
+    pub const PROJECTION_ROLL: u32 = 0x7675;
     pub const AUDIO: u32 = 0xE1;
     pub const SAMPLING_FREQUENCY: u32 = 0xB5;
     pub const OUTPUT_SAMPLING_FREQUENCY: u32 = 0x78B5;
@@ -221,6 +227,7 @@ struct RawTrack {
     display_width: u32,
     display_height: u32,
     colour: Option<Colour>,
+    rotation: u16,
     rate: f64,
     channels: u16,
     bits: u16,
@@ -263,6 +270,22 @@ fn stripped_header(encodings: &[u8]) -> Option<Vec<u8>> {
     }
     // (scope 1: the frames, and only they; algorithm 3: header stripping, which takes a few bytes)
     (scope == 1 && kind == 0 && algo == 3 && start.len() <= 1024).then_some(start)
+}
+
+/// Clockwise degrees (0, 90, 180, 270) from the `Projection` element, which is how a phone's upright video is kept in Matroska
+/// (#8672). A panorama (another type, or one that looks to the side) has none.
+fn rotation(projection: &[u8]) -> u16 {
+    let (mut flat, mut roll) = (true, 0.0);
+    for (i, v) in children(projection) {
+        match i {
+            id::PROJECTION_TYPE => flat &= uint(v) == 0,
+            id::PROJECTION_YAW | id::PROJECTION_PITCH => flat &= float(v) == 0.0,
+            // (counted the other way round, counter-clockwise)
+            id::PROJECTION_ROLL => roll = -float(v),
+            _ => {}
+        }
+    }
+    if flat { ((roll / 90.0).round() as i32).rem_euclid(4) as u16 * 90 } else { 0 }
 }
 
 fn parse_tracks(b: &[u8]) -> Vec<RawTrack> {
@@ -315,6 +338,7 @@ fn parse_tracks(b: &[u8]) -> Vec<RawTrack> {
                                 }
                                 t.colour = Some(c);
                             }
+                            id::PROJECTION => t.rotation = rotation(v),
                             _ => {}
                         }
                     }
@@ -780,7 +804,7 @@ pub fn read<R: Read + Seek>(r: &mut R) -> Result<Movie> {
             timescale: ticks,
             width: t.width,
             height: t.height,
-            rotation: 0,
+            rotation: t.rotation,
             channels: if kind == Kind::Audio { t.channels } else { 0 },
             sample_rate: if kind == Kind::Audio { rate } else { 0 },
             samples,
