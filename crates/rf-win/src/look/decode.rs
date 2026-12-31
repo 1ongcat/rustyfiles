@@ -309,13 +309,44 @@ fn animation_frames<'a>(r: impl std::io::BufRead + Seek + 'a, format: image::Ima
     }
 }
 
-/// How many frames an animated WebP or PNG holds, counted by going from chunk to chunk: none is decoded, and no number in the file is
-/// taken at its word. 0 for a GIF, which would have to be read through for it.
+/// How many pictures a GIF holds, counted by going from block to block: none is decoded. `None` when the file ends early or something
+/// else than a block stands where one should.
+fn gif_frames(bytes: &[u8]) -> Option<usize> {
+    // (the colours after a header whose flags these are)
+    let colours = |flags: u8| if flags & 0x80 != 0 { 3 << ((flags & 7) + 1) } else { 0 };
+    let mut at = 13 + colours(*bytes.get(10)?);
+    let mut count = 0;
+    loop {
+        at += match bytes.get(at)? {
+            // a picture: its place and size, flags, colours of its own, the code size
+            0x2c => {
+                count += 1;
+                11 + colours(*bytes.get(at + 9)?)
+            }
+            // an extension: its kind
+            0x21 => 2,
+            0x3b => return Some(count),
+            _ => return None,
+        };
+        // the data of both: pieces of up to 255 bytes, each after its length, up to one of length 0
+        loop {
+            let len = usize::from(*bytes.get(at)?);
+            at += 1 + len;
+            if len == 0 {
+                break;
+            }
+        }
+    }
+}
+
+/// How many frames an animation holds, counted by going from chunk to chunk: none is decoded, and no number in the file is taken at
+/// its word. 0 when that cannot be told.
 fn frames_inside(bytes: &[u8], format: image::ImageFormat) -> usize {
     // (a chunk: in WebP its name, its size and the data padded to an even size; in PNG its size, its name, the data and a checksum)
     let (mut at, name_at, size_at, frame) = match format {
         image::ImageFormat::WebP => (12, 0, 4, b"ANMF"),
         image::ImageFormat::Png => (8, 4, 0, b"fcTL"),
+        image::ImageFormat::Gif => return gif_frames(bytes).unwrap_or(0),
         _ => return 0,
     };
     let mut count = 0;
@@ -351,7 +382,7 @@ impl Animation {
         Some(Self { bytes: std::fs::read(path).ok()?.into(), format })
     }
 
-    /// How many frames it seems to have, without decoding one; 0 when that is not known (a GIF). One that is broken gives fewer.
+    /// How many frames it seems to have, without decoding one; 0 when that is not known. One that is broken gives fewer.
     pub fn expected(&self) -> usize {
         frames_inside(&self.bytes, self.format)
     }
@@ -1439,7 +1470,7 @@ mod tests {
 
     #[test]
     fn the_frames_of_an_animation_are_counted_without_decoding() {
-        use image::ImageFormat::{Gif, Png, WebP};
+        use image::ImageFormat::{Png, WebP};
         let webp = |chunks: &[(&[u8; 4], u32, usize)]| {
             let mut b = b"RIFF\0\0\0\0WEBP".to_vec();
             for (name, size, data) in chunks {
@@ -1460,7 +1491,25 @@ mod tests {
             png.extend(vec![0xff; size as usize + 4]);
         }
         assert_eq!(super::frames_inside(&png, Png), 2, "not the number in acTL");
-        assert_eq!(super::frames_inside(&std::fs::read(data("look/anim.gif")).unwrap(), Gif), 0);
+    }
+
+    #[test]
+    fn the_pictures_of_a_gif_are_counted_without_decoding() {
+        let count = |b: &[u8]| super::frames_inside(b, image::ImageFormat::Gif);
+        let film = std::fs::read(data("look/anim.gif")).unwrap();
+        assert_eq!(count(&film), 3);
+        assert_eq!(count(&std::fs::read(data("look/a.gif")).unwrap()), 1);
+        for end in 0..film.len() {
+            assert_eq!(count(&film[..end]), 0, "cut after {end} bytes");
+        }
+        // two pictures, the second with colours of its own; an extension between them
+        let mut made = b"GIF89a\x01\0\x01\0\0\0\0".to_vec();
+        made.extend_from_slice(b"\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0");
+        made.extend_from_slice(b"\x21\xf9\x04\0\0\0\0\0");
+        made.extend_from_slice(b"\x2c\0\0\0\0\x01\0\x01\0\x80\x3b\x3b\x3b\x3b\x3b\x3b\x02\x02\x44\x01\0\x3b");
+        assert_eq!(count(&made), 2);
+        made[28] = 0x55;
+        assert_eq!(count(&made), 0, "no block starts like that");
     }
 
     #[test]
