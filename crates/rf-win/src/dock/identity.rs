@@ -209,22 +209,40 @@ fn live_pids() -> Vec<u32> {
     }
 }
 
+/// The file name of a process's program. The system answers this for any process: a service, or a program run as administrator, cannot
+/// be opened from here, and the remote desktop hosts `remote_session` looks for are services.
 fn exe_basename(pid: u32) -> String {
-    use windows::Win32::System::Threading::{PROCESS_NAME_WIN32, QueryFullProcessImageNameW};
-    if pid == 0 {
-        return String::new();
+    use windows::Win32::Foundation::UNICODE_STRING;
+    #[repr(C)]
+    struct ProcessIdInformation {
+        pid: usize,
+        image: UNICODE_STRING,
     }
-    unsafe {
-        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return String::new() };
-        let mut buf = [0u16; 1024];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
-        let _ = CloseHandle(h);
-        if !ok || len == 0 {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQuerySystemInformation(class: u32, info: *mut std::ffi::c_void, len: u32, written: *mut u32) -> i32;
+    }
+    const SYSTEM_PROCESS_ID_INFORMATION: u32 = 88;
+    // (a path of the kernel's, "\\Device\\HarddiskVolume3\\...", may be as long as a UNICODE_STRING can say)
+    let mut buf = vec![0u16; 1024];
+    loop {
+        let mut info = ProcessIdInformation {
+            pid: pid as usize,
+            image: UNICODE_STRING { Length: 0, MaximumLength: (buf.len() * 2) as u16, Buffer: windows::core::PWSTR(buf.as_mut_ptr()) },
+        };
+        let status = unsafe { NtQuerySystemInformation(SYSTEM_PROCESS_ID_INFORMATION, (&mut info as *mut ProcessIdInformation).cast(), size_of::<ProcessIdInformation>() as u32, std::ptr::null_mut()) };
+        if status == 0 {
+            let full = String::from_utf16_lossy(&buf[..(info.image.Length as usize / 2).min(buf.len())]);
+            return full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string();
+        }
+        if buf.len() >= 32_000 {
             return String::new();
         }
-        let full = String::from_utf16_lossy(&buf[..len as usize]);
-        full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string()
+        const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+        if status != STATUS_INFO_LENGTH_MISMATCH {
+            return String::new();
+        }
+        buf.resize(32_000, 0);
     }
 }
 
@@ -722,6 +740,14 @@ mod tests {
         // this test's own process is not packaged and sets no explicit id
         assert_eq!(process_aumid(std::process::id()), None);
         assert_eq!(process_aumid(0), None);
+    }
+
+    /// The names must reach the programs that cannot be opened from here (services): one of them may be a remote desktop host.
+    #[test]
+    fn the_names_of_services_are_known_too() {
+        let names = process_names();
+        assert!(names.iter().any(|(pid, _)| *pid == std::process::id()));
+        assert!(names.iter().any(|(_, exe)| exe.eq_ignore_ascii_case("services.exe")), "services.exe cannot be opened without administrator rights");
     }
 
     #[test]

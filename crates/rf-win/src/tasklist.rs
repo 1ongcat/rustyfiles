@@ -756,22 +756,11 @@ fn classify(event: u32, c: &mut Changes) {
 /// Starts watching. The hooks live on their own thread with a message loop (out-of-context
 /// WinEvents are delivered there); a second thread coalesces them.
 pub fn watch(on_change: impl Fn(Changes) + Send + 'static) -> anyhow::Result<TaskWatch> {
-    watch_with(false, on_change)
-}
-
-/// Like [`watch`], but skips events emitted by this process (`WINEVENT_SKIPOWNPROCESS`).
-/// Used by the Dock host, whose own islands, popups, and desktop covers are never taskbar entries.
-pub fn watch_other_processes(on_change: impl Fn(Changes) + Send + 'static) -> anyhow::Result<TaskWatch> {
-    watch_with(true, on_change)
-}
-
-fn watch_with(skip_own: bool, on_change: impl Fn(Changes) + Send + 'static) -> anyhow::Result<TaskWatch> {
     use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
     use windows::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_PARENTCHANGE, EVENT_OBJECT_UNCLOAKED,
-        EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GetMessageW, MSG, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+        EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GetMessageW, MSG, TranslateMessage, WINEVENT_OUTOFCONTEXT,
     };
-    let flags = if skip_own { WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS } else { WINEVENT_OUTOFCONTEXT };
     let (tx, rx): (Sender<u32>, Receiver<u32>) = std::sync::mpsc::channel();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<u32>();
     std::thread::Builder::new().name("rf-taskwatch".into()).spawn(move || {
@@ -784,7 +773,7 @@ fn watch_with(skip_own: bool, on_change: impl Fn(Changes) + Send + 'static) -> a
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
             (EVENT_OBJECT_PARENTCHANGE, EVENT_OBJECT_PARENTCHANGE),
         ];
-        let hooks: Vec<_> = ranges.iter().map(|&(a, b)| unsafe { SetWinEventHook(a, b, None, Some(on_event), 0, 0, flags) }).collect();
+        let hooks: Vec<_> = ranges.iter().map(|&(a, b)| unsafe { SetWinEventHook(a, b, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT) }).collect();
         let _ = ready_tx.send(unsafe { windows::Win32::System::Threading::GetCurrentThreadId() });
         let mut msg = MSG::default();
         unsafe {

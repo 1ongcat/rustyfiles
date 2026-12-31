@@ -152,53 +152,40 @@ fn is_remote_host_exe(exe: &str) -> bool {
     ANY_SESSION_WORKERS.contains(&exe) || USER_SESSION_WORKERS.contains(&exe) || MULTI_WORKER_HOSTS.contains(&exe)
 }
 
-fn parent_pid_of(pid: u32) -> u32 {
+/// The parent of every process. The whole list is asked for only while a program of [`MULTI_WORKER_HOSTS`] runs: it takes the kernel
+/// long on a PC with many processes (issue 8499), but it also knows the parent of a service's worker, which cannot be opened from here.
+fn parents() -> std::collections::HashMap<u32, u32> {
     use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-    #[repr(C)]
-    #[derive(Default)]
-    struct ProcessBasicInformation {
-        exit_status: isize,
-        peb_base_address: usize,
-        affinity_mask: usize,
-        base_priority: isize,
-        unique_process_id: usize,
-        inherited_from_unique_process_id: usize,
-    }
-    #[link(name = "ntdll")]
-    unsafe extern "system" {
-        fn NtQueryInformationProcess(
-            process: windows::Win32::Foundation::HANDLE,
-            class: u32,
-            info: *mut std::ffi::c_void,
-            len: u32,
-            written: *mut u32,
-        ) -> i32;
-    }
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
+    let mut out = std::collections::HashMap::new();
     unsafe {
-        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return 0 };
-        let mut pbi = ProcessBasicInformation::default();
-        let mut written = 0u32;
-        let status = NtQueryInformationProcess(h, 0, (&mut pbi as *mut ProcessBasicInformation).cast(), size_of::<ProcessBasicInformation>() as u32, &mut written);
-        let _ = CloseHandle(h);
-        if status >= 0 { pbi.inherited_from_unique_process_id as u32 } else { 0 }
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
+        let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(snap, &mut entry).is_ok();
+        while more {
+            out.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+            more = Process32NextW(snap, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snap);
     }
+    out
 }
 
 fn snapshot_processes() -> Vec<ProcEntry> {
     use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 
-    super::identity::process_names()
+    let hosts: Vec<(u32, String)> = super::identity::process_names()
         .into_iter()
-        .filter_map(|(pid, name)| {
-            let exe = normalize_exe(&name);
-            if !is_remote_host_exe(&exe) {
-                return None;
-            }
+        .map(|(pid, name)| (pid, normalize_exe(&name)))
+        .filter(|(_, exe)| is_remote_host_exe(exe))
+        .collect();
+    let parents = if hosts.iter().any(|(_, exe)| MULTI_WORKER_HOSTS.contains(&exe.as_str())) { parents() } else { Default::default() };
+    hosts
+        .into_iter()
+        .map(|(pid, exe)| {
             let mut session = 0u32;
             let _ = unsafe { ProcessIdToSessionId(pid, &mut session) };
-            let ppid = if MULTI_WORKER_HOSTS.contains(&exe.as_str()) { parent_pid_of(pid) } else { 0 };
-            Some(ProcEntry { pid, ppid, session, exe })
+            ProcEntry { pid, ppid: parents.get(&pid).copied().unwrap_or(0), session, exe }
         })
         .collect()
 }
@@ -325,6 +312,6 @@ mod tests {
         assert!(super::is_remote_host_exe("rustdesk.exe"));
         assert!(super::is_remote_host_exe("remoting_desktop.exe"));
         assert!(!super::is_remote_host_exe("explorer.exe"));
-        assert_ne!(super::parent_pid_of(std::process::id()), 0);
+        assert_ne!(super::parents().get(&std::process::id()).copied().unwrap_or(0), 0);
     }
 }
