@@ -16443,7 +16443,7 @@ fn boxes_from_rows(mode: ViewMode, row_selection_box: bool, only_in_columns: boo
 
 /// Where a selection box reaches for a pointer at `pos`: the point itself inside the list's `area` (left, top, right, bottom), the
 /// nearest point of the area beyond it; and how far the pointer is past the top (negative) or the bottom (positive) edge.
-fn marquee_reach(pos: (f32, f32), area: (f32, f32, f32, f32)) -> ((f32, f32), f32) {
+pub(crate) fn marquee_reach(pos: (f32, f32), area: (f32, f32, f32, f32)) -> ((f32, f32), f32) {
     let (l, t, r, b) = area;
     let over = if pos.1 < t {
         pos.1 - t
@@ -16463,7 +16463,7 @@ pub(crate) fn header_height(s: &crate::settings::Settings) -> f32 {
 
 /// How fast the list scrolls under a selection box, in px a second, for a pointer `over` px past the top (negative: up) or the
 /// bottom edge: quicker the further out, between a walk and a run.
-fn marquee_scroll_speed(over: f32) -> f32 {
+pub(crate) fn marquee_scroll_speed(over: f32) -> f32 {
     if over == 0. {
         return 0.;
     }

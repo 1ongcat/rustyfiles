@@ -111,6 +111,12 @@ pub struct RecycleView {
     drag_from: Option<(usize, Point<Pixels>)>,
     /// A selection box drawn from the list's empty space (issue 200), while the button is held.
     band: Option<Band>,
+    /// Where the pointer reaches in the list while a box is drawn or rows are swept (`sweep`), and how far it is past the list's top
+    /// (negative) or bottom edge, which scrolls the list (issue 8384: the drag ended at the edge, so a long bin could not be selected).
+    band_at: Point<Pixels>,
+    band_over: f32,
+    /// The list is being scrolled under the drag (`band_scroll_step`).
+    band_scrolling: bool,
     /// A row took the press now being handled (the list under it does not start a box then).
     row_hit: bool,
     scroll: UniformListScrollHandle,
@@ -311,6 +317,9 @@ impl RecycleView {
             sweep: None,
             drag_from: None,
             band: None,
+            band_at: Point::default(),
+            band_over: 0.,
+            band_scrolling: false,
             row_hit: false,
             scroll: UniformListScrollHandle::new(),
             // newest deleted first, as before
@@ -1257,16 +1266,72 @@ impl RecycleView {
     }
 
     fn band_moved(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
-        if self.band.is_none() {
+        if self.band.is_none() && self.sweep.is_none() {
             return;
         }
         if ev.pressed_button != Some(MouseButton::Left) {
             // the button came up where this view did not hear it
             self.band = None;
+            self.sweep = None;
             cx.notify();
             return;
         }
-        let cur = self.content_point(ev.position);
+        let area = self.scroll.0.borrow().base_handle.bounds();
+        let (l, t) = (f32::from(area.origin.x), f32::from(area.origin.y));
+        let (r, b) = (l + f32::from(area.size.width), t + f32::from(area.size.height));
+        let ((x, y), over) = crate::folder_view::marquee_reach((f32::from(ev.position.x), f32::from(ev.position.y)), (l, t, r, b));
+        self.band_at = point(px(x), px(y));
+        self.band_over = over;
+        self.update_drag(cx);
+        if over != 0. && !self.band_scrolling {
+            self.band_scrolling = true;
+            const STEP: std::time::Duration = std::time::Duration::from_millis(16);
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(STEP).await;
+                    if !this.update(cx, |v, cx| v.band_scroll_step(STEP.as_secs_f32(), cx)).unwrap_or(false) {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    /// One step of the scroll under a drag whose pointer is past the list's top or bottom edge, as in a folder
+    /// (`FolderView::marquee_scroll_step`). `false`: it is over.
+    fn band_scroll_step(&mut self, secs: f32, cx: &mut Context<Self>) -> bool {
+        if (self.band.is_none() && self.sweep.is_none()) || self.band_over == 0. {
+            self.band_scrolling = false;
+            return false;
+        }
+        let base = self.scroll.0.borrow().base_handle.clone();
+        let mut o = base.offset();
+        let y = (o.y - px(crate::folder_view::marquee_scroll_speed(self.band_over) * secs)).clamp(-base.max_offset().y, px(0.));
+        if y != o.y {
+            o.y = y;
+            base.set_offset(o);
+            self.update_drag(cx);
+        }
+        true
+    }
+
+    /// The box or the sweep reaches to `band_at`: the rows under a box join the selection it started from, a sweep selects the run from
+    /// the row of the press.
+    fn update_drag(&mut self, cx: &mut Context<Self>) {
+        let cur = self.content_point(self.band_at);
+        if let Some(from) = self.sweep {
+            let line = ((f32::from(cur.y) - f32::from(LIST_PAD)) / f32::from(theme::ROW_H)).max(0.) as usize;
+            // (over a group's heading the run stays as it is)
+            let row = if self.groups.on() { self.groups.row_at(line) } else { Some(line) };
+            let Some(row) = row else { return };
+            let now = rf_core::recycle_bin::sweep_selection(&self.order, from, row);
+            if now != self.selected {
+                self.selected = now;
+                cx.notify();
+            }
+            return;
+        }
         let Some(b) = self.band.as_mut() else { return };
         b.cur = cur;
         // (the rows start under the list's padding)
@@ -1567,16 +1632,6 @@ impl Render for RecycleView {
                                         }
                                         return;
                                     }
-                                    let Some(from) = this.sweep else { return };
-                                    if ev.pressed_button != Some(MouseButton::Left) {
-                                        this.sweep = None;
-                                        return;
-                                    }
-                                    let now = rf_core::recycle_bin::sweep_selection(&this.order, from, row);
-                                    if now != this.selected {
-                                        this.selected = now;
-                                        cx.notify();
-                                    }
                                 }))
                                 .into_any_element();
                             Some(row)
@@ -1666,9 +1721,9 @@ impl Render for RecycleView {
                 }),
             )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| this.band_moved(ev, cx)))
-            // While a selection box is drawn it follows the pointer anywhere in the window, as a folder's does: the list's own
+            // While a selection box is drawn or rows are swept it follows the pointer anywhere in the window, as a folder's does: the list's own
             // listener only heard moves over the list, so the box stopped at its edge and jumped when the pointer came back (issue 556).
-            .when(self.band.is_some(), |d| {
+            .when(self.band.is_some() || self.sweep.is_some(), |d| {
                 let me = cx.entity().downgrade();
                 d.child(
                     canvas(
