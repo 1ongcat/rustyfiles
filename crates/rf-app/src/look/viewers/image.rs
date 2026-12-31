@@ -281,9 +281,17 @@ impl Ready {
 fn ready(d: rf_win::look::decode::Decoded) -> Ready {
     // A GIF can open on an opaque canvas and clear it before the next frame.
     let has_alpha = d.frames.iter().any(|(b, _)| b.data.chunks_exact(4).any(|p| p[3] < 255));
-    let delays = d.frames.iter().map(|(_, ms)| *ms).collect();
+    let delays = d.frames.iter().map(|(_, ms)| shown_for(*ms)).collect();
     let frames = d.frames.into_iter().filter_map(|(b, _)| render_image_owned(b)).collect();
     Ready { source: d.source, width: d.width, height: d.height, exif: d.exif, has_alpha, delays, frames, turned: 0 }
+}
+
+/// How long a frame of an animation stays on screen, by the time its file gives it (ms).
+///
+/// WHY. Many old GIFs give no time, or 10 ms, and were made for browsers, which show such a frame for 100 ms. Taken at its word the
+/// film races.
+fn shown_for(ms: u32) -> u32 {
+    if ms <= 10 { 100 } else { ms.max(20) }
 }
 
 /// The frame of an animation whose turn it is at `now`, and when it was due; `i` is the one on screen, due at `since`. Frames whose
@@ -968,6 +976,21 @@ mod tests {
         assert_eq!(turn_of_key("r", &Modifiers { alt: true, ..ctrl }), None);
         assert_eq!(turn_of_key("r", &Modifiers::default()), None);
         assert_eq!(turn_of_key("c", &ctrl), None);
+    }
+
+    #[test]
+    fn a_frame_without_a_time_of_its_own_stays_as_long_as_in_a_browser() {
+        assert_eq!([0, 10, 20, 40].map(super::shown_for), [100, 100, 20, 40]);
+        let frame = || Bgra { width: 1, height: 1, data: vec![0, 0, 0, 255] };
+        let film = super::ready(rf_win::look::decode::Decoded {
+            source: super::DecodedSource::Image,
+            frames: vec![(frame(), 0), (frame(), 10), (frame(), 20), (frame(), 40)],
+            orientation: 1,
+            exif: Vec::new(),
+            width: 1,
+            height: 1,
+        });
+        assert_eq!(film.delays, [100, 100, 20, 40]);
     }
 
     #[test]
