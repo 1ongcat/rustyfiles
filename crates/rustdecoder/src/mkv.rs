@@ -344,6 +344,19 @@ fn parse_tracks(b: &[u8]) -> Vec<RawTrack> {
     out
 }
 
+/// The sound of telephones and security cameras: a byte a sample on the A-law or µ-law curve. Matroska has no name of its own for it
+/// and keeps the format header of a WAV file in the private data, which begins with the format's number and has the bits at 14 (#8671).
+fn on_a_curve(t: &RawTrack) -> Option<[u8; 4]> {
+    if t.codec_id != "A_MS/ACM" || t.private.get(14..16) != Some(&[8, 0]) {
+        return None;
+    }
+    match t.private.first_chunk::<2>()? {
+        [6, 0] => Some(crate::mp4::A_LAW),
+        [7, 0] => Some(crate::mp4::MU_LAW),
+        _ => None,
+    }
+}
+
 fn codec_of(t: &RawTrack) -> Codec {
     let cfg = t.private.clone();
     let c = t.codec_id.as_str();
@@ -362,6 +375,7 @@ fn codec_of(t: &RawTrack) -> Codec {
         "A_PCM/INT/BIG" => Codec::Pcm { bits: t.bits, float: false, big_endian: true },
         "A_PCM/FLOAT/IEEE" => Codec::Pcm { bits: t.bits, float: true, big_endian: false },
         _ if c.starts_with("A_AAC") => Codec::Aac { config: cfg },
+        _ if on_a_curve(t).is_some() => Codec::Pcm { bits: 8, float: false, big_endian: false },
         _ => Codec::Other,
     }
 }
@@ -760,7 +774,7 @@ pub fn read<R: Read + Seek>(r: &mut R) -> Result<Movie> {
                 // (which of the ProRes kinds it is stands in the private data)
                 Some(kind) if t.codec_id == "V_PRORES" && !t.encoded => *kind,
                 _ if t.codec_id.starts_with("A_PCM/INT") && t.bits == 8 => crate::mp4::PCM_U8,
-                _ => fourcc_of(&t.codec_id),
+                _ => on_a_curve(t).unwrap_or_else(|| fourcc_of(&t.codec_id)),
             },
             codec: if t.encoded { Codec::Other } else { codec_of(t) },
             timescale: ticks,

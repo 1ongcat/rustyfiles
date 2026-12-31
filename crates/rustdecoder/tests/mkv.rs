@@ -105,6 +105,26 @@ fn h264_mp2_in_mkv() {
     }
 }
 
+/// The sound of security cameras: A-law and µ-law, which Matroska keeps under the header of a WAV file.
+#[test]
+fn a_law_and_mu_law_in_mkv_sound_as_in_ffmpeg() {
+    if !have_ffmpeg() {
+        eprintln!("skipped: ffmpeg not found");
+        return;
+    }
+    for (name, codec) in [("mkv_alaw.mkv", "pcm_alaw"), ("mkv_mulaw.mkv", "pcm_mulaw")] {
+        // (loud noise, so that every step of the curve is there)
+        let clip = make_mkv(name, H264, &["-af", "aeval=random(0)*2-1:c=mono,aresample=8000", "-c:a", codec], &[]);
+        let mut dec = rustdecoder::audio::AudioDecoder::open(&clip).unwrap_or_else(|e| panic!("{name}: {e}")).expect("a sound track");
+        assert_eq!((dec.info().sample_rate, dec.info().channels), (8000, 1), "{name}");
+        assert!((dec.info().duration - 3.0).abs() < 0.05, "{name}: {} s", dec.info().duration);
+        let ours = dec.decode_all().unwrap().1;
+        let theirs = av::ffmpeg_audio(&clip);
+        assert_eq!(ours.len(), theirs.len(), "{name}: length");
+        assert!(ours == theirs, "{name}: samples");
+    }
+}
+
 #[test]
 fn vp9_opus_in_webm() {
     check_clip("webm_vp9_opus.webm", VP9, &["-c:a", "libopus", "-b:a", "64k"], &[], is_opus);
