@@ -10193,7 +10193,7 @@ impl FolderView {
                 .left_0()
                 .size_full()
                 .overflow_hidden()
-                .child(div().absolute().left(x0).top(y0).w(w).h(h).bg(p.selection).border_1().border_color(p.selection_border))
+                .child(div().absolute().left(x0).top(y0).w(w).h(h).bg(crate::theme::selection_box(p)).border_1().border_color(p.selection_border))
                 .into_any_element(),
         )
     }

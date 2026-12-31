@@ -1373,7 +1373,7 @@ impl RecycleView {
                 .top(b.start.y.min(b.cur.y) + off.y)
                 .w(w)
                 .h(h)
-                .bg(p.selection)
+                .bg(crate::theme::selection_box(p))
                 .border_1()
                 .border_color(p.selection_border)
                 .into_any_element(),
