@@ -1699,7 +1699,7 @@
     {
       "id": "rustymeter",
       "name": "RustyMeter",
-      "version": "0.2.1",
+      "version": "0.2.3",
       "license": "MIT",
       "by": "community",
       "author": "ELJoOker2004",
@@ -1707,19 +1707,19 @@
       "experimental": true,
       "files": {
         "x64": {
-          "url": "https://github.com/ELJoOker2004/rustymeter/releases/download/v0.2.1/rustymeter-0.2.1-x64.zip",
-          "sha256": "9e4bb20b90b66cf465af067ffa18971165cd0ee367a204a6e7959ea746c11400",
-          "size": 4246560
+          "url": "https://github.com/ELJoOker2004/rustymeter/releases/download/v0.2.3/rustymeter-0.2.3-x64.zip",
+          "sha256": "042e2647b39c9f13df95fbb7b45b6247603a8a3d90aa70515393112aaf1ba863",
+          "size": 4246809
         }
       },
       "uninstall": "--uninstall",
       "summary": "Arrange clocks, weather, media controls and system graphs on your desktop.",
-      "description": "Choose from ten widgets, including the four Mond widgets. Customize each one in the live editor or import supported Rainmeter skins as editable copies. Rainmeter is optional.\n\nWeather sends your city search and the selected location's coordinates to Open-Meteo. The imported illustro search opens Google when you press Enter. The Welcome links open Rainmeter sites in your browser. Starting at sign-in is off by default.",
+      "description": "Choose from ten widgets, including the four Mond widgets. Customize each one in the live editor or import supported Rainmeter skins as editable copies. Rainmeter is optional. The screenshots use fonts from a local Mond installation. Without them the same clock uses Windows fonts.\n\nWeather sends your city search and the selected location's coordinates to Open-Meteo. The imported illustro search opens Google when you press Enter. The Welcome links open Rainmeter sites in your browser. Starting at sign-in is off by default.",
       "usage": "Press Open, then Arrange to move and resize widgets. Use Settings & layouts to manage sign-in or restore Rainmeter. Remove stops RustyMeter and clears its startup entry. It restores a saved Rainmeter shortcut if the destination is free and keeps layouts in %APPDATA%\\RustyMeter.",
-      "icon": "https://github.com/ELJoOker2004/rustymeter/releases/download/v0.2.1/moon.ico",
+      "icon": "https://github.com/ELJoOker2004/rustymeter/releases/download/v0.2.3/moon.ico",
       "screenshots": [
-        "https://raw.githubusercontent.com/ELJoOker2004/rustymeter/v0.2.1/docs/editor-dark.png",
-        "https://raw.githubusercontent.com/ELJoOker2004/rustymeter/v0.2.1/docs/editor-light.png"
+        "https://raw.githubusercontent.com/ELJoOker2004/rustymeter/v0.2.3/docs/editor-dark.png",
+        "https://raw.githubusercontent.com/ELJoOker2004/rustymeter/v0.2.3/docs/editor-light.png"
       ]
     }
   ]
