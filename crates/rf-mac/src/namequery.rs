@@ -116,6 +116,52 @@ impl NameQuery {
         }
     }
 
+    /// Whether `name` satisfies any `ext:` / `-ext:` / `kind:` extension filter in the query.
+    pub(crate) fn ext_ok(&self, name: &str) -> bool {
+        self.exts.ext_ok(name)
+    }
+
+    /// Plain-word terms eligible for file-content search (issue #3020).
+    /// Returns `None` for glob patterns (`*` / `?`) or queries with no text terms (e.g. `ext:pdf`).
+    pub(crate) fn content_terms(&self) -> Option<Vec<String>> {
+        if self.pattern.is_some() {
+            return None;
+        }
+        let mut terms = Vec::with_capacity(self.ascii_words.len() + self.words.len());
+        for w in &self.ascii_words {
+            if let Ok(s) = std::str::from_utf8(w) {
+                terms.push(s.to_string());
+            }
+        }
+        for w in &self.words {
+            if !w.is_empty() {
+                terms.push(w.clone());
+            }
+        }
+        (!terms.is_empty()).then_some(terms)
+    }
+
+    /// Checks whether raw file bytes contain every plain-word term in this query.
+    /// Rejects likely-binary files (NUL byte in the first 8 KiB) and uses ARM64 NEON SIMD
+    /// for ASCII terms.
+    pub(crate) fn matches_content_bytes(&self, bytes: &[u8]) -> bool {
+        if self.pattern.is_some() || (self.ascii_words.is_empty() && self.words.is_empty()) || bytes.is_empty() {
+            return false;
+        }
+        let probe_len = bytes.len().min(8192);
+        if bytes[..probe_len].contains(&0) {
+            return false;
+        }
+        if !self.ascii_words.iter().all(|w| contains_ascii_ci_simd(bytes, w)) {
+            return false;
+        }
+        if self.words.is_empty() {
+            return true;
+        }
+        let text = String::from_utf8_lossy(bytes);
+        self.words.iter().all(|w| contains_ignore_case(&text, w))
+    }
+
     /// Returns a safe ASCII substring that `searchfs(2)` can use as a kernel
     /// catalog pre-filter without risking Turkish `I`/`ı` case-folding misses.
     pub(crate) fn searchfs_needle(&self) -> Option<String> {

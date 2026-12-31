@@ -3,7 +3,9 @@
 //! `searchfs(2)` when eligible; subdirectory and fallback walks use `getattrlistbulk(2)` on a
 //! dedicated `IOPOL_UTILITY` rayon pool so the UI and NVMe stay responsive.
 
-use std::ffi::{OsStr, c_char, c_int, c_void, CString};
+use std::collections::HashSet;
+use std::ffi::{CStr, CString, OsStr, c_char, c_int, c_void};
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -12,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::diskusage::{
     AttrList, CMN_ERROR, CMN_FLAGS, CMN_NAME, CMN_OBJTYPE, CMN_RETURNED_ATTRS, DIR_MOUNTSTATUS,
-    EINVAL, ENOTSUP, MNTSTATUS_MNTPOINT, SF_DATALESS, VDIR, next_batch,
+    EINVAL, ENOTSUP, FILE_DATALENGTH, MNTSTATUS_MNTPOINT, SF_DATALESS, VDIR, VREG, next_batch,
 };
 
 /// Folders that are one item to the user: they are found, not walked into.
@@ -26,6 +28,66 @@ const MAX_HITS: usize = 50_000;
 
 /// Bounded worker count for directory-tree search (avoids saturating the global rayon pool).
 const SEARCH_THREADS: usize = 8;
+
+/// Maximum file size (2 MiB) eligible for the ARM64 NEON fallback content scan when
+/// Spotlight has not indexed a directory (e.g. unindexed volumes, `/tmp`, freshly written files).
+const MAX_CONTENT_SCAN_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Plain-text / code / config extensions eligible for the NEON fallback content scan.
+const TEXT_SCAN_EXTS: &[&str] = &[
+    "txt", "md", "markdown", "log", "text", "nfo", "rst", "org", "tex", "csv", "tsv", "json",
+    "jsonc", "jsonl", "toml", "yaml", "yml", "xml", "plist", "html", "htm", "xhtml", "css",
+    "scss", "sass", "less", "svg", "ini", "cfg", "conf", "config", "env", "properties", "rs",
+    "swift", "c", "h", "cpp", "hpp", "cc", "cxx", "m", "mm", "js", "mjs", "cjs", "ts", "tsx",
+    "jsx", "py", "pyi", "rb", "go", "java", "kt", "kts", "cs", "php", "sql", "lua", "dart",
+    "zig", "sh", "bash", "zsh", "fish", "ps1", "bat", "cmd", "vim", "el", "clj", "ex", "exs",
+    "erl", "hs", "ml", "r", "pl", "pm", "diff", "patch", "rtf", "vtt", "srt", "ics", "vcf",
+];
+
+/// Extensionless filenames commonly storing plain text.
+const TEXT_SCAN_NAMES: &[&str] = &[
+    "readme", "license", "licence", "makefile", "justfile", "dockerfile", "cmakelists",
+    "gemfile", "podfile", "rakefile", "procfile", "brewfile", "vagrantfile", "authors",
+    "changelog", "changes", "todo", "notes",
+];
+
+/// Deduplicating sink shared between name walk, `searchfs(2)`, and Spotlight `MDQuery`.
+struct HitSink {
+    hits: Arc<Mutex<Vec<String>>>,
+    seen: Mutex<HashSet<String>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl HitSink {
+    fn new(hits: Arc<Mutex<Vec<String>>>, cancelled: Arc<AtomicBool>) -> Arc<Self> {
+        Arc::new(Self { hits, seen: Mutex::new(HashSet::new()), cancelled })
+    }
+
+    fn push_batch(&self, paths: Vec<String>) {
+        if paths.is_empty() || self.cancelled.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut seen = self.seen.lock().unwrap();
+        if seen.len() >= MAX_HITS {
+            self.cancelled.store(true, Ordering::Relaxed);
+            return;
+        }
+        let mut fresh = Vec::new();
+        for p in paths {
+            if seen.len() >= MAX_HITS {
+                self.cancelled.store(true, Ordering::Relaxed);
+                break;
+            }
+            if seen.insert(p.clone()) {
+                fresh.push(p);
+            }
+        }
+        drop(seen);
+        if !fresh.is_empty() {
+            self.hits.lock().unwrap().extend(fresh);
+        }
+    }
+}
 
 /// What a typed query asks for: see namequery (words, a * / ? pattern, ext:, kind:).
 type Query = crate::namequery::NameQuery;
@@ -60,6 +122,8 @@ impl SearchJob {
             .spawn(move || {
                 crate::apply_background_io_policy();
                 let q = Arc::new(q);
+                let content_terms = q.content_terms();
+                let sink = HitSink::new(hits, cancelled.clone());
                 let pool = rayon::ThreadPoolBuilder::new()
                     .num_threads(SEARCH_THREADS)
                     .thread_name(|i| format!("rf-search-{i}"))
@@ -70,17 +134,49 @@ impl SearchJob {
                     if cancelled.load(Ordering::Relaxed) {
                         break;
                     }
-                    let root = Path::new(&root);
-                    if try_searchfs(root, &q, include_hidden, &hits, &cancelled) {
-                        folders.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                    let dev = std::fs::metadata(root).map(|m| m.dev()).unwrap_or(0);
-                    let w = Walk { q: q.clone(), include_hidden, dev, hits: hits.clone(), cancelled: cancelled.clone(), folders: folders.clone() };
-                    match &pool {
-                        Some(p) => p.install(|| w.walk(root)),
-                        None => w.walk(root),
-                    }
+                    let root_path = Path::new(&root);
+                    let dev = std::fs::metadata(root_path).map(|m| m.dev()).unwrap_or(0);
+                    // Run in-process CoreServices MDQuery in parallel with the filesystem
+                    // search so Spotlight-indexed documents (PDF, DOCX, text) stream in
+                    // without delaying or blocking the directory walk (issue #3020).
+                    std::thread::scope(|scope| {
+                        if let Some(terms) = content_terms.as_deref() {
+                            let sink_md = sink.clone();
+                            let q_md = q.clone();
+                            let cancelled_md = cancelled.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("rf-spotlight".into())
+                                .spawn_scoped(scope, move || {
+                                    crate::apply_background_io_policy();
+                                    run_spotlight_content_search(
+                                        root_path,
+                                        dev,
+                                        terms,
+                                        &q_md,
+                                        include_hidden,
+                                        &sink_md,
+                                        &cancelled_md,
+                                    );
+                                });
+                        }
+                        if try_searchfs(root_path, &q, include_hidden, &sink, &cancelled) {
+                            folders.fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                        let w = Walk {
+                            q: q.clone(),
+                            include_hidden,
+                            scan_content: content_terms.is_some(),
+                            dev,
+                            sink: sink.clone(),
+                            cancelled: cancelled.clone(),
+                            folders: folders.clone(),
+                        };
+                        match &pool {
+                            Some(p) => p.install(|| w.walk(root_path)),
+                            None => w.walk(root_path),
+                        }
+                    });
                 }
                 done.store(true, Ordering::Release);
             })
@@ -151,12 +247,12 @@ fn is_case_insensitive_volume(path: &Path) -> bool {
 }
 
 /// Returns true if `rel` (relative to the search root) passes through a hidden
-/// directory or inside a macOS package bundle.
-fn has_skipped_ancestor(rel: &Path) -> bool {
+/// directory (when `!include_hidden`) or inside a macOS package bundle.
+fn has_skipped_ancestor(rel: &Path, include_hidden: bool) -> bool {
     let Some(parent) = rel.parent() else { return false };
     for comp in parent.components() {
         let name = comp.as_os_str().to_string_lossy();
-        if name.starts_with('.') {
+        if !include_hidden && name.starts_with('.') {
             return true;
         }
         if let Some((_, ext)) = name.rsplit_once('.')
@@ -168,6 +264,299 @@ fn has_skipped_ancestor(rel: &Path) -> bool {
     false
 }
 
+/// Escapes a plain-word term for safe inclusion inside a Spotlight `MDQuery` double-quoted literal.
+fn escape_mdquery_term(term: &str) -> String {
+    let mut out = String::with_capacity(term.len());
+    for ch in term.chars() {
+        match ch {
+            '\\' | '"' | '\'' | '*' | '?' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Builds a Spotlight predicate matching files whose `kMDItemTextContent` contains every term.
+fn build_spotlight_content_predicate(terms: &[String]) -> String {
+    terms
+        .iter()
+        .map(|t| format!("kMDItemTextContent == \"*{}*\"cd", escape_mdquery_term(t)))
+        .collect::<Vec<_>>()
+        .join(" && ")
+}
+
+/// Queries the macOS Spotlight index directly in-process via CoreServices `MDQuery`
+/// (zero subprocess overhead) and pushes filtered, deduplicated matches into `sink`.
+fn run_spotlight_content_search(
+    root: &Path,
+    dev: u64,
+    terms: &[String],
+    q: &Query,
+    include_hidden: bool,
+    sink: &HitSink,
+    cancelled: &AtomicBool,
+) {
+    if terms.is_empty() || cancelled.load(Ordering::Relaxed) {
+        return;
+    }
+    let predicate = build_spotlight_content_predicate(terms);
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let paths = spotlight_mdquery_paths(&predicate, &canon_root, MAX_HITS, cancelled);
+    if paths.is_empty() || cancelled.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut matched = Vec::new();
+    for path in paths {
+        if cancelled.load(Ordering::Relaxed) {
+            break;
+        }
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy()) else { continue };
+        if !include_hidden && name.starts_with('.') {
+            continue;
+        }
+        if !q.ext_ok(&name) {
+            continue;
+        }
+        let rel = match path.strip_prefix(&canon_root).or_else(|_| path.strip_prefix(root)) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if has_skipped_ancestor(rel, include_hidden) {
+            continue;
+        }
+        if dev != 0 && !std::fs::symlink_metadata(&path).is_ok_and(|m| m.dev() == dev) {
+            continue;
+        }
+        // Preserve caller's root prefix when `root` was a symlink (e.g. `/var` -> `/private/var`).
+        let display_path = if root != canon_root { root.join(rel) } else { path };
+        matched.push(display_path.display().to_string());
+    }
+    sink.push_batch(matched);
+}
+
+/// Direct CoreFoundation + CoreServices `MDQuery` FFI returning matching `kMDItemPath` entries.
+fn spotlight_mdquery_paths(
+    predicate: &str,
+    scope_dir: &Path,
+    max_results: usize,
+    cancelled: &AtomicBool,
+) -> Vec<PathBuf> {
+    type CFTypeRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFArrayRef = *const c_void;
+    type MDQueryRef = *mut c_void;
+    type MDItemRef = *const c_void;
+    type CFIndex = isize;
+    type CFOptionFlags = usize;
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_MD_QUERY_SYNCHRONOUS: CFOptionFlags = 1;
+
+    // SAFETY: CoreFoundation and CoreServices are macOS system frameworks with stable C ABIs.
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFTypeArrayCallBacks: c_void;
+        fn CFRelease(cf: CFTypeRef);
+        fn CFStringCreateWithBytes(
+            alloc: CFTypeRef,
+            bytes: *const u8,
+            num_bytes: CFIndex,
+            encoding: u32,
+            is_external_representation: u8,
+        ) -> CFStringRef;
+        fn CFStringGetLength(the_string: CFStringRef) -> CFIndex;
+        fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
+        fn CFStringGetCStringPtr(the_string: CFStringRef, encoding: u32) -> *const c_char;
+        fn CFStringGetCString(
+            the_string: CFStringRef,
+            buffer: *mut c_char,
+            buffer_size: CFIndex,
+            encoding: u32,
+        ) -> u8;
+        fn CFArrayCreate(
+            allocator: CFTypeRef,
+            values: *const CFTypeRef,
+            num_values: CFIndex,
+            call_backs: *const c_void,
+        ) -> CFArrayRef;
+    }
+
+    // SAFETY: CoreServices Metadata (`MDQuery*` / `MDItem*`) is a standard macOS system framework API.
+    #[link(name = "CoreServices", kind = "framework")]
+    unsafe extern "C" {
+        fn MDQueryCreate(
+            allocator: CFTypeRef,
+            query_string: CFStringRef,
+            value_list_attrs: CFArrayRef,
+            sorting_attrs: CFArrayRef,
+        ) -> MDQueryRef;
+        fn MDQuerySetSearchScope(query: MDQueryRef, scope_directories: CFArrayRef, scope_options: u32);
+        fn MDQuerySetMaxCount(query: MDQueryRef, size: CFIndex);
+        fn MDQueryExecute(query: MDQueryRef, option_flags: CFOptionFlags) -> u8;
+        fn MDQueryStop(query: MDQueryRef);
+        fn MDQueryGetResultCount(query: MDQueryRef) -> CFIndex;
+        fn MDQueryGetResultAtIndex(query: MDQueryRef, idx: CFIndex) -> MDItemRef;
+        fn MDItemCopyAttribute(item: MDItemRef, name: CFStringRef) -> CFTypeRef;
+    }
+
+    struct CfGuard(CFTypeRef);
+    impl Drop for CfGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `CfGuard` exclusively owns a +1 retained CF object.
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    struct QueryGuard(MDQueryRef);
+    impl Drop for QueryGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `QueryGuard` exclusively owns a +1 retained `MDQueryRef`.
+                unsafe {
+                    MDQueryStop(self.0);
+                    CFRelease(self.0.cast());
+                }
+            }
+        }
+    }
+
+    let make_cf_string = |s: &str| -> Option<CfGuard> {
+        let len = CFIndex::try_from(s.len()).ok()?;
+        // SAFETY: `s.as_ptr()` is valid for `len` UTF-8 bytes.
+        let raw = unsafe {
+            CFStringCreateWithBytes(std::ptr::null(), s.as_ptr(), len, K_CF_STRING_ENCODING_UTF8, 0)
+        };
+        (!raw.is_null()).then_some(CfGuard(raw))
+    };
+
+    let cf_string_to_rust = |cf: CFStringRef| -> Option<String> {
+        if cf.is_null() {
+            return None;
+        }
+        // SAFETY: `cf` is a non-null `CFStringRef`.
+        let fast = unsafe { CFStringGetCStringPtr(cf, K_CF_STRING_ENCODING_UTF8) };
+        if !fast.is_null() {
+            // SAFETY: `fast` is a NUL-terminated UTF-8 C string owned by `cf`.
+            return Some(unsafe { CStr::from_ptr(fast) }.to_string_lossy().into_owned());
+        }
+        // SAFETY: `cf` is a valid `CFStringRef`; allocate the worst-case UTF-8 buffer (+1 NUL).
+        let max_len = unsafe {
+            let len = CFStringGetLength(cf);
+            CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) + 1
+        };
+        let cap = usize::try_from(max_len).ok()?;
+        let mut buf = vec![0u8; cap];
+        // SAFETY: `buf` has `max_len` writable bytes.
+        let ok = unsafe {
+            CFStringGetCString(cf, buf.as_mut_ptr().cast::<c_char>(), max_len, K_CF_STRING_ENCODING_UTF8)
+        };
+        if ok == 0 {
+            return None;
+        }
+        let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        Some(String::from_utf8_lossy(&buf[..nul]).into_owned())
+    };
+
+    let Some(cf_pred) = make_cf_string(predicate) else { return Vec::new() };
+    // SAFETY: `cf_pred.0` is a valid `CFStringRef`; NULL allocator and attrs use defaults.
+    let query_ref = unsafe { MDQueryCreate(std::ptr::null(), cf_pred.0, std::ptr::null(), std::ptr::null()) };
+    if query_ref.is_null() {
+        return Vec::new();
+    }
+    let _query_guard = QueryGuard(query_ref);
+
+    if let Some(cf_scope) = make_cf_string(&scope_dir.to_string_lossy()) {
+        let items = [cf_scope.0];
+        // SAFETY: `items` holds 1 valid `CFStringRef` and `kCFTypeArrayCallBacks` is a valid CF static.
+        let arr = unsafe {
+            CFArrayCreate(std::ptr::null(), items.as_ptr(), 1, &raw const kCFTypeArrayCallBacks)
+        };
+        if !arr.is_null() {
+            let _arr_guard = CfGuard(arr);
+            // SAFETY: `query_ref` and `arr` are valid non-null CF objects.
+            unsafe { MDQuerySetSearchScope(query_ref, arr, 0) };
+        }
+    }
+
+    if max_results > 0 {
+        let max_cf = CFIndex::try_from(max_results).unwrap_or(CFIndex::MAX);
+        // SAFETY: `query_ref` is a valid `MDQueryRef`.
+        unsafe { MDQuerySetMaxCount(query_ref, max_cf) };
+    }
+
+    if cancelled.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    // SAFETY: `query_ref` is a valid `MDQueryRef`.
+    if unsafe { MDQueryExecute(query_ref, K_MD_QUERY_SYNCHRONOUS) } == 0 {
+        return Vec::new();
+    }
+
+    // SAFETY: `query_ref` finished executing synchronously.
+    let count = unsafe { MDQueryGetResultCount(query_ref) }.max(0) as usize;
+    let cap = if max_results > 0 { count.min(max_results) } else { count };
+    let Some(attr_path) = make_cf_string("kMDItemPath") else { return Vec::new() };
+
+    let mut out = Vec::with_capacity(cap.min(4096));
+    for idx in 0..cap {
+        if cancelled.load(Ordering::Relaxed) {
+            break;
+        }
+        // SAFETY: `idx < count` on a completed synchronous `MDQueryRef`.
+        let item = unsafe { MDQueryGetResultAtIndex(query_ref, idx as CFIndex) };
+        if item.is_null() {
+            continue;
+        }
+        // SAFETY: `item` and `attr_path.0` are valid; `MDItemCopyAttribute` follows the Create Rule.
+        let raw_path = unsafe { MDItemCopyAttribute(item, attr_path.0) };
+        if raw_path.is_null() {
+            continue;
+        }
+        let path_guard = CfGuard(raw_path);
+        if let Some(p) = cf_string_to_rust(path_guard.0) {
+            out.push(PathBuf::from(p));
+        }
+    }
+    out
+}
+
+/// Returns whether `name` is a plain-text / source / config filename eligible for
+/// the NEON fallback content scan.
+fn is_text_scannable(name: &str) -> bool {
+    if let Some((_, ext)) = name.rsplit_once('.') {
+        let lower = ext.to_ascii_lowercase();
+        TEXT_SCAN_EXTS.contains(&lower.as_str())
+    } else {
+        let lower = name.to_ascii_lowercase();
+        TEXT_SCAN_NAMES.contains(&lower.as_str())
+    }
+}
+
+/// Scans `path`'s contents with ARM64 NEON SIMD over a `MAP_RESILIENT_MEDIA` mapping
+/// (falling back to buffered read if mmap is unavailable) so unindexed directories
+/// and external drives still find text content safely without `SIGBUS`.
+fn file_content_matches(path: &Path, size_hint: u64, q: &Query) -> bool {
+    if size_hint == 0 || size_hint > MAX_CONTENT_SCAN_BYTES {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    if let Ok(mapped) = aapl_darwin::mem::vm_buffer::ResilientMediaMap::map_file(&file, false) {
+        let len = mapped.len().min(MAX_CONTENT_SCAN_BYTES as usize);
+        return q.matches_content_bytes(&mapped.as_slice()[..len]);
+    }
+    let mut buf = Vec::with_capacity((size_hint as usize).min(64 * 1024));
+    let mut limited = file.by_ref().take(MAX_CONTENT_SCAN_BYTES);
+    if limited.read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    q.matches_content_bytes(&buf)
+}
+
 /// Uses kernel catalog `searchfs(2)` when `root` is a local case-insensitive
 /// volume mount point and the query has a safe ASCII substring pre-filter.
 /// Returns `true` if the search completed authoritatively via `searchfs(2)`.
@@ -175,7 +564,7 @@ fn try_searchfs(
     root: &Path,
     q: &Query,
     include_hidden: bool,
-    hits: &Arc<Mutex<Vec<String>>>,
+    sink: &HitSink,
     cancelled: &Arc<AtomicBool>,
 ) -> bool {
     if include_hidden || q.is_empty() {
@@ -218,24 +607,21 @@ fn try_searchfs(
         }
         let Some(path) = entry.path else { continue };
         let Ok(rel) = path.strip_prefix(&canon_root) else { continue };
-        if has_skipped_ancestor(rel) {
+        if has_skipped_ancestor(rel, false) {
             continue;
         }
         found.push(path.display().to_string());
     }
-    if !found.is_empty() {
-        let mut guard = hits.lock().unwrap();
-        let room = MAX_HITS.saturating_sub(guard.len());
-        guard.extend(found.into_iter().take(room));
-    }
+    sink.push_batch(found);
     true
 }
 
 struct Walk {
     q: Arc<Query>,
     include_hidden: bool,
+    scan_content: bool,
     dev: u64,
-    hits: Arc<Mutex<Vec<String>>>,
+    sink: Arc<HitSink>,
     cancelled: Arc<AtomicBool>,
     folders: Arc<AtomicU64>,
 }
@@ -260,18 +646,7 @@ impl Walk {
             Err(_) => return,
         }
         self.folders.fetch_add(1, Ordering::Relaxed);
-        if !found.is_empty() {
-            let mut hits = self.hits.lock().unwrap();
-            if hits.len() < MAX_HITS {
-                let room = MAX_HITS - hits.len();
-                hits.extend(found.into_iter().take(room));
-                if hits.len() >= MAX_HITS {
-                    self.cancelled.store(true, Ordering::Relaxed);
-                }
-            } else {
-                self.cancelled.store(true, Ordering::Relaxed);
-            }
-        }
+        self.sink.push_batch(found);
         use rayon::prelude::*;
         below.par_iter().for_each(|d| self.walk(d));
     }
@@ -286,7 +661,7 @@ impl Walk {
             commonattr: CMN_RETURNED_ATTRS | CMN_ERROR | CMN_NAME | CMN_OBJTYPE | CMN_FLAGS,
             volattr: 0,
             dirattr: DIR_MOUNTSTATUS,
-            fileattr: 0,
+            fileattr: if self.scan_content { FILE_DATALENGTH } else { 0 },
             forkattr: 0,
         };
         while !self.cancelled.load(Ordering::Relaxed)
@@ -300,10 +675,26 @@ impl Walk {
                     return;
                 }
                 let mut path: Option<PathBuf> = None;
+                let mut matched = false;
                 if !self.q.is_empty() && self.q.matches(&name) {
                     let p = dir.join(os_name);
                     found.push(p.display().to_string());
                     path = Some(p);
+                    matched = true;
+                }
+                if !matched
+                    && self.scan_content
+                    && e.kind == VREG
+                    && e.flags & SF_DATALESS == 0
+                    && e.bytes > 0
+                    && e.bytes <= MAX_CONTENT_SCAN_BYTES
+                    && self.q.ext_ok(&name)
+                    && is_text_scannable(&name)
+                {
+                    let p = dir.join(os_name);
+                    if file_content_matches(&p, e.bytes, &self.q) {
+                        found.push(p.display().to_string());
+                    }
                 }
                 if e.kind == VDIR && e.flags & SF_DATALESS == 0 {
                     let ext = name.rsplit_once('.').map(|(_, x)| x.to_ascii_lowercase()).unwrap_or_default();
@@ -332,10 +723,18 @@ impl Walk {
                 continue;
             }
             let path = e.path();
+            let mut matched = false;
             if !self.q.is_empty() && self.q.matches(&name) {
                 found.push(path.display().to_string());
+                matched = true;
             }
             let Ok(ft) = e.file_type() else { continue };
+            if !matched && self.scan_content && ft.is_file() && self.q.ext_ok(&name) && is_text_scannable(&name)
+                && let Ok(meta) = e.metadata()
+                && file_content_matches(&path, meta.len(), &self.q)
+            {
+                found.push(path.display().to_string());
+            }
             if ft.is_dir() {
                 let ext = name.rsplit_once('.').map(|(_, x)| x.to_ascii_lowercase()).unwrap_or_default();
                 if PACKAGES.contains(&ext.as_str()) {
@@ -377,5 +776,63 @@ mod tests {
         assert_eq!(run("*.pdf", false), ["Rapor 2024.pdf"]);
         assert_eq!(run("*.pdf", true), ["Rapor 2024.pdf", "rapor.pdf"]);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn finds_file_contents_with_neon_fallback_filters_and_dedups() {
+        let d = std::env::temp_dir().join(format!("rf-mac-content-search-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::create_dir_all(d.join("Demo.app/Contents")).unwrap();
+        std::fs::write(d.join("meeting-notes.txt"), b"Quarterly invoice contains XylophoneToken99 and budget").unwrap();
+        std::fs::write(d.join("xylophonetoken99-summary.txt"), b"Summary with XylophoneToken99 in both name and body").unwrap();
+        std::fs::write(d.join("sub/notes.md"), "這份文件包含繁中秘密關鍵字和 XylophoneToken99".as_bytes()).unwrap();
+        std::fs::write(d.join(".hidden-content.txt"), b"XylophoneToken99 hidden").unwrap();
+        std::fs::write(d.join("Demo.app/Contents/inside.txt"), b"XylophoneToken99 inside package").unwrap();
+        std::fs::write(d.join("binary-fake.txt"), b"\x00\x01\x02XylophoneToken99").unwrap();
+
+        let run = |q: &str, hidden: bool| {
+            let job = SearchJob::start(d.display().to_string(), q.into(), hidden, Vec::new());
+            while !job.is_done() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let mut names: Vec<String> = job
+                .take()
+                .iter()
+                .map(|p| Path::new(p).file_name().unwrap().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+
+        // Matches both content-only and name+content files once (deduped), skipping hidden, package, and NUL-binary.
+        assert_eq!(
+            run("xylophonetoken99", false),
+            ["meeting-notes.txt", "notes.md", "xylophonetoken99-summary.txt"]
+        );
+        // Multi-word AND + ext filter.
+        assert_eq!(run("ext:txt invoice xylophonetoken99", false), ["meeting-notes.txt"]);
+        assert_eq!(run("-ext:md xylophonetoken99", false), ["meeting-notes.txt", "xylophonetoken99-summary.txt"]);
+        // CJK / Unicode content match (issue #3020).
+        assert_eq!(run("繁中秘密關鍵字", false), ["notes.md"]);
+        // Hidden files included only when requested; package contents remain excluded.
+        assert_eq!(
+            run("xylophonetoken99", true),
+            [".hidden-content.txt", "meeting-notes.txt", "notes.md", "xylophonetoken99-summary.txt"]
+        );
+        // Globs match names only, not contents.
+        assert_eq!(run("*invoice*", false), Vec::<String>::new());
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn escapes_spotlight_mdquery_predicate_terms() {
+        let terms = vec![r#"foo"bar"#.to_string(), r"a*b?c\d".to_string()];
+        let pred = build_spotlight_content_predicate(&terms);
+        assert_eq!(
+            pred,
+            r#"kMDItemTextContent == "*foo\"bar*"cd && kMDItemTextContent == "*a\*b\?c\\d*"cd"#
+        );
     }
 }
