@@ -33,16 +33,20 @@ pub use yazi_xnu::{
     VnodeDirListener, VnodeDirWatcher, WorkerOutput, dds_publish, set_thread_lane_qos,
 };
 pub use xnu_ops::{
-    ApfsDedupReport, ApfsDirStats, ApfsFileInfo, ApfsTopologySummary, AppleCompression,
-    FsEventWatcher, FsWatchListener, MemoryPressureListener, NvmeHealthInfo, OcrSearchHit,
-    PeerNetworkPath, PressureGuard, PurgeableByteCache, RemoveHandle, TextFileStats, VolumeInfo,
-    VolumeThumbnailBudget, VolumeWatchListener, VolumeWatcher, apfs_fast_dir_stats,
+    ApfsDedupReport, ApfsDirStats, ApfsFileInfo, ApfsSnapshotInfo, ApfsTopologySummary,
+    AppleCompression, CdcDeltaReport, DecmpfsCompressResult, FsEventWatcher, FsWatchListener,
+    MemoryPressureListener, NvmeHealthInfo, OcrSearchHit, PeerNetworkPath, PressureGuard,
+    PurgeableByteCache, RemoveHandle, TextFileStats, VolumeInfo, VolumeThumbnailBudget,
+    VolumeWatchListener, VolumeWatcher, VolumeWatermarkInfo, apfs_fast_dir_stats,
     atomic_rename_excl, atomic_swap, barrier_fsync_file, clone_file_at_beneath, clone_item,
-    compress_bytes_native, compress_file_native, decompress_bytes_native, decompress_file_native,
-    deduplicate_apfs_clones, enable_nocache_write_blksize, evaluate_peer_network_path,
-    fast_crc32c_file, files_share_apfs_extents, get_xattr_utf8, inspect_apfs_file,
-    inspect_text_file_neon, keychain_read_secret, ocr_index_search, ocr_index_upsert,
-    preallocate_file_contiguous, probe_volume, relieve_memory_pressure, remove_path_secure_zero,
+    compare_files_cdc_delta, compress_bytes_native, compress_file_native,
+    compress_file_transparent_apfs, decompress_bytes_native, decompress_file_native,
+    deduplicate_apfs_clones, enable_low_latency_ui_process, enable_nocache_write_blksize,
+    evaluate_peer_network_path, fast_crc32c_file, files_share_apfs_extents, get_xattr_utf8,
+    inspect_apfs_file, inspect_text_file_neon, is_path_apfs_purgeable, keychain_read_secret,
+    list_volume_apfs_snapshots, mark_path_apfs_purgeable, network_volume_remount_url,
+    ocr_index_search, ocr_index_upsert, preallocate_file_contiguous, probe_volume,
+    query_volume_disk_watermark, relieve_memory_pressure, remove_path_secure_zero,
     remove_path_slim, remove_xattr_named, safe_write_file_beneath, sample_apfs_topology_summary,
     sample_nvme_health, sendfile_to_peer_tcp, set_xattr_utf8, transfer_file_extents,
     volume_thumbnail_budget,
@@ -971,6 +975,7 @@ pub(crate) fn apply_background_io_policy() {
     let _ = set_dataless_materialize_policy(IoPolicyScope::Thread, DatalessMaterializePolicy::Off);
     let _ = set_atime_update_policy(IoPolicyScope::Thread, AtimeUpdatePolicy::Off);
     let _ = set_trigger_resolve_off(IoPolicyScope::Process, true);
+    let _ = aapl_darwin::sys::task_policy::set_current_thread_cpu_limit(75, 100);
 }
 
 /// `EPERM` from `<sys/errno.h>`.
@@ -990,6 +995,7 @@ fn is_unread(e: &Entry) -> bool {
 }
 
 fn list(dir: &Path) -> Result<(Vec<Entry>, std::collections::HashMap<String, u32>), FsError> {
+    let _span = xnu_ops::signpost_log().begin_interval("list_dir");
     let folder = fs::File::open(dir).map_err(|e| FsError::from_io(dir, e))?;
     // WHY: `0o444` folders (readable without search/+x) open fine but `getattrlistbulk(2)`
     // returns `EACCES` because child attributes cannot be traversed; `list_each` still lists

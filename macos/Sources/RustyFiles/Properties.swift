@@ -396,15 +396,59 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
         comment.action = #selector(commentEdited(_:))
         add(comment)
 
-        if let apfs = inspectApfsFile(path: u.path), apfs.isCompressed {
-            section(String(localized: "APFS"))
-            let ratio = apfs.uncompressedSize > 0
-                ? Int((1.0 - Double(apfs.allocatedSize) / Double(apfs.uncompressedSize)) * 100.0)
-                : 0
-            let txt = "\(apfs.compressionType) (\(max(ratio, 0))% saved, \(apfs.xattrNames.count) xattrs)"
-            let c = PropertiesCard()
-            c.fill(value(txt))
-            add(c)
+        if !folder {
+            let apfs = inspectApfsFile(path: u.path)
+            if let apfs, apfs.isCompressed {
+                section(String(localized: "APFS"))
+                let ratio = apfs.uncompressedSize > 0
+                    ? Int((1.0 - Double(apfs.allocatedSize) / Double(apfs.uncompressedSize)) * 100.0)
+                    : 0
+                let txt = "\(apfs.compressionType) (\(max(ratio, 0))% saved, \(apfs.xattrNames.count) xattrs)"
+                let c = PropertiesCard()
+                c.fill(value(txt))
+                add(c)
+            } else if let vol = probeVolume(path: u.path), vol.supportsClone,
+                      let sz = v?.fileSize, sz > 4096, sz <= 64 * 1024 * 1024,
+                      !FileListController.isOnlineOnly(u.path) {
+                section(String(localized: "APFS"))
+                let status = value(String(localized: "Transparently compress in-place with APFS LZFSE (no .zip needed)."))
+                var compBtn: NSButton?
+                let btn = button(String(localized: "Compress Transparently…")) {
+                    compBtn?.isEnabled = false
+                    status.stringValue = String(localized: "Compressing with APFS LZFSE…")
+                    let path = u.path
+                    DispatchQueue.global(qos: .utility).async {
+                        let res = Result { try compressFileTransparentApfs(path: path) }
+                        DispatchQueue.main.async {
+                            MainActor.assumeIsolated {
+                                compBtn?.isEnabled = true
+                                switch res {
+                                case .success(let r):
+                                    if r.transparentlyCompressed {
+                                        let pct = r.uncompressedBytes > 0
+                                            ? Int((1.0 - Double(r.storedBytes) / Double(r.uncompressedBytes)) * 100.0)
+                                            : 0
+                                        status.stringValue = "Compressed transparently (\(max(pct, 0))% saved: \(formatSize(bytes: r.storedBytes)))."
+                                    } else {
+                                        status.stringValue = String(localized: "Already incompressible; kept original file.")
+                                    }
+                                case .failure(let e):
+                                    status.stringValue = e.localizedDescription
+                                }
+                            }
+                        }
+                    }
+                }
+                btn.controlSize = .small
+                compBtn = btn
+                let col = NSStackView(views: [status, btn])
+                col.orientation = .vertical
+                col.alignment = .leading
+                col.spacing = 6
+                let c = PropertiesCard()
+                c.fill(col)
+                add(c)
+            }
         }
 
         if folder {
@@ -412,9 +456,23 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
             if isVol {
                 let nvmeList = sampleNvmeHealth()
                 let topo = sampleApfsTopologySummary()
-                if !nvmeList.isEmpty || topo != nil {
+                let watermark = queryVolumeDiskWatermark(path: u.path)
+                let snaps = listVolumeApfsSnapshots(volumePath: u.path)
+                let remount = networkVolumeRemountUrl(path: u.path)
+                if !nvmeList.isEmpty || topo != nil || watermark != nil || !snaps.isEmpty || remount != nil {
                     section(String(localized: "Storage Health"))
                     var rows: [(String, NSView)] = []
+                    if let wm = watermark {
+                        let text = String(format: "%@ · %.1f%% free (%@)", wm.level, wm.freePct, formatSize(bytes: wm.availableBytes))
+                        rows.append((String(localized: "Headroom"), value(text)))
+                    }
+                    if let remount, !remount.isEmpty {
+                        rows.append((String(localized: "Remount URL"), value(remount)))
+                    }
+                    if !snaps.isEmpty {
+                        let latest = snaps.last?.name ?? ""
+                        rows.append((String(localized: "Snapshots"), value("\(snaps.count) local (\(latest))")))
+                    }
                     for d in nvmeList.prefix(2) {
                         var parts: [String] = []
                         if let t = d.temperatureCelsius { parts.append(String(format: "%.0f°C", t)) }
@@ -458,7 +516,17 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
                 }
                 btn.controlSize = .small
                 dedupBtn = btn
-                let col = NSStackView(views: [status, btn])
+                let purgeStatus = isPathApfsPurgeable(path: u.path)
+                let purgeBtn = button(purgeStatus ? String(localized: "Purgeable (Marked)") : String(localized: "Mark APFS Purgeable")) {
+                    _ = try? markPathApfsPurgeable(path: u.path)
+                    status.stringValue = String(localized: "Marked as APFS purgeable for low-space reclaim.")
+                }
+                purgeBtn.controlSize = .small
+                purgeBtn.isEnabled = !purgeStatus
+                let actions = NSStackView(views: [btn, purgeBtn])
+                actions.orientation = .horizontal
+                actions.spacing = 8
+                let col = NSStackView(views: [status, actions])
                 col.orientation = .vertical
                 col.alignment = .leading
                 col.spacing = 6

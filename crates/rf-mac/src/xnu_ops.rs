@@ -1483,6 +1483,215 @@ pub(crate) fn ocr_search_paths_under(root: &Path, query: &str, limit: usize) -> 
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// Wave 6-1: In-place APFS Transparent LZFSE Compression (decmpfs)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct DecmpfsCompressResult {
+    pub uncompressed_bytes: u64,
+    pub stored_bytes: u64,
+    pub transparently_compressed: bool,
+}
+
+/// Atomically applies APFS transparent LZFSE compression (`com.apple.decmpfs` + `UF_COMPRESSED`)
+/// to `path` in-place via sibling temp file + `RENAME_SWAP`. The filename and readability by
+/// all apps remain unchanged; XNU transparently decompresses on read.
+#[uniffi::export]
+pub fn compress_file_transparent_apfs(path: String) -> Result<DecmpfsCompressResult, FsError> {
+    let p = Path::new(&path);
+    let meta = std::fs::metadata(p).map_err(|e| FsError::from_io(p, e))?;
+    if !meta.is_file() {
+        return Err(FsError::from_io(
+            p,
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"),
+        ));
+    }
+    if meta.len() > 64 * 1024 * 1024 {
+        return Err(FsError::from_io(
+            p,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "file exceeds 64 MiB limit for inline APFS transparent compression",
+            ),
+        ));
+    }
+    let data = std::fs::read(p).map_err(|e| FsError::from_io(p, e))?;
+    let parent = p.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(".rf-decmpfs-{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let report = aapl_io::storage::decmpfs::write_transparent_compressed_lzfse(&tmp, &data)
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            FsError::from_io(p, e)
+        })?;
+    if report.transparently_compressed {
+        if let Err(e) = aapl_io::storage::file_ops::atomic_swap(&tmp, p) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(FsError::from_io(p, e));
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Ok(DecmpfsCompressResult {
+        uncompressed_bytes: report.uncompressed_bytes as u64,
+        stored_bytes: report.stored_bytes as u64,
+        transparently_compressed: report.transparently_compressed,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Wave 6-2: APFS Local Snapshots, Volume Watermark & Purgeable Marking
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ApfsSnapshotInfo {
+    pub name: String,
+    pub obj_id: u64,
+}
+
+/// Lists local APFS snapshots (Time Machine / system) mounted on `volume_path`.
+#[uniffi::export]
+pub fn list_volume_apfs_snapshots(volume_path: String) -> Vec<ApfsSnapshotInfo> {
+    aapl_io::storage::snapshot::list_apfs_snapshots(Path::new(&volume_path))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| ApfsSnapshotInfo { name: s.name, obj_id: s.obj_id })
+        .collect()
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct VolumeWatermarkInfo {
+    pub level: String,
+    pub available_bytes: u64,
+    pub total_bytes: u64,
+    pub free_pct: f64,
+}
+
+/// Evaluates APFS purgeable-aware disk headroom against standard warning/critical thresholds.
+#[uniffi::export]
+pub fn query_volume_disk_watermark(path: String) -> Option<VolumeWatermarkInfo> {
+    use aapl_io::storage::watermark::{DiskWatermarkLevel, DiskWatermarkPolicy, query_volume_watermark};
+    let (level, avail, total) =
+        query_volume_watermark(Path::new(&path), &DiskWatermarkPolicy::default()).ok()?;
+    let label = match level {
+        DiskWatermarkLevel::Full => "Healthy",
+        DiskWatermarkLevel::AccelerateRetention => "Low Space (<10%)",
+        DiskWatermarkLevel::EventOnly => "Critical (<5%)",
+        DiskWatermarkLevel::Halted => "Full (<1%)",
+    };
+    let free_pct = if total > 0 { (avail as f64 / total as f64) * 100.0 } else { 100.0 };
+    Some(VolumeWatermarkInfo {
+        level: label.to_string(),
+        available_bytes: avail,
+        total_bytes: total,
+        free_pct,
+    })
+}
+
+/// Marks `path` as APFS purgeable (`PurgeableUrgency::Medium`) so macOS can reclaim it under low space.
+#[uniffi::export]
+pub fn mark_path_apfs_purgeable(path: String) -> Result<bool, FsError> {
+    let p = Path::new(&path);
+    let flags = aapl_io::storage::apfs_fsctl::mark_purgeable(
+        p,
+        aapl_io::storage::apfs_fsctl::PurgeableUrgency::Medium,
+    )
+    .map_err(|e| FsError::from_io(p, e))?;
+    Ok(flags.is_purgeable())
+}
+
+/// Returns `true` if `path` currently has APFS purgeable flags set.
+#[uniffi::export]
+pub fn is_path_apfs_purgeable(path: String) -> bool {
+    aapl_io::storage::apfs_fsctl::get_purgeable_file_flags(Path::new(&path))
+        .map(|f| f.is_purgeable())
+        .unwrap_or(false)
+}
+
+// ---------------------------------------------------------------------------
+// Wave 6-3: Network Volume Remount URL (NetFS)
+// ---------------------------------------------------------------------------
+
+/// Resolves the original `smb://` / `nfs://` / `afp://` remount URL for a mounted network volume.
+#[uniffi::export]
+pub fn network_volume_remount_url(path: String) -> Option<String> {
+    aapl_io::storage::netfs::remount_url_for_volume(Path::new(&path)).ok().flatten()
+}
+
+// ---------------------------------------------------------------------------
+// Wave 6-4: Large-File Content-Defined Chunking (CDC) Delta Diff
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CdcDeltaReport {
+    pub old_size: u64,
+    pub new_size: u64,
+    pub total_chunks: u64,
+    pub reused_chunks: u64,
+    pub changed_chunks: u64,
+    pub reused_bytes: u64,
+    pub changed_bytes: u64,
+    pub changed_pct: f64,
+    pub old_merkle_root: u64,
+    pub new_merkle_root: u64,
+}
+
+/// Compares `old_path` and `new_path` using APFS-hole-aware Content-Defined Chunking (CDC)
+/// to compute exact reused vs changed chunk percentages without a full byte-by-byte diff.
+#[uniffi::export]
+pub fn compare_files_cdc_delta(
+    old_path: String,
+    new_path: String,
+) -> Result<CdcDeltaReport, FsError> {
+    use aapl_io::storage::cdc_snapshot::{build_chunk_manifest_with, default_vram_cut};
+    let old_p = Path::new(&old_path);
+    let new_p = Path::new(&new_path);
+    let cut = |data: &[u8]| default_vram_cut(data, 16 * 1024, 64 * 1024, 256 * 1024);
+    let old_m =
+        build_chunk_manifest_with(old_p, 256 * 1024, cut).map_err(|e| FsError::from_io(old_p, e))?;
+    let new_m =
+        build_chunk_manifest_with(new_p, 256 * 1024, cut).map_err(|e| FsError::from_io(new_p, e))?;
+    let delta = new_m.diff_from(&old_m);
+    let total_bytes = delta.reused_bytes.saturating_add(delta.changed_bytes);
+    let changed_pct = if total_bytes > 0 {
+        (delta.changed_bytes as f64 / total_bytes as f64) * 100.0
+    } else {
+        0.0
+    };
+    Ok(CdcDeltaReport {
+        old_size: old_m.file_size,
+        new_size: new_m.file_size,
+        total_chunks: new_m.chunks.len() as u64,
+        reused_chunks: delta.reused_chunks as u64,
+        changed_chunks: delta.changed_chunks.len() as u64,
+        reused_bytes: delta.reused_bytes,
+        changed_bytes: delta.changed_bytes,
+        changed_pct,
+        old_merkle_root: old_m.merkle_root,
+        new_merkle_root: new_m.merkle_root,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Wave 6-5: XNU Low-Latency Process Policy + os_signpost Pipeline Telemetry
+// ---------------------------------------------------------------------------
+
+/// Configures the running app process for low-latency foreground UI scheduling on XNU.
+#[uniffi::export]
+pub fn enable_low_latency_ui_process() -> bool {
+    aapl_darwin::sys::task_policy::set_process_low_latency().is_ok()
+}
+
+/// Shared `os_signpost` log handle (`com.rustyfiles.mac` / `pipeline`) for Instruments profiling.
+pub(crate) fn signpost_log() -> &'static aapl_darwin::sys::signpost::OsSignpostLog {
+    use std::sync::OnceLock;
+    static LOG: OnceLock<aapl_darwin::sys::signpost::OsSignpostLog> = OnceLock::new();
+    LOG.get_or_init(|| {
+        aapl_darwin::sys::signpost::OsSignpostLog::new("com.rustyfiles.mac", "pipeline")
+            .unwrap_or_else(aapl_darwin::sys::signpost::OsSignpostLog::default_pipeline)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1776,6 +1985,45 @@ mod tests {
         let hits = ocr_index_search("987654".into(), Some(d.display().to_string()), 10);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, img.display().to_string());
+
+        let _ = remove_path_slim(d.display().to_string());
+    }
+
+    #[test]
+    fn wave6_decmpfs_watermark_snapshots_cdc_and_signpost() {
+        let d = scratch("wave6");
+
+        // 1. In-place APFS transparent LZFSE compression (decmpfs)
+        let log_file = d.join("repetitive.log");
+        let content = b"2027-01-01 INFO rustyfiles apfs decmpfs transparent compression test\n".repeat(400);
+        std::fs::write(&log_file, &content).unwrap();
+        let res = compress_file_transparent_apfs(log_file.display().to_string()).unwrap();
+        assert_eq!(res.uncompressed_bytes, content.len() as u64);
+        assert!(res.transparently_compressed);
+        assert!(res.stored_bytes < res.uncompressed_bytes);
+        // XNU transparently decompresses on standard read.
+        assert_eq!(std::fs::read(&log_file).unwrap(), content);
+
+        // 2. Volume disk watermark & APFS snapshot listing
+        let wm = query_volume_disk_watermark(d.display().to_string()).unwrap();
+        assert!(wm.total_bytes > 0);
+        let _snaps = list_volume_apfs_snapshots("/".into());
+
+        // 3. CDC incremental delta comparison
+        let a = d.join("v1.bin");
+        let b = d.join("v2.bin");
+        let mut buf: Vec<u8> = (0..(256 * 1024u32)).map(|i| (i.wrapping_mul(31) & 0xFF) as u8).collect();
+        std::fs::write(&a, &buf).unwrap();
+        buf[100..200].fill(0xEE);
+        std::fs::write(&b, &buf).unwrap();
+        let delta = compare_files_cdc_delta(a.display().to_string(), b.display().to_string()).unwrap();
+        assert_eq!(delta.old_size, buf.len() as u64);
+        assert_eq!(delta.new_size, buf.len() as u64);
+        assert!(delta.reused_bytes > 0 && delta.changed_bytes > 0 && delta.changed_pct < 100.0);
+
+        // 4. Low-latency policy & os_signpost span
+        let _ = enable_low_latency_ui_process();
+        let _span = signpost_log().begin_interval("wave6_test");
 
         let _ = remove_path_slim(d.display().to_string());
     }

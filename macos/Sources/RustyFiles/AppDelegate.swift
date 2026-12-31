@@ -27,6 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         GlobalHotKey.apply()
         Shortcuts.installMouseMonitor()
         MountWatcher.start()
+        _ = enableLowLatencyUiProcess()
         xnuVolumeWatcher = try? VolumeWatcher.start(listener: XnuVolumeListener())
         xnuPressureGuard = try? PressureGuard.start(listener: XnuPressureListener())
         xnuDdsShelf = try? DdsSubscription.subscribe(topic: "shelf", listener: XnuDdsListener())

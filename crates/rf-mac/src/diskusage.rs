@@ -116,6 +116,7 @@ impl DiskScan {
         if std::thread::Builder::new()
             .name("rf-diskusage".into())
             .spawn(move || {
+                let _span = crate::xnu_ops::signpost_log().begin_interval("disk_scan");
                 crate::apply_background_io_policy();
                 let profile = crate::xnu_ops::volume_io_profile(&path);
                 let threads = profile.diskusage_threads();

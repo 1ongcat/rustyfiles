@@ -124,6 +124,7 @@ impl SearchJob {
         if std::thread::Builder::new()
             .name("rf-search".into())
             .spawn(move || {
+                let _span = crate::xnu_ops::signpost_log().begin_interval("search_job");
                 crate::apply_background_io_policy();
                 let q = Arc::new(q);
                 let content_terms = q.content_terms();
