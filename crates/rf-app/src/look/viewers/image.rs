@@ -286,6 +286,24 @@ fn ready(d: rf_win::look::decode::Decoded) -> Ready {
     Ready { source: d.source, width: d.width, height: d.height, exif: d.exif, has_alpha, delays, frames, turned: 0 }
 }
 
+/// The frame of an animation whose turn it is at `now`, and when it was due; `i` is the one on screen, due at `since`. Frames whose
+/// time is over are passed.
+///
+/// WHY. Each frame waited its time after the one before, and Windows rounds a wait up to its next clock tick (15.6 ms): 25 frames a
+/// second played at 21.
+fn frame_at(delays: &[u32], mut i: usize, mut since: Instant, now: Instant) -> (usize, Instant) {
+    let time = |i: usize| Duration::from_millis(delays[i].max(1).into());
+    if now.saturating_duration_since(since + time(i)) > Duration::from_secs(1) {
+        // far behind (the PC slept): on from here instead of running after the time
+        return ((i + 1) % delays.len(), now);
+    }
+    while now >= since + time(i) {
+        since += time(i);
+        i = (i + 1) % delays.len();
+    }
+    (i, since)
+}
+
 fn invert_pixels(data: &mut [u8]) {
     for px in data.chunks_exact_mut(4) {
         px[0] = 255 - px[0];
@@ -613,13 +631,18 @@ impl ImageView {
     fn animate(&mut self, cx: &mut Context<Self>) {
         let delays: Vec<u32> = self.delays.clone();
         self._tasks.push(cx.spawn(async move |this, cx| {
-            let mut i = 0usize;
+            let (mut i, mut since) = (0usize, Instant::now());
             loop {
-                cx.background_executor().timer(Duration::from_millis(delays[i % delays.len()].max(20) as u64)).await;
-                i += 1;
+                let due = since + Duration::from_millis(delays[i].max(1).into());
+                cx.background_executor().timer(due.saturating_duration_since(Instant::now())).await;
+                let before = i;
+                (i, since) = frame_at(&delays, i, since, Instant::now());
+                if i == before {
+                    continue;
+                }
                 if this
                     .update(cx, |v, cx| {
-                        v.frame = i % v.frames.len().max(1);
+                        v.frame = i.min(v.frames.len().saturating_sub(1));
                         cx.notify();
                     })
                     .is_err()
@@ -890,11 +913,12 @@ impl Render for ImageView {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::time::{Duration, Instant};
 
     use gpui::Modifiers;
     use rf_win::thumbs::Bgra;
 
-    use super::{FileStamp, ImageAction, ImageViewer, PendingActions, Probe, Viewer, detail_improves, encode_png, invert_pixels, turn_of_key, turn_pixels, turned_size, turns_left};
+    use super::{FileStamp, ImageAction, ImageViewer, PendingActions, Probe, Viewer, detail_improves, encode_png, frame_at, invert_pixels, turn_of_key, turn_pixels, turned_size, turns_left};
 
     fn probe(path: std::path::PathBuf) -> Probe {
         Probe { ext: Probe::ext_of(&path), path, head: Vec::new(), is_dir: false, exists: true }
@@ -944,6 +968,22 @@ mod tests {
         assert_eq!(turn_of_key("r", &Modifiers { alt: true, ..ctrl }), None);
         assert_eq!(turn_of_key("r", &Modifiers::default()), None);
         assert_eq!(turn_of_key("c", &ctrl), None);
+    }
+
+    #[test]
+    fn an_animation_keeps_its_own_time() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        // looked at every 47 ms, as Windows' clock ticks: after 1034 ms the 26th frame, not the 23rd
+        let (mut i, mut since) = (0, t);
+        for n in 1..=22 {
+            (i, since) = frame_at(&[40; 100], i, since, t + ms(47 * n));
+        }
+        assert_eq!((i, since), (25, t + ms(1000)));
+        assert_eq!(frame_at(&[40; 100], i, since, t + ms(1039)), (25, t + ms(1000)), "never before its time");
+        assert_eq!(frame_at(&[40, 100, 20], 1, t, t + ms(125)), (0, t + ms(120)), "one passed, and round again");
+        let woken = t + ms(3_600_000);
+        assert_eq!(frame_at(&[40; 100], 7, t, woken), (8, woken));
     }
 
     #[test]
