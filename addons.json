@@ -1695,6 +1695,32 @@
         "https://raw.githubusercontent.com/SimplementJohn/LUCID-TEXT/v0.18.0/docs/images/themes.webp",
         "https://raw.githubusercontent.com/SimplementJohn/LUCID-TEXT/v0.18.0/docs/images/docx.webp"
       ]
+    },
+    {
+      "id": "rustyicons",
+      "name": "Rusty Icons",
+      "version": "0.5.1",
+      "license": "MIT",
+      "source": "https://github.com/MrRealORG/rustyicons",
+      "by": "community",
+      "author": "MrRealORG",
+      "experimental": true,
+      "uninstall": "--uninstall",
+      "files": {
+        "x64": {
+          "url": "https://github.com/MrRealORG/rustyicons/releases/download/v0.5.1/rustyicons-0.5.1-x64.zip",
+          "sha256": "15fa6302bc12e328eae47530c179ac51a44153f3f4ef7c38eb3fd72c3bd27488",
+          "size": 2711118
+        }
+      },
+      "icon": "https://raw.githubusercontent.com/MrRealORG/rustyicons/v0.5.1/logo.svg",
+      "summary": "Choose which icons to change in rustyfiles and Windows Explorer.",
+      "description": "Browse icon packs or use your own images. The gallery loads previews from Pling. Refresh contacts GNOME Look and KDE Look. Apply downloads a selected online pack from the store or its file hosts and mirrors, including DigitalOcean Spaces, GitHub, GitLab and OpenCode. Your images stay on this PC. Apply installs the RustyIcons theme and can change desktop.ini and folder attributes for five personal folders and your Explorer settings for This PC and the Recycle Bin. HyperGlass processes the desktop locally and may hide the window from screen captures.",
+      "usage": "Open All icons, choose what to change and click Apply on a pack. In Appearance, choose RustyIcons under File and folder icons once. Restore and removal undo Explorer changes and remove the generated theme. Choose Windows to switch back in rustyfiles. Your library, cached packs, backups and WebView2 data remain in %LOCALAPPDATA%\\RustyIcons.",
+      "screenshots": [
+        "https://raw.githubusercontent.com/MrRealORG/rustyicons/v0.5.1/Explore.png",
+        "https://raw.githubusercontent.com/MrRealORG/rustyicons/v0.5.1/Guide.png"
+      ]
     }
   ]
 }
