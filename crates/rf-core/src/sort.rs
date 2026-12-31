@@ -926,7 +926,7 @@ fn rank(c: char) -> u32 {
 /// name sorts by its letters, as Explorer sorts it, where the weights above put every one of them after z (Vietnamese names,
 /// Discord, 2026-12-20; French and German names the same). The Turkish letters keep their own places above. `None` for anything
 /// else, which the collation orders.
-fn latin_base(l: char) -> Option<char> {
+pub(crate) fn latin_base(l: char) -> Option<char> {
     match l as u32 {
         // Vietnamese: the block of letters with a tone mark (Ạ U+1EA0 to ỹ U+1EF9) runs a, e, i, o, u, y in order
         0x1EA0..=0x1EB7 => Some('a'),
