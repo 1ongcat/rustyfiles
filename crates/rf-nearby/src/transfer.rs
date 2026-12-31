@@ -517,6 +517,10 @@ async fn receive(
     // links last: none exists while files are written, so no file can be written through one
     let mut tops: Vec<String> = Vec::new();
     if failure.is_none() {
+        // (what an earlier attempt left under names this offer does not have is no part of it, and half a file at worst: issue #8541)
+        let offered: std::collections::HashSet<String> = stages.iter().map(|s| folded(&s.to_string_lossy())).collect();
+        let folders: std::collections::HashSet<PathBuf> = targets.iter().map(|t| staging(&dest, &top_of(&dest, t))).collect();
+        tokio::task::spawn_blocking(move || folders.iter().for_each(|f| drop_leftovers(f, &offered))).await?;
         let links: std::collections::HashSet<String> = items.iter().filter(|i| i.link.is_some()).map(|i| folded(&i.path)).collect();
         for (index, item) in items.iter().enumerate() {
             if let Some(to) = &item.link {
@@ -771,6 +775,29 @@ fn staging(dest: &Path, target: &Path) -> PathBuf {
     let mut p = dest.join(name);
     p.extend(parts);
     p
+}
+
+/// Deletes what is in the staging folder `dir` and not in `offered` ([`folded`] paths). Blocking.
+fn drop_leftovers(dir: &Path, offered: &std::collections::HashSet<String>) {
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        if is_dir {
+            drop_leftovers(&path, offered);
+        }
+        if offered.contains(&folded(&path.to_string_lossy())) {
+            continue;
+        }
+        // (a folder is offered only when it is empty: one that holds an offered file is not empty and stays)
+        if is_dir {
+            let _ = std::fs::remove_dir(&path);
+        } else if let Err(e) = std::fs::remove_file(&path) {
+            log::warn!("nearby: cannot delete {}, left by an earlier transfer: {e}", path.display());
+        }
+    }
 }
 
 /// The top-level item `target` belongs to (itself, for a top-level file).
