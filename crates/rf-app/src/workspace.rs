@@ -4439,6 +4439,7 @@ impl Workspace {
         }
         let places = cx.try_global::<SessionScrolls>().map(|s| s.0.clone()).unwrap_or_default();
         for v in self.tabs[start..].iter().flat_map(|t| std::iter::once(&t.left).chain(t.right.as_ref())) {
+            v.update(cx, |v, _| v.from_session = true);
             for place in &places {
                 v.update(cx, |v, _| v.put_at_place(place));
             }
