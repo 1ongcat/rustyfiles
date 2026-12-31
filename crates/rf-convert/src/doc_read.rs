@@ -968,14 +968,15 @@ fn flush(cur: &mut Vec<Span>, out: &mut Vec<Block>) {
     }
 }
 
-/// The spans of blocks that must be one run of text (a heading, a table cell): paragraphs joined with a break.
-fn flatten(blocks: Vec<Block>) -> Vec<Span> {
+/// The spans of blocks that must be one run of text (a heading, a table cell): paragraphs joined with a break. The pictures among
+/// them have no place in a run of text: they go to `pictures`, for the caller to put beside it (issue #8552).
+fn flatten(blocks: Vec<Block>, pictures: &mut Vec<Block>) -> Vec<Span> {
     let mut out: Vec<Span> = Vec::new();
     for b in blocks {
         let spans = match b {
             Block::Para(s) | Block::Heading(_, s) => s,
             Block::Code(c) => vec![Span { text: c, code: true, ..Span::default() }],
-            Block::Quote(inner) => flatten(inner),
+            Block::Quote(inner) => flatten(inner, pictures),
             Block::List { items, .. } => {
                 let mut v = Vec::new();
                 for item in items {
@@ -983,7 +984,7 @@ fn flatten(blocks: Vec<Block>) -> Vec<Span> {
                         v.push(Span::line_break());
                     }
                     v.push(Span::plain("- "));
-                    v.extend(flatten(item));
+                    v.extend(flatten(item, pictures));
                 }
                 v
             }
@@ -1002,7 +1003,11 @@ fn flatten(blocks: Vec<Block>) -> Vec<Span> {
                 }
                 v
             }
-            Block::Rule | Block::Image(_) => Vec::new(),
+            Block::Image(_) => {
+                pictures.push(b);
+                Vec::new()
+            }
+            Block::Rule => Vec::new(),
         };
         if spans.is_empty() {
             continue;
@@ -1107,7 +1112,7 @@ fn html_run(nodes: &[Node], out: &mut Vec<Block>, cur: &mut Vec<Span>, style: &S
                 // (a heading holds words only: its picture, a page's logo, stands above them)
                 let (pictures, words): (Vec<Block>, Vec<Block>) = inner.into_iter().partition(|b| matches!(b, Block::Image(_)));
                 out.extend(pictures);
-                let spans = tidy_spans(flatten(words));
+                let spans = tidy_spans(flatten(words, out));
                 if !spans_blank(&spans) {
                     out.push(Block::Heading(level, spans));
                 }
@@ -1177,9 +1182,9 @@ fn html_run(nodes: &[Node], out: &mut Vec<Block>, cur: &mut Vec<Span>, style: &S
                         }
                     }
                 }
-                if let Some(t) = html_table(e, style, cx) {
-                    out.push(t);
-                }
+                let mut pictures = Vec::new();
+                out.extend(html_table(e, style, &mut pictures, cx));
+                out.extend(pictures);
             }
             // a list item outside a list, or a table part outside a table: as a paragraph
             "li" | "tr" | "td" | "th" | "caption" => {
@@ -1204,7 +1209,7 @@ fn skip_covered(covered: &mut [usize], cells: &mut Vec<Vec<Span>>, room: &mut us
     }
 }
 
-fn html_table(table: &El, style: &Style, cx: &mut HtmlCx) -> Option<Block> {
+fn html_table(table: &El, style: &Style, pictures: &mut Vec<Block>, cx: &mut HtmlCx) -> Option<Block> {
     fn rows_of<'a>(el: &'a El, out: &mut Vec<&'a El>, in_head: &mut bool, head_rows: &mut usize) {
         for k in &el.kids {
             if let Node::El(c) = k {
@@ -1259,7 +1264,7 @@ fn html_table(table: &El, style: &Style, cx: &mut HtmlCx) -> Option<Block> {
             let (wide, down) = (span("colspan").min(room + 1), span("rowspan"));
             room -= wide - 1;
             let col = cells.len();
-            cells.push(tidy_spans(flatten(inner)));
+            cells.push(tidy_spans(flatten(inner, pictures)));
             cells.resize(col + wide, Vec::new());
             covered.resize(covered.len().max(col + wide), 0);
             covered[col..col + wide].fill(down - 1);
@@ -1474,9 +1479,9 @@ fn docx_children(parent: roxmltree::Node<'_, '_>, out: &mut Vec<Block>, lists: &
             "p" => docx_paragraph(n, out, lists, cx),
             "tbl" => {
                 close_lists(lists, 0, out);
-                if let Some(t) = docx_table(n, cx) {
-                    out.push(t);
-                }
+                let mut pictures = Vec::new();
+                out.extend(docx_table(n, &mut pictures, cx));
+                out.extend(pictures);
             }
             "sdt" => {
                 if let Some(c) = n.children().find(|c| is_el(*c, "sdtContent")) {
@@ -1810,7 +1815,7 @@ fn docx_parts<'a, 'i>(parent: roxmltree::Node<'a, 'i>, name: &str, out: &mut Vec
     }
 }
 
-fn docx_table(tbl: roxmltree::Node<'_, '_>, cx: &mut DocxCx) -> Option<Block> {
+fn docx_table(tbl: roxmltree::Node<'_, '_>, pictures: &mut Vec<Block>, cx: &mut DocxCx) -> Option<Block> {
     let mut rows = Vec::new();
     let mut header = false;
     let mut trs = Vec::new();
@@ -1830,7 +1835,7 @@ fn docx_table(tbl: roxmltree::Node<'_, '_>, cx: &mut DocxCx) -> Option<Block> {
             let mut lists = Vec::new();
             docx_children(tc, &mut blocks, &mut lists, cx);
             close_lists(&mut lists, 0, &mut blocks);
-            cells.push(tidy_spans(flatten(blocks)));
+            cells.push(tidy_spans(flatten(blocks, pictures)));
             // (a cell over several columns: the ones after it stay in theirs)
             let span = tc.children().find(|c| is_el(*c, "tcPr")).and_then(|p| p.children().find(|c| is_el(*c, "gridSpan"))).and_then(|c| attr(c, "val"));
             let more = span.and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, MAX_SPAN) - 1;
@@ -2057,6 +2062,7 @@ fn odt_blocks(parent: roxmltree::Node<'_, '_>, out: &mut Vec<Block>, list_style:
                 }
             }
             "table" => {
+                let mut pictures = Vec::new();
                 let mut rows = Vec::new();
                 for tr in n.descendants().filter(|c| is_el(*c, "table-row")) {
                     // (rows of a table inside a cell are read with that cell, not twice: a row belongs to its nearest table)
@@ -2074,7 +2080,7 @@ fn odt_blocks(parent: roxmltree::Node<'_, '_>, out: &mut Vec<Block>, list_style:
                         }
                         let mut inner = Vec::new();
                         odt_blocks(tc, &mut inner, None, cx);
-                        cells.push(tidy_spans(flatten(inner)));
+                        cells.push(tidy_spans(flatten(inner, &mut pictures)));
                     }
                     if !cells.is_empty() {
                         rows.push(cells);
@@ -2084,6 +2090,7 @@ fn odt_blocks(parent: roxmltree::Node<'_, '_>, out: &mut Vec<Block>, list_style:
                 if !rows.is_empty() {
                     out.push(Block::Table { rows, header });
                 }
+                out.extend(pictures);
             }
             // (a picture or a text box anchored to the page stands here, in no paragraph)
             "frame" if n.children().any(|c| is_el(c, "image")) => {
@@ -2294,6 +2301,41 @@ mod tests {
         let d = html("<p><a href=page.html\">Home</a></p><p>second</p><p>third</p>", None);
         let text: Vec<String> = d.blocks.iter().map(|b| match b { Block::Para(s) => spans_text(s), other => format!("{other:?}") }).collect();
         assert_eq!(text, ["Home", "second", "third"]);
+    }
+
+    /// Issue #8552: a cell holds words only, so the pictures of a table stand below it, in their order.
+    #[test]
+    fn pictures_in_the_cells_of_a_table_are_kept() {
+        use std::io::Write as _;
+        let png = |width: u32| {
+            let mut png = Cursor::new(Vec::new());
+            image::RgbaImage::new(width, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
+            png.into_inner()
+        };
+        let zipped = |parts: &[(&str, &[u8])]| {
+            let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            for (name, data) in parts {
+                z.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+                z.write_all(data).unwrap();
+            }
+            z.finish().unwrap().into_inner()
+        };
+        let img = |width: u32| format!("<img src=\"data:image/png;base64,{}\">", base64_encode(&png(width)));
+        // (one alone, one in a list, one in a table inside the cell)
+        let page = html(&format!("<table><tr><td>{}</td><td>front</td></tr><tr><td><ul><li>{} side</ul></td><td><table><tr><td>{}</td></tr></table></td></tr></table><p>end", img(3), img(4), img(5)), None);
+        let word_cell = |x: &str| format!("<w:tc><w:p>{x}</w:p></w:tc>");
+        let drawing = |id: &str| format!("<w:r><w:drawing><a:blip r:embed=\"{id}\"/></w:drawing></w:r>");
+        let word = format!("<w:document xmlns:w=\"w\" xmlns:a=\"a\" xmlns:r=\"r\"><w:body><w:tbl><w:tr>{}{}</w:tr><w:tr>{}{}</w:tr></w:tbl><w:p><w:r><w:t>end</w:t></w:r></w:p></w:body></w:document>", word_cell(&drawing("i3")), word_cell("<w:r><w:t>front</w:t></w:r>"), word_cell(&drawing("i4")), word_cell(&drawing("i5")));
+        let rels = "<Relationships><Relationship Id=\"i3\" Target=\"3.png\"/><Relationship Id=\"i4\" Target=\"4.png\"/><Relationship Id=\"i5\" Target=\"5.png\"/></Relationships>";
+        let docx = docx(&zipped(&[("word/document.xml", word.as_bytes()), ("word/_rels/document.xml.rels", rels.as_bytes()), ("word/3.png", &png(3)), ("word/4.png", &png(4)), ("word/5.png", &png(5))])).unwrap();
+        let odt_cell = |x: &str| format!("<b:table-cell><t:p>{x}</t:p></b:table-cell>");
+        let frame = |n: u32| format!("<d:frame><d:image x:href=\"{n}.png\"/></d:frame>");
+        let text = format!("<o:c xmlns:o=\"o\" xmlns:t=\"t\" xmlns:b=\"b\" xmlns:d=\"d\" xmlns:x=\"x\"><o:text><b:table><b:table-row>{}{}</b:table-row><b:table-row>{}{}</b:table-row></b:table><t:p>end</t:p></o:text></o:c>", odt_cell(&frame(3)), odt_cell("front"), odt_cell(&frame(4)), odt_cell(&frame(5)));
+        let odt = odt(&zipped(&[("content.xml", text.as_bytes()), ("3.png", &png(3)), ("4.png", &png(4)), ("5.png", &png(5))])).unwrap();
+        for d in [page, docx, odt] {
+            let [Block::Table { rows, .. }, Block::Image(a), Block::Image(b), Block::Image(c), Block::Para(end)] = &d.blocks[..] else { panic!("{:?}", d.blocks) };
+            assert_eq!((a.width, b.width, c.width, spans_text(&rows[0][1]).as_str(), spans_text(end).as_str()), (3, 4, 5, "front", "end"));
+        }
     }
 
     #[test]
