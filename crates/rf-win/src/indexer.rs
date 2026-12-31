@@ -543,7 +543,17 @@ fn run(slot: Arc<Slot>, cancel: Arc<AtomicBool>) {
 /// Swaps a finished walk in, or marks the root failed when there is nothing to search and
 /// nothing was saved before. Journaled and bounded walks both end here (the fitted walk's
 /// timing is logged by the caller, in the walk thread's own terms).
+///
+/// A drive that went away during the walk leaves only a part of its files in it, or none: that is not swapped in, and above all
+/// not saved over the index on disk, which is right again once the drive is back.
 fn finish_walk(slot: &Slot, fresh: Index) {
+    if !slot.root.exists() {
+        log::info!("indexer: {} went away during the walk, which is not used", slot.root.display());
+        if slot.index.read().is_none() {
+            slot.state.store(State::Failed as u8, Ordering::Relaxed);
+        }
+        return;
+    }
     if fresh.is_empty() && slot.index.read().is_none() {
         slot.state.store(State::Failed as u8, Ordering::Relaxed);
     } else {
@@ -966,6 +976,10 @@ fn follow_journal_with(slot: &Slot, cancel: &AtomicBool, sleep_after: Duration) 
                 unreadable = 0;
                 slot.changed_since_save.store(true, Ordering::Relaxed);
             }
+            // The drive is away (an external disk unplugged or ejected): the index and its place in the journal stay as they are,
+            // and the journal tells what changed once the drive is back. It was walked after ten seconds of this: the walk of a
+            // drive that is not there finds nothing, and that empty index replaced the good one, in memory and then on disk.
+            Err(_) if !slot.root.exists() => unreadable = 0,
             Err(crate::usn::Gap::Unreadable) if unreadable < 10 => unreadable += 1,
             Err(e) => {
                 log::info!("indexer: {}: lost the change journal ({e:?}), walking again", slot.root.display());
@@ -978,6 +992,10 @@ fn follow_journal_with(slot: &Slot, cancel: &AtomicBool, sleep_after: Duration) 
                 slot.progress.store(0, Ordering::Relaxed);
                 if cancel.load(Ordering::Relaxed) {
                     return;
+                }
+                // (gone while the walk waited or ran: what it found is not the drive)
+                if !slot.root.exists() {
+                    continue;
                 }
                 *slot.index.write() = Some(fresh);
                 slot.state.store(State::Ready as u8, Ordering::Relaxed);
@@ -1134,6 +1152,29 @@ mod tests {
         cancel.store(true, Ordering::Relaxed);
         wake();
         follower.join().unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A drive unplugged during a walk or a refresh: the index made before stays, in memory and on disk.
+    #[test]
+    fn a_drive_that_went_away_keeps_its_index() {
+        let base = std::env::temp_dir().join(format!("rf-indexer-away-{}", std::process::id()));
+        let (root, dir) = (base.join("root"), base.join("saved"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(root.join("walnut.txt"), b"x").unwrap();
+        let slot = plain_slot(&root, &dir);
+        let cancel = AtomicBool::new(false);
+        finish_walk(&slot, Index::build(&root, &cancel));
+        let finds = |ix: &Index| ix.search("walnut", None, false, 10).is_some_and(|h| h.len() == 1);
+        assert!(finds(&Index::load(&slot.file).unwrap()), "a walk of a drive that is there is saved");
+        // the folder stands in for the drive
+        std::fs::remove_dir_all(&root).unwrap();
+        crate::nameindex::refresh_locked(&slot.index, std::slice::from_ref(&root), &cancel);
+        assert!(finds(slot.index.read().as_ref().unwrap()), "a refresh of a drive that is away takes nothing out");
+        finish_walk(&slot, Index::build(&root, &cancel));
+        assert!(finds(slot.index.read().as_ref().unwrap()), "an empty walk does not replace the index");
+        assert!(finds(&Index::load(&slot.file).unwrap()), "nor the saved one");
         let _ = std::fs::remove_dir_all(&base);
     }
 
