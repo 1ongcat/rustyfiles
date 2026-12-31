@@ -320,6 +320,8 @@ pub struct Hosted {
     pub note: Option<String>,
     pub wallpaper: Option<Wallpaper>,
     pub virtual_names: Vec<(VirtualKind, String)>,
+    /// Shared thumbnail/icon cache across all cover monitors so each extra monitor does not spawn its own `ThumbPool`.
+    pub images: Entity<crate::image_cache::ImageCache>,
 }
 
 pub struct DesktopView {
@@ -452,8 +454,8 @@ impl DesktopView {
     }
 
     /// What both kinds of view start with: the picture cache, the link to the Status Center, and the channel the worker threads report on.
-    fn start(cx: &mut Context<Self>) -> (Entity<ImageCache>, mpsc::UnboundedSender<Msg>) {
-        let images = cx.new(ImageCache::new_foreground);
+    fn start(shared_images: Option<Entity<ImageCache>>, cx: &mut Context<Self>) -> (Entity<ImageCache>, mpsc::UnboundedSender<Msg>) {
+        let images = shared_images.unwrap_or_else(|| cx.new(ImageCache::new_foreground));
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
         // the file operations the desktop starts report to the Status Center, whose button and flyout belong to main windows: this
         // view shows the running one and the failures in its own strip
@@ -473,7 +475,7 @@ impl DesktopView {
     }
 
     pub fn new(args: PreviewArgs, _window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (images, tx) = Self::start(cx);
+        let (images, tx) = Self::start(None, cx);
 
         // everything that can block (listing the folders, asking the shell where the Desktop is, reading the wallpaper, asking for the
         // localised names) happens on this thread; the shell's own questions go through `sta::call`
@@ -511,7 +513,7 @@ impl DesktopView {
     /// The view of one monitor's desktop in cover mode. Nothing is loaded here: the host read the folders, the layout file and the
     /// wallpaper once for all the monitors and hands them over; `window` is told by [`DesktopView::set_window`] once it exists.
     pub fn hosted(h: Hosted, cx: &mut Context<Self>) -> Self {
-        let (images, tx) = Self::start(cx);
+        let (images, tx) = Self::start(Some(h.images), cx);
         let mut v = Self::blank(images, tx, h.store, h.peers.clone(), Some(0), "wallcache", cx);
         v.load_note = h.note;
         v.backend = Some(h.backend);
