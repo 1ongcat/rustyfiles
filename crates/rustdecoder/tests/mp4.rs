@@ -180,6 +180,22 @@ fn quicktime_uncompressed_sound_is_read_whole() {
     }
 }
 
+/// The field for the rate in an MP4 ends at 65535 Hz.
+#[test]
+fn mp4_sound_of_96_khz_plays_as_in_ffmpeg() {
+    if !common::have_ffmpeg() {
+        eprintln!("skipped: ffmpeg not found");
+        return;
+    }
+    let clip = common::temp_dir().join("s_96khz.mp4");
+    let made = std::process::Command::new("ffmpeg").args(["-y", "-v", "error", "-f", "lavfi", "-i", "sine=f=440:r=96000:d=1", "-c:a", "pcm_s16le"]).arg(&clip).status().unwrap();
+    assert!(made.success());
+    let mut dec = rustdecoder::audio::AudioDecoder::open(&clip).unwrap().expect("a sound track");
+    assert_eq!((dec.info().sample_rate, dec.info().channels), (96000, 1));
+    assert!((dec.info().duration - 1.0).abs() < 0.001, "{} s", dec.info().duration);
+    assert!(dec.decode_all().unwrap().1 == common::av::ffmpeg_audio(&clip), "samples");
+}
+
 #[test]
 fn not_an_mp4() {
     let mut c = std::io::Cursor::new(b"this is plain text, not a movie".to_vec());

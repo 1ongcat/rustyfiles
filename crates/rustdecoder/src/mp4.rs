@@ -839,6 +839,11 @@ fn parse_trak(b: &[u8], movie_timescale: u32, fragmented: bool) -> Result<(Track
     if let Some(stsd) = child(&stbl, b"stsd") {
         parse_stsd(stsd, &mut t)?;
     }
+    // (the sample entry has 16 bits for the rate, and 0 stands there for one that does not fit, such as 96 kHz: the track's own clock
+    // says it, #8675)
+    if kind == Kind::Audio && t.sample_rate == 0 {
+        t.sample_rate = timescale;
+    }
     let table = match t.codec {
         Codec::Pcm { bits, .. } if kind == Kind::Audio => pcm_chunks(&stbl, t.channels as u64 * bits.div_ceil(8) as u64),
         _ => samples(&stbl),
