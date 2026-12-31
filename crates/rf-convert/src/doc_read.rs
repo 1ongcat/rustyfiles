@@ -1935,8 +1935,10 @@ pub fn epub(bytes: &[u8]) -> anyhow::Result<Document> {
 
 struct OdtCx {
     zip: Zip,
-    /// text style name → (bold, italic, code)
-    text_styles: HashMap<String, (bool, bool, bool, bool, Level)>,
+    /// text style name → (bold, italic, code, crossed out, level); `None` for what the style does not say
+    text_styles: HashMap<String, (Option<bool>, Option<bool>, bool, Option<bool>, Level)>,
+    /// The paragraph styles that stand for what was set by hand on a whole paragraph
+    own_styles: std::collections::HashSet<String>,
     /// paragraph style names that are code
     code_styles: Vec<String>,
     /// (list style name, level from 1) → ordered
@@ -1949,7 +1951,7 @@ struct OdtCx {
 
 pub fn odt(bytes: &[u8]) -> anyhow::Result<Document> {
     let zip = open_zip(bytes)?;
-    let mut cx = OdtCx { zip, text_styles: HashMap::new(), code_styles: Vec::new(), list_styles: HashMap::new(), list_starts: HashMap::new(), list_next: HashMap::new(), lost: Lost::default() };
+    let mut cx = OdtCx { zip, text_styles: HashMap::new(), own_styles: Default::default(), code_styles: Vec::new(), list_styles: HashMap::new(), list_starts: HashMap::new(), list_next: HashMap::new(), lost: Lost::default() };
     let content = zip_text(&mut cx.zip, "content.xml").context("this is not an OpenDocument text (content.xml is missing)")?;
     if zip_text(&mut cx.zip, "META-INF/manifest.xml").is_some_and(|m| m.contains("manifest:encryption-data")) {
         bail!("the document is protected with a password");
@@ -1960,14 +1962,14 @@ pub fn odt(bytes: &[u8]) -> anyhow::Result<Document> {
     if let Some(s) = zip_text(&mut cx.zip, "styles.xml") {
         style_docs.push(s);
     }
-    for text in &style_docs {
+    for (part, text) in style_docs.iter().enumerate() {
         let Ok(d) = xml(text) else { continue };
         for st in d.descendants().filter(|n| is_el(*n, "style")) {
             let name = attr(st, "name").unwrap_or("").to_string();
             let props = st.children().find(|c| is_el(*c, "text-properties"));
-            let bold = props.and_then(|p| attr(p, "font-weight")).is_some_and(|v| v == "bold" || v.parse::<u32>().is_ok_and(|w| w >= 600));
-            let italic = props.and_then(|p| attr(p, "font-style")).is_some_and(|v| v == "italic" || v == "oblique");
-            let strike = props.and_then(|p| attr(p, "text-line-through-style")).is_some_and(|v| v != "none");
+            let bold = props.and_then(|p| attr(p, "font-weight")).map(|v| v == "bold" || v.parse::<u32>().is_ok_and(|w| w >= 600));
+            let italic = props.and_then(|p| attr(p, "font-style")).map(|v| v == "italic" || v == "oblique");
+            let strike = props.and_then(|p| attr(p, "text-line-through-style")).map(|v| v != "none");
             // (`super 58%`, `sub 58%`, or how far as a percentage: `33% 58%`, `-33% 58%`, and `0% 100%` for on the line)
             let level = match props.and_then(|p| attr(p, "text-position")).and_then(|v| v.split_whitespace().next()) {
                 Some("super") => Level::Above,
@@ -1984,6 +1986,10 @@ pub fn odt(bytes: &[u8]) -> anyhow::Result<Document> {
             let lname = name.to_ascii_lowercase();
             if attr(st, "family") == Some("paragraph") && (code || lname.contains("preformatted") || lname.contains("source")) {
                 cx.code_styles.push(name.clone());
+            }
+            // (those of content.xml are made by hand, the named ones are in styles.xml)
+            if part == 0 && attr(st, "family") == Some("paragraph") {
+                cx.own_styles.insert(name.clone());
             }
             cx.text_styles.insert(name, (bold, italic, code, strike, level));
         }
@@ -2035,7 +2041,9 @@ fn odt_blocks(parent: roxmltree::Node<'_, '_>, out: &mut Vec<Block>, list_style:
             "p" => {
                 let mut spans = Vec::new();
                 let mut images = Vec::new();
-                odt_inline(n, &Style::default(), &mut spans, &mut images, cx);
+                // (LibreOffice writes a paragraph that is bold from end to end as a bold paragraph, with no span in it: issue #8592)
+                let own = attr(n, "style-name").filter(|s| cx.own_styles.contains(*s));
+                odt_inline(n, &odt_style(&Style::default(), own, cx), &mut spans, &mut images, cx);
                 let code_line = spans_code(&spans);
                 let spans = tidy_spans(spans);
                 let code = attr(n, "style-name").is_some_and(|s| cx.code_styles.iter().any(|c| c == s));
@@ -2121,6 +2129,22 @@ fn odt_blocks(parent: roxmltree::Node<'_, '_>, out: &mut Vec<Block>, list_style:
     }
 }
 
+/// `style` with what the text style `name` changes in it.
+fn odt_style(style: &Style, name: Option<&str>, cx: &OdtCx) -> Style {
+    let mut s = style.clone();
+    if let Some(&(b, i, c, x, level)) = name.and_then(|name| cx.text_styles.get(name)) {
+        // (a word in a bold paragraph can be one that is not bold)
+        s.bold = b.unwrap_or(s.bold);
+        s.italic = i.unwrap_or(s.italic);
+        s.code |= c;
+        s.strike = x.unwrap_or(s.strike);
+        if level != Level::Line {
+            s.level = level;
+        }
+    }
+    s
+}
+
 fn odt_inline(parent: roxmltree::Node<'_, '_>, style: &Style, spans: &mut Vec<Span>, images: &mut Vec<Image>, cx: &mut OdtCx) {
     for n in parent.children() {
         if n.is_text() {
@@ -2134,16 +2158,7 @@ fn odt_inline(parent: roxmltree::Node<'_, '_>, style: &Style, spans: &mut Vec<Sp
         }
         match n.tag_name().name() {
             "span" => {
-                let mut s = style.clone();
-                if let Some(&(b, i, c, x, level)) = attr(n, "style-name").and_then(|name| cx.text_styles.get(name)) {
-                    s.bold |= b;
-                    s.italic |= i;
-                    s.code |= c;
-                    s.strike |= x;
-                    if level != Level::Line {
-                        s.level = level;
-                    }
-                }
+                let s = odt_style(style, attr(n, "style-name"), cx);
                 odt_inline(n, &s, spans, images, cx);
             }
             "a" => {
@@ -2252,6 +2267,30 @@ mod tests {
         let text = crate::doc_write::txt(&d, &mut Vec::new());
         assert_eq!(text, "so E=mc² holds\n\nE=mc²\nE=mc²\n\nover\nE=mc²\nunder\n\na\nE=mc²\nb\n\nE=mc²\n");
         assert!(matches!(&d.blocks[0], Block::Para(s) if s[1].text == "2" && s[1].level == Level::Above), "{:?}", d.blocks);
+    }
+
+    /// The styles and paragraphs are as LibreOffice writes them.
+    #[test]
+    fn a_paragraph_of_an_odt_file_that_is_bold_from_end_to_end_stays_bold() {
+        use std::io::Write as _;
+        let ns = "xmlns:o=\"o\" xmlns:s=\"s\" xmlns:t=\"t\" xmlns:f=\"f\"";
+        let style = |family: &str, name: &str, props: &str| format!("<s:style s:name=\"{name}\" s:family=\"{family}\"><s:text-properties {props}/></s:style>");
+        let own = [
+            style("paragraph", "P1", "f:font-weight=\"bold\""),
+            style("paragraph", "P2", "f:font-style=\"italic\""),
+            style("paragraph", "P3", "s:text-line-through-style=\"solid\""),
+            style("text", "T1", "f:font-weight=\"normal\""),
+        ]
+        .concat();
+        let text = "<t:p t:style-name=\"P1\">all <t:span t:style-name=\"T1\">but this</t:span></t:p><t:p t:style-name=\"P2\">slanted</t:p><t:p t:style-name=\"P3\">struck</t:p><t:p t:style-name=\"Named\">plain</t:p>";
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let o = zip::write::SimpleFileOptions::default();
+        z.start_file("content.xml", o).unwrap();
+        write!(z, "<o:c {ns}><o:automatic-styles>{own}</o:automatic-styles><o:body><o:text>{text}</o:text></o:body></o:c>").unwrap();
+        z.start_file("styles.xml", o).unwrap();
+        write!(z, "<o:s {ns}><o:styles>{}</o:styles></o:s>", style("paragraph", "Named", "f:font-weight=\"bold\"")).unwrap();
+        let d = odt(&z.finish().unwrap().into_inner()).unwrap();
+        assert_eq!(crate::doc_write::markdown(&d, &mut Vec::new()), "**all** but this\n\n*slanted*\n\n~~struck~~\n\nplain\n");
     }
 
     /// A picture's title and description describe it: they are not words of the paragraph. A title field is.
