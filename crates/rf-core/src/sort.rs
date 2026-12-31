@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::OnceLock;
@@ -359,7 +360,9 @@ impl NameKeys {
         (start as u32, (self.weights.len() - start) as u32)
     }
 
-    fn push_part(&mut self, mut name: &str) {
+    fn push_part(&mut self, name: &str) {
+        let name = sharp_s_as_two(name);
+        let mut name = &*name;
         while let Some(c) = name.chars().next() {
             if c.is_ascii_digit() {
                 let end = digit_end(name.as_bytes(), 1);
@@ -602,12 +605,20 @@ fn is_extension(ext: &str) -> bool {
     (ext.starts_with(char::is_alphabetic) && ext.chars().all(char::is_alphanumeric)) || FROM_A_DIGIT.iter().any(|e| ext.eq_ignore_ascii_case(e))
 }
 
+/// `part` with the German sharp s as the two letters it is sorted as: alone it stood after z, so "Fußball" came after "Futter"
+/// (issue #8549).
+fn sharp_s_as_two(part: &str) -> Cow<'_, str> {
+    const SHARP_S: [char; 2] = ['ß', 'ẞ'];
+    if part.is_ascii() || !part.contains(SHARP_S) { Cow::Borrowed(part) } else { Cow::Owned(part.replace(SHARP_S, "ss")) }
+}
+
 /// One part of a name in [`natural_cmp`] order. Parts that weigh the same compare equal
 /// here. The whole name breaks that tie once both parts have had their say.
 fn natural_cmp_part(collate: Option<fn(char, char) -> Ordering>, a: &str, b: &str) -> Ordering {
     if a.is_ascii() && b.is_ascii() {
         return natural_ascii(a.as_bytes(), b.as_bytes());
     }
+    let (a, b) = (&*sharp_s_as_two(a), &*sharp_s_as_two(b));
     let mut ai = a.char_indices().peekable();
     let mut bi = b.char_indices().peekable();
     loop {
@@ -1000,6 +1011,20 @@ mod tests {
     }
 
     #[test]
+    fn a_german_sharp_s_sorts_as_two_s_not_after_z() {
+        // the order of the Unicode collation (#8549)
+        let mut v = vec!["Futter", "Fuzzy", "Fußball", "Fussel", "Fuchs", "Straße", "Strauch", "Strand", "Zug", "Masten", "Maße", "Masse"];
+        v.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(v, vec!["Fuchs", "Fußball", "Fussel", "Futter", "Fuzzy", "Masse", "Maße", "Masten", "Strand", "Straße", "Strauch", "Zug"]);
+        assert_eq!(natural_cmp("STRAẞE 2", "Straße 10"), Ordering::Less, "the capital one too");
+        // a sorted folder has the same order
+        let entries: Vec<Entry> = ["Futter.jpg", "Fußball.jpg", "Fussel.jpg"].iter().map(|n| e(n, EntryKind::File, 0, 0)).collect();
+        let mut idx: Vec<u32> = (0..3).collect();
+        SortSpec::default().sort_indices(&entries, &mut idx);
+        assert_eq!(idx, vec![1, 2, 0]);
+    }
+
+    #[test]
     fn natural_order() {
         let mut v = vec!["file10", "File2", "file1", "a", "B", "file02"];
         v.sort_by(|a, b| natural_cmp(a, b));
@@ -1071,7 +1096,7 @@ mod tests {
             "a", "A", "b", "z", "Z", "file", "File", "_", "-", " ", ".", "~", "(", "0", "00", "007", "1", "9", "10", "42",
             "ç", "Ç", "ı", "I", "i", "İ", "é", "ö", "白", "苹",
         ];
-        const MORE: [&str; 10] = ["大", "あ", "ア", "電", "Ö", "e", "É", "Ñ", "ñ", "à"];
+        const MORE: [&str; 13] = ["大", "あ", "ア", "電", "Ö", "e", "É", "Ñ", "ñ", "à", "ß", "ẞ", "s"];
         let mut s = seed;
         let mut next = move |n: usize| {
             s ^= s << 13;
