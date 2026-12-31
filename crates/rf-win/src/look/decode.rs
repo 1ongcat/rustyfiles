@@ -258,7 +258,8 @@ fn frames_of<'a>(frames: image::Frames<'a>, max_side: u32) -> anyhow::Result<Vec
     for f in frames {
         let f = f?;
         let (n, d) = f.delay().numer_denom_ms();
-        let ms = if d == 0 { 100 } else { (n / d).max(20) };
+        // (as the file says it: a viewer and the converter each have their own rule for a time too short to be meant)
+        let ms = if d == 0 { 100 } else { n / d };
         let frame = to_bgra(shrink(f.into_buffer(), max_side));
         kept = kept.saturating_add(frame.data.len());
         out.push((frame, ms));
