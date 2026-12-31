@@ -10718,7 +10718,10 @@ impl Workspace {
                 // the devices nearby in one click, as the right-click menu's "Ferry ile gönder" (off unless asked for)
                 "ferry" => extra("ferry").then(|| drop("cb-ferry", L::Send, None, "Ferry ile gönder", ferry_sel, look("ferry"), cx, |_, _| crate::ctx_menu::BarMenu::Ferry).into_any_element()),
                 "delete" => on("delete").then(|| {
-                    cmd("cb-delete", L::Trash, "Sil  (Del)", movable_sel, look("delete"), cx, |this, w, cx| this.with_tab(cx, |v, cx| v.delete_selected(false, w, cx))).into_any_element()
+                    cmd("cb-delete", L::Trash, "Sil  (Del)", movable_sel, look("delete"), cx, |this, w, cx| {
+                        // (Shift held at the click deletes for good, as in the menu)
+                        this.with_tab(cx, |v, cx| v.delete_selected(w.modifiers().shift, w, cx))
+                    }).into_any_element()
                 }),
                 "props" => on("props").then(|| {
                     cmd("cb-props", L::Wrench, "Özellikler  (Alt+Enter)", in_folder, look("props"), cx, |this, _, cx| {
