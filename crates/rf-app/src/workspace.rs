@@ -19930,6 +19930,34 @@ mod dialog_layer_tests {
                 n + 1, line.trim());
         }
     }
+
+    /// The veil of a dialog that stops only the left button leaves the wheel, the right and the middle click and Back to the folder behind it
+    /// (issue 6794, and before it 3048 and 5157: one dialog at a time).
+    #[test]
+    fn every_dialogs_veil_occludes() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        sources(&src, &mut files);
+        // (these draw windows of their own; the workspace also has the big preview, which is no dialog)
+        files.retain(|f| !["dock", "look", "shell", "snip", "workspace.rs"].iter().any(|w| f.starts_with(src.join(w))));
+        let (mut found, mut open) = (0, Vec::new());
+        for path in files {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let lines: Vec<&str> = text.lines().map(str::trim).collect();
+            for (n, _) in lines.iter().enumerate().filter(|(_, l)| lays_a_veil(l)) {
+                // the veil's own calls: from its `div()` to its first child
+                let from = lines[..n].iter().rposition(|l| *l == "div()").unwrap_or_else(|| panic!("{}:{}: no `div()` above this veil", path.display(), n + 1));
+                let to = lines[n..].iter().position(|l| l.starts_with(".child(") || *l == ".into_any_element()").map_or(lines.len(), |i| n + i);
+                found += 1;
+                if !lines[from..to].contains(&".occlude()") {
+                    open.push(format!("{}:{}", path.display(), n + 1));
+                }
+            }
+        }
+        assert!(open.is_empty(), "the mouse reaches what lies behind these dialogs, their veil needs `.occlude()`: {open:#?}");
+        // (ten of them today)
+        assert!(found >= 5, "the dialogs' veil is written differently now, and this test no longer finds them ({found})");
+    }
 }
 
 #[cfg(test)]
