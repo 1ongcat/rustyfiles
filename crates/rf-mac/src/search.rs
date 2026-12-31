@@ -11,6 +11,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::diskusage::{
     AttrList, CMN_ERROR, CMN_FLAGS, CMN_NAME, CMN_OBJTYPE, CMN_RETURNED_ATTRS, DIR_MOUNTSTATUS,
@@ -32,6 +33,12 @@ const SEARCH_THREADS: usize = 8;
 /// Maximum file size (2 MiB) eligible for the ARM64 NEON fallback content scan when
 /// Spotlight has not indexed a directory (e.g. unindexed volumes, `/tmp`, freshly written files).
 const MAX_CONTENT_SCAN_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Hard upper bound for async CoreServices `MDQuery` gathering before harvesting partial hits.
+const MDQUERY_MAX_WAIT: Duration = Duration::from_millis(1200);
+
+/// Grace period given to Spotlight `MDQuery` after the parallel filesystem walk finishes.
+const MDQUERY_GRACE_AFTER_WALK: Duration = Duration::from_millis(80);
 
 /// Plain-text / code / config extensions eligible for the NEON fallback content scan.
 const TEXT_SCAN_EXTS: &[&str] = &[
@@ -136,14 +143,16 @@ impl SearchJob {
                     }
                     let root_path = Path::new(&root);
                     let dev = std::fs::metadata(root_path).map(|m| m.dev()).unwrap_or(0);
-                    // Run in-process CoreServices MDQuery in parallel with the filesystem
+                    // Run in-process async CoreServices MDQuery in parallel with the filesystem
                     // search so Spotlight-indexed documents (PDF, DOCX, text) stream in
-                    // without delaying or blocking the directory walk (issue #3020).
+                    // without blocking the directory walk or hanging on slow `mds` IPC (#3020).
+                    let walk_done = Arc::new(AtomicBool::new(false));
                     std::thread::scope(|scope| {
                         if let Some(terms) = content_terms.as_deref() {
                             let sink_md = sink.clone();
                             let q_md = q.clone();
                             let cancelled_md = cancelled.clone();
+                            let walk_done_md = walk_done.clone();
                             let _ = std::thread::Builder::new()
                                 .name("rf-spotlight".into())
                                 .spawn_scoped(scope, move || {
@@ -156,11 +165,13 @@ impl SearchJob {
                                         include_hidden,
                                         &sink_md,
                                         &cancelled_md,
+                                        &walk_done_md,
                                     );
                                 });
                         }
                         if try_searchfs(root_path, &q, include_hidden, &sink, &cancelled) {
                             folders.fetch_add(1, Ordering::Relaxed);
+                            walk_done.store(true, Ordering::Release);
                             return;
                         }
                         let w = Walk {
@@ -176,6 +187,7 @@ impl SearchJob {
                             Some(p) => p.install(|| w.walk(root_path)),
                             None => w.walk(root_path),
                         }
+                        walk_done.store(true, Ordering::Release);
                     });
                 }
                 done.store(true, Ordering::Release);
@@ -288,8 +300,9 @@ fn build_spotlight_content_predicate(terms: &[String]) -> String {
         .join(" && ")
 }
 
-/// Queries the macOS Spotlight index directly in-process via CoreServices `MDQuery`
-/// (zero subprocess overhead) and pushes filtered, deduplicated matches into `sink`.
+/// Queries the macOS Spotlight index directly in-process via async CoreServices `MDQuery`
+/// (zero subprocess overhead, bounded wait) and pushes filtered, deduplicated matches into `sink`.
+#[allow(clippy::too_many_arguments)]
 fn run_spotlight_content_search(
     root: &Path,
     dev: u64,
@@ -298,13 +311,14 @@ fn run_spotlight_content_search(
     include_hidden: bool,
     sink: &HitSink,
     cancelled: &AtomicBool,
+    walk_done: &AtomicBool,
 ) {
     if terms.is_empty() || cancelled.load(Ordering::Relaxed) {
         return;
     }
     let predicate = build_spotlight_content_predicate(terms);
     let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let paths = spotlight_mdquery_paths(&predicate, &canon_root, MAX_HITS, cancelled);
+    let paths = spotlight_mdquery_paths(&predicate, &canon_root, MAX_HITS, cancelled, walk_done);
     if paths.is_empty() || cancelled.load(Ordering::Relaxed) {
         return;
     }
@@ -337,12 +351,14 @@ fn run_spotlight_content_search(
     sink.push_batch(matched);
 }
 
-/// Direct CoreFoundation + CoreServices `MDQuery` FFI returning matching `kMDItemPath` entries.
+/// Direct CoreFoundation + CoreServices async `MDQuery` FFI returning matching `kMDItemPath`
+/// entries, bounded by `MDQUERY_MAX_WAIT` and `MDQUERY_GRACE_AFTER_WALK` after `walk_done`.
 fn spotlight_mdquery_paths(
     predicate: &str,
     scope_dir: &Path,
     max_results: usize,
     cancelled: &AtomicBool,
+    walk_done: &AtomicBool,
 ) -> Vec<PathBuf> {
     type CFTypeRef = *const c_void;
     type CFStringRef = *const c_void;
@@ -353,13 +369,16 @@ fn spotlight_mdquery_paths(
     type CFOptionFlags = usize;
 
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-    const K_MD_QUERY_SYNCHRONOUS: CFOptionFlags = 1;
+    // Asynchronous one-shot query (neither kMDQuerySynchronous nor kMDQueryWantsUpdates).
+    const K_MD_QUERY_ASYNC_ONESHOT: CFOptionFlags = 0;
 
     // SAFETY: CoreFoundation and CoreServices are macOS system frameworks with stable C ABIs.
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         static kCFTypeArrayCallBacks: c_void;
+        static kCFRunLoopDefaultMode: CFStringRef;
         fn CFRelease(cf: CFTypeRef);
+        fn CFRunLoopRunInMode(mode: CFStringRef, seconds: f64, return_after_source_handled: u8) -> i32;
         fn CFStringCreateWithBytes(
             alloc: CFTypeRef,
             bytes: *const u8,
@@ -396,6 +415,8 @@ fn spotlight_mdquery_paths(
         fn MDQuerySetSearchScope(query: MDQueryRef, scope_directories: CFArrayRef, scope_options: u32);
         fn MDQuerySetMaxCount(query: MDQueryRef, size: CFIndex);
         fn MDQueryExecute(query: MDQueryRef, option_flags: CFOptionFlags) -> u8;
+        fn MDQueryIsGatheringComplete(query: MDQueryRef) -> u8;
+        fn MDQueryDisableUpdates(query: MDQueryRef);
         fn MDQueryStop(query: MDQueryRef);
         fn MDQueryGetResultCount(query: MDQueryRef) -> CFIndex;
         fn MDQueryGetResultAtIndex(query: MDQueryRef, idx: CFIndex) -> MDItemRef;
@@ -492,12 +513,43 @@ fn spotlight_mdquery_paths(
     if cancelled.load(Ordering::Relaxed) {
         return Vec::new();
     }
-    // SAFETY: `query_ref` is a valid `MDQueryRef`.
-    if unsafe { MDQueryExecute(query_ref, K_MD_QUERY_SYNCHRONOUS) } == 0 {
+    // SAFETY: `query_ref` is a valid `MDQueryRef`; async mode pumps replies on this thread's runloop.
+    if unsafe { MDQueryExecute(query_ref, K_MD_QUERY_ASYNC_ONESHOT) } == 0 {
         return Vec::new();
     }
 
-    // SAFETY: `query_ref` finished executing synchronously.
+    let hard_deadline = Instant::now() + MDQUERY_MAX_WAIT;
+    let mut grace_deadline: Option<Instant> = None;
+    loop {
+        // SAFETY: `query_ref` is an active `MDQueryRef`.
+        if unsafe { MDQueryIsGatheringComplete(query_ref) } != 0 {
+            break;
+        }
+        if cancelled.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let now = Instant::now();
+        if now >= hard_deadline {
+            break;
+        }
+        if walk_done.load(Ordering::Acquire) {
+            let gd = *grace_deadline.get_or_insert_with(|| now + MDQUERY_GRACE_AFTER_WALK);
+            if now >= gd {
+                break;
+            }
+        }
+        // SAFETY: `kCFRunLoopDefaultMode` is a valid CoreFoundation runloop mode constant.
+        unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.015, 1) };
+    }
+
+    // Freeze result list before iterating so partial or completed results can be read safely.
+    // SAFETY: `query_ref` is a valid `MDQueryRef`.
+    unsafe {
+        MDQueryDisableUpdates(query_ref);
+        MDQueryStop(query_ref);
+    }
+
+    // SAFETY: `query_ref` is stopped and updates are disabled.
     let count = unsafe { MDQueryGetResultCount(query_ref) }.max(0) as usize;
     let cap = if max_results > 0 { count.min(max_results) } else { count };
     let Some(attr_path) = make_cf_string("kMDItemPath") else { return Vec::new() };
