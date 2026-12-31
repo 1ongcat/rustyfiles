@@ -1419,7 +1419,11 @@ pub fn docx(bytes: &[u8]) -> anyhow::Result<Document> {
                 let aid = attr(a, "abstractNumId").unwrap_or("").to_string();
                 for l in a.children().filter(|c| is_el(*c, "lvl")) {
                     let ilvl = attr(l, "ilvl").and_then(|v| v.parse().ok()).unwrap_or(0);
-                    let fmt = l.children().find(|c| is_el(*c, "numFmt")).and_then(|c| attr(c, "val")).unwrap_or("decimal").to_string();
+                    let fmt = l.children().find(|c| is_el(*c, "numFmt")).and_then(|c| attr(c, "val")).unwrap_or("decimal");
+                    // (one whose mark is empty shows none: `NO_MARK`. Without its text, a picture can be the mark)
+                    let blank = l.children().find(|c| is_el(*c, "lvlText")).and_then(|c| attr(c, "val")).is_some_and(|v| v.trim().is_empty());
+                    let blank = blank && matches!(fmt, "bullet" | "none") && !l.children().any(|c| is_el(c, "lvlPicBulletId"));
+                    let fmt = if blank { NO_MARK } else { fmt }.to_string();
                     let start = l.children().find(|c| is_el(*c, "start")).and_then(|c| attr(c, "val")).and_then(|v| v.parse().ok()).unwrap_or(1);
                     cx.levels.insert((aid.clone(), ilvl), (fmt, start));
                 }
@@ -1493,6 +1497,9 @@ pub fn docx(bytes: &[u8]) -> anyhow::Result<Document> {
         .unwrap_or_default();
     Ok(Document { title, blocks, landscape, notes: cx.lost.into_notes() })
 }
+
+/// The `numFmt` of a list level whose paragraphs have no dot and no number in front of them.
+const NO_MARK: &str = "";
 
 /// A list being built while paragraphs of a list go by.
 struct ListBuild {
@@ -1568,9 +1575,12 @@ fn docx_paragraph(p: roxmltree::Node<'_, '_>, out: &mut Vec<Block>, lists: &mut 
     let list_info = num_id.filter(|id| id != "0").map(|id| {
         let aid = cx.nums.get(&id).cloned().unwrap_or_default();
         let (fmt, start) = cx.levels.get(&(aid.clone(), ilvl)).cloned().unwrap_or(("bullet".to_string(), 1));
-        (!matches!(fmt.as_str(), "bullet" | "none"), start, id, aid)
+        (fmt, start, id, aid)
     });
-    if let (Some((ordered, start, id, aid)), None) = (list_info, heading) {
+    // (Pandoc writes the second paragraph of a list item as one of a list without marks: it goes on in the item above, issue #8664)
+    let goes_on = heading.is_none() && list_info.as_ref().is_some_and(|(fmt, ..)| fmt == NO_MARK);
+    if let (Some((fmt, start, id, aid)), None, false) = (list_info, heading, goes_on) {
+        let ordered = !matches!(fmt.as_str(), "bullet" | "none");
         if spans_blank(&spans) && images.is_empty() {
             return;
         }
@@ -1604,7 +1614,9 @@ fn docx_paragraph(p: roxmltree::Node<'_, '_>, out: &mut Vec<Block>, lists: &mut 
         lists.last_mut().unwrap().items.push(item);
         return;
     }
-    close_lists(lists, 0, out);
+    let stay = if goes_on { lists.iter().take_while(|l| l.level <= ilvl).count() } else { 0 };
+    close_lists(lists, stay, out);
+    let out = lists.last_mut().and_then(|l| l.items.last_mut()).unwrap_or(out);
     if spans_blank(&spans) {
         if let (true, true, Some(Block::Code(prev))) = (code_style, images.is_empty(), out.last_mut()) {
             prev.push('\n');
@@ -2555,6 +2567,45 @@ mod tests {
         let d = docx(&z.finish().unwrap().into_inner()).unwrap();
         let text: Vec<String> = d.blocks.iter().map(|b| if let Block::Para(s) = b { spans_text(s) } else { panic!("{b:?}") }).collect();
         assert_eq!(text, ["first", "moved"]);
+    }
+
+    /// The lists are as Pandoc writes them: the marks of list 1, and list 2 with a blank one.
+    #[test]
+    fn a_second_paragraph_of_a_word_list_item_stays_in_the_item() {
+        use std::io::Write as _;
+        let w = "xmlns:w=\"w\"";
+        let level = |n: u32, fmt: &str, more: &str| format!("<w:lvl w:ilvl=\"{n}\"><w:numFmt w:val=\"{fmt}\"/>{more}</w:lvl>");
+        let text = |t: &str| format!("<w:lvlText w:val=\"{t}\"/>");
+        let lists = [
+            level(0, "decimal", &text("%1.")) + &level(1, "bullet", &text("•")),
+            level(0, "bullet", &text(" ")) + &level(1, "bullet", &text(" ")),
+            level(0, "bullet", &(text("") + "<w:lvlPicBulletId w:val=\"0\"/>")),
+        ];
+        let of = |tag: &str, inside: &dyn Fn(usize) -> String| (1..=3).map(|n| format!("<w:{tag} w:{tag}Id=\"{n}\">{}</w:{tag}>", inside(n))).collect::<String>();
+        let numbering = of("abstractNum", &|n| lists[n - 1].clone()) + &of("num", &|n| format!("<w:abstractNumId w:val=\"{n}\"/>"));
+        let p = |list: u32, level: u32, style: &str, words: &str| format!("<w:p><w:pPr><w:pStyle w:val=\"{style}\"/><w:numPr><w:ilvl w:val=\"{level}\"/><w:numId w:val=\"{list}\"/></w:numPr></w:pPr><w:r><w:t>{words}</w:t></w:r></w:p>");
+        let body = [
+            p(2, 0, "", "no item yet"),
+            p(1, 0, "", "one"),
+            p(2, 0, "", "more of one"),
+            p(1, 1, "", "dot"),
+            p(2, 1, "", "more of dot"),
+            p(2, 0, "Code", "x = 1"),
+            p(1, 0, "", "two"),
+            p(2, 0, "Quote", "said"),
+            p(3, 0, "", "picture"),
+        ];
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let mut put = |name: &str, text: String| {
+            z.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            z.write_all(text.as_bytes()).unwrap();
+        };
+        put("word/numbering.xml", format!("<w:numbering {w}>{numbering}</w:numbering>"));
+        put("word/styles.xml", format!("<w:styles {w}><w:style w:styleId=\"Code\"><w:name w:val=\"Source Code\"/></w:style></w:styles>"));
+        put("word/document.xml", format!("<w:document {w}><w:body>{}</w:body></w:document>", body.concat()));
+        let d = docx(&z.finish().unwrap().into_inner()).unwrap();
+        let want = "no item yet\n\n1. one\n\n   more of one\n   - dot\n\n     more of dot\n\n   ```\n   x = 1\n   ```\n2. two\n\n   > said\n\n- picture\n";
+        assert_eq!(crate::doc_write::markdown(&d, &mut Vec::new()), want);
     }
 
     #[test]
