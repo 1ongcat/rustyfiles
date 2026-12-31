@@ -5,13 +5,14 @@
 use std::collections::HashSet;
 use std::ffi::{c_char, c_int, c_void, CString, OsStr};
 use std::fs::Metadata;
+use std::os::macos::fs::MetadataExt as _;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-use crate::diskusage::{AttrList, CMN_RETURNED_ATTRS, EINVAL, ENOTSUP, Entry};
+use crate::diskusage::{AttrList, CMN_RETURNED_ATTRS, EINVAL, ENOTSUP, Entry, SF_DATALESS};
 
 /// The shared files one walk has counted. The walk stays on one disk, so the numbers are enough.
 #[derive(Default)]
@@ -29,6 +30,11 @@ impl Seen {
     /// A clone changed since it was made has an id of its own and counts in full, the blocks it
     /// still shares too: macOS does not say with whom it shares them.
     pub fn size_on_disk(&self, path: &Path, m: &Metadata) -> u64 {
+        // Cloud-only FileProvider placeholders take 0 local bytes; skip `getattrlist`
+        // so inspecting size never materializes or triggers a download.
+        if m.st_flags() & SF_DATALESS != 0 {
+            return 0;
+        }
         let allocated = m.blocks() * 512;
         if allocated == 0 || m.nlink() > 1 && !first(&self.links, m.ino()) {
             return 0;
@@ -53,7 +59,7 @@ impl Seen {
     /// The bytes no other file shares are the slow part of the answer, so they are asked for
     /// only where they count: for a clone of a file counted before.
     pub fn listed_size_on_disk(&self, dir: &Path, e: &Entry) -> u64 {
-        if e.allocated == 0 || e.links > 1 && !first(&self.links, e.inode) {
+        if e.flags & SF_DATALESS != 0 || e.allocated == 0 || e.links > 1 && !first(&self.links, e.inode) {
             return 0;
         }
         if e.clones < 2 || first(&self.clones, e.clone_id) {
@@ -78,7 +84,7 @@ struct Sharing {
     files: u32,
 }
 
-// getattrlist(2) and <sys/attr.h>
+// SAFETY: `getattrlist(2)` is a standard Darwin libSystem syscall with stable C ABI.
 unsafe extern "C" {
     fn getattrlist(path: *const c_char, list: *mut c_void, buf: *mut c_void, size: usize, options: u32) -> c_int;
 }
@@ -102,4 +108,21 @@ fn clone_of(path: &Path) -> std::io::Result<Option<Sharing>> {
     }
     let long = |at: usize| u64::from(b[at]) | u64::from(b[at + 1]) << 32;
     Ok((b[5] & wanted == wanted).then(|| Sharing { private: long(6), id: long(8), files: b[10] }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dataless_placeholder_counts_zero_on_disk() {
+        let seen = Seen::default();
+        let mut entry = Entry::default();
+        entry.flags = SF_DATALESS;
+        entry.allocated = 1_048_576;
+        entry.bytes = 1_048_576;
+        entry.name = b"cloud-only.mov";
+        entry.links = 1;
+        assert_eq!(seen.listed_size_on_disk(Path::new("/nonexistent"), &entry), 0);
+    }
 }

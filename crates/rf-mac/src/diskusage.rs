@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use rayon::prelude::*;
 use rf_core::treemap::{self, Rect};
 
-use crate::clones::{CMNEXT_CLONE_REFCNT, CMNEXT_CLONEID};
+use crate::clones::{CMNEXT_CLONE_REFCNT, CMNEXT_CLONEID, FSOPT_ATTR_CMN_EXTENDED, Seen};
 
 /// Files kept by name per folder; the smaller rest of a folder's files become one item.
 const FILES_KEPT: usize = 300;
@@ -120,7 +120,7 @@ impl DiskScan {
                 let dev = std::fs::metadata(&path).map(|m| m.dev()).unwrap_or(0);
                 let firmlinks = std::fs::read_to_string("/usr/share/firmlinks").unwrap_or_default();
                 let skip = data_copies(&firmlinks, &path);
-                let w = Walk { dev, skip, cancelled, entries, bytes, unreadable, folders, linked: Mutex::new(HashSet::new()) };
+                let w = Walk { dev, skip, cancelled, entries, bytes, unreadable, folders, seen: Seen::default() };
                 // the walk's threads wait on the disk more than they compute, and it must not
                 // take the threads the rest of the app uses
                 match rayon::ThreadPoolBuilder::new()
@@ -306,9 +306,8 @@ struct Walk {
     entries: Arc<AtomicU64>,
     bytes: Arc<AtomicU64>,
     unreadable: Arc<AtomicU64>,
-    /// Files with more than one hard link already counted, by inode: Time Machine, Homebrew
-    /// and Xcode keep one file under several names, and each name counted its blocks again.
-    linked: Mutex<HashSet<u64>>,
+    /// Hard links and APFS clones already counted, so shared blocks are counted once.
+    seen: Seen,
     folders: Arc<AtomicU64>,
 }
 
@@ -402,25 +401,22 @@ impl Walk {
         flags & SF_DATALESS == 0 && !self.skip.contains(path)
     }
 
-    fn file_size(&self, links: u32, inode: u64, allocated: u64) -> u64 {
-        if links > 1 && !self.linked.lock().unwrap().insert(inode) { 0 } else { allocated }
-    }
-
     fn list_each(&self, path: &Path) -> std::io::Result<Listing> {
         let mut out = Listing::default();
         for e in std::fs::read_dir(path)?.flatten() {
             if self.cancelled.load(Ordering::Relaxed) {
                 break;
             }
-            let Ok(m) = std::fs::symlink_metadata(e.path()) else { continue };
+            let p = e.path();
+            let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
             let n = e.file_name().to_string_lossy().into_owned();
             if m.is_dir() {
                 // a folder still in the cloud is not walked: that would download it
-                if m.dev() == self.dev && self.walks(&e.path(), m.st_flags()) {
+                if m.dev() == self.dev && self.walks(&p, m.st_flags()) {
                     out.dirs.push(n);
                 }
             } else {
-                out.files.push((n, self.file_size(m.nlink() as u32, m.ino(), m.blocks() * 512)));
+                out.files.push((n, self.seen.size_on_disk(&p, &m)));
             }
         }
         Ok(out)
@@ -435,10 +431,12 @@ impl Walk {
             volattr: 0,
             dirattr: DIR_MOUNTSTATUS,
             fileattr: FILE_LINKCOUNT | FILE_ALLOCSIZE,
-            forkattr: 0,
+            forkattr: CMNEXT_CLONEID | CMNEXT_CLONE_REFCNT,
         };
         let mut out = Listing::default();
-        while !self.cancelled.load(Ordering::Relaxed) && next_batch(&folder, &mut want, 0, |entry| self.take(path, entry, &mut out))? {}
+        while !self.cancelled.load(Ordering::Relaxed)
+            && next_batch(&folder, &mut want, FSOPT_ATTR_CMN_EXTENDED.into(), |entry| self.take(path, entry, &mut out))?
+        {}
         Ok(out)
     }
 
@@ -455,7 +453,7 @@ impl Walk {
                 out.dirs.push(name.to_string_lossy().into_owned());
             }
         } else {
-            out.files.push((name.to_string_lossy().into_owned(), self.file_size(e.links, e.inode, e.allocated)));
+            out.files.push((name.to_string_lossy().into_owned(), self.seen.listed_size_on_disk(parent, &e)));
         }
     }
 }
@@ -717,14 +715,14 @@ mod tests {
         std::fs::write(d.join("forked"), b"x").unwrap();
         std::fs::write(d.join("forked/..namedfork/rsrc"), vec![2u8; 100_000]).unwrap();
         std::os::unix::fs::symlink("/usr", d.join("link")).unwrap();
-        let w = Walk {
+        let make_walk = || Walk {
             dev: std::fs::metadata(&d).unwrap().dev(),
             skip: HashSet::new(),
             cancelled: Default::default(),
             entries: Default::default(),
             bytes: Default::default(),
             unreadable: Default::default(),
-            linked: Default::default(),
+            seen: Seen::default(),
             folders: Default::default(),
         };
         let sorted = |mut l: Listing| {
@@ -732,7 +730,55 @@ mod tests {
             l.files.sort();
             (l.dirs, l.files)
         };
-        assert_eq!(sorted(w.list_bulk(&d).unwrap()), sorted(w.list_each(&d).unwrap()));
+        assert_eq!(sorted(make_walk().list_bulk(&d).unwrap()), sorted(make_walk().list_each(&d).unwrap()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn apfs_clones_count_once_in_disk_scan() {
+        let d = std::env::temp_dir().join(format!("rf-mac-du-clones-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("a")).unwrap();
+        std::fs::create_dir_all(d.join("b")).unwrap();
+        let src = d.join("a/orig.bin");
+        let dst = d.join("b/clone.bin");
+        std::fs::write(&src, vec![0x5au8; 256 * 1024]).unwrap();
+        if aapl_io::storage::apfs::clone_file(&src, &dst).is_err() {
+            let _ = std::fs::remove_dir_all(&d);
+            return;
+        }
+        let single = std::fs::metadata(&src).unwrap().blocks() * 512;
+        let s = DiskScan::start(d.display().to_string());
+        while !s.is_done() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let root = s.item(vec![]).unwrap();
+        assert_eq!(root.size, single);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sparse_file_counts_allocated_blocks_not_logical_size() {
+        use std::io::Write;
+        let d = std::env::temp_dir().join(format!("rf-mac-du-sparse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("sparse.bin");
+        {
+            let mut f = std::fs::File::create(&p).unwrap();
+            f.write_all(b"head").unwrap();
+            f.set_len(2 * 1024 * 1024).unwrap();
+        }
+        let allocated = std::fs::metadata(&p).unwrap().blocks() * 512;
+        assert!(allocated < 256 * 1024, "expected sparse allocation, got {allocated}");
+        let s = DiskScan::start(d.display().to_string());
+        while !s.is_done() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let root = s.item(vec![]).unwrap();
+        assert_eq!(root.size, allocated);
+        assert_eq!(crate::folder_size_with(d.display().to_string(), false), 2 * 1024 * 1024);
+        assert_eq!(crate::folder_size_with(d.display().to_string(), true), allocated);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
