@@ -2089,7 +2089,10 @@ pub fn odt(bytes: &[u8]) -> anyhow::Result<Document> {
             let font = props.and_then(|p| attr(p, "font-name")).unwrap_or("").to_ascii_lowercase();
             let code = font.contains("mono") || font.contains("courier") || font.contains("consolas");
             let lname = name.to_ascii_lowercase();
-            if attr(st, "family") == Some("paragraph") && (code || lname.contains("preformatted") || lname.contains("source")) {
+            // (a line of code whose size or alignment was set by hand has a style of its own, and only that style's parent is
+            // "Preformatted Text". It keeps the font of that one when it names none itself: issue #8639)
+            let parent = attr(st, "parent-style-name").filter(|_| font.is_empty()).unwrap_or("").to_ascii_lowercase();
+            if attr(st, "family") == Some("paragraph") && (code || [lname, parent].iter().any(|n| n.contains("preformatted") || n.contains("source"))) {
                 cx.code_styles.push(name.clone());
             }
             // (those of content.xml are made by hand, the named ones are in styles.xml)
@@ -2535,6 +2538,25 @@ mod tests {
         let Block::Table { rows, .. } = &d.blocks[0] else { panic!("{:?}", d.blocks) };
         let text: Vec<Vec<String>> = rows.iter().map(|r| r.iter().map(|c| spans_text(c)).collect()).collect();
         assert_eq!(text, [["Name", "Ada"], ["City", "Rome"]]);
+    }
+
+    /// The styles and paragraphs are as LibreOffice writes them.
+    #[test]
+    fn a_line_of_code_of_an_odt_file_with_a_size_of_its_own_stays_code() {
+        use std::io::Write as _;
+        let style = |name: &str, props: &str| format!("<s:style s:name=\"{name}\" s:family=\"paragraph\" s:parent-style-name=\"Preformatted_20_Text\"><s:text-properties {props}/></s:style>");
+        let styles = style("P1", "f:font-size=\"8pt\"") + &style("P2", "s:font-name=\"Arial\"");
+        let line = |style: &str, words: &str| format!("<t:p t:style-name=\"{style}\">{words}</t:p>");
+        let lines = [("Preformatted_20_Text", "if x:"), ("P1", "<t:s t:c=\"4\"/>small"), ("P2", "words"), ("Standard", "more")].map(|(s, w)| line(s, w)).concat();
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let mut put = |name: &str, text: String| {
+            z.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            z.write_all(text.as_bytes()).unwrap();
+        };
+        put("content.xml", format!("<o:c xmlns:o=\"o\" xmlns:s=\"s\" xmlns:t=\"t\" xmlns:f=\"f\"><s:auto>{styles}</s:auto><o:text>{lines}</o:text></o:c>"));
+        put("styles.xml", "<o:c xmlns:o=\"o\" xmlns:s=\"s\"><s:style s:name=\"Preformatted_20_Text\" s:family=\"paragraph\"><s:text-properties s:font-name=\"Liberation Mono\"/></s:style></o:c>".into());
+        let d = odt(&z.finish().unwrap().into_inner()).unwrap();
+        assert!(matches!(&d.blocks[..], [Block::Code(c), Block::Para(a), Block::Para(b)] if c == "if x:\n    small" && spans_text(a) == "words" && spans_text(b) == "more"), "{:?}", d.blocks);
     }
 
     #[test]
