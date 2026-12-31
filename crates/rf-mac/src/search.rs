@@ -27,9 +27,6 @@ const SF_FIRMLINK: u32 = 0x0080_0000;
 /// The most hits a search keeps.
 const MAX_HITS: usize = 50_000;
 
-/// Bounded worker count for directory-tree search (avoids saturating the global rayon pool).
-const SEARCH_THREADS: usize = 8;
-
 /// Maximum file size (2 MiB) eligible for the ARM64 NEON fallback content scan when
 /// Spotlight has not indexed a directory (e.g. unindexed volumes, `/tmp`, freshly written files).
 const MAX_CONTENT_SCAN_BYTES: u64 = 2 * 1024 * 1024;
@@ -131,17 +128,13 @@ impl SearchJob {
                 let q = Arc::new(q);
                 let content_terms = q.content_terms();
                 let sink = HitSink::new(hits, cancelled.clone());
-                let pool = rayon::ThreadPoolBuilder::new()
-                    .num_threads(SEARCH_THREADS)
-                    .thread_name(|i| format!("rf-search-{i}"))
-                    .start_handler(|_| crate::apply_background_io_policy())
-                    .build()
-                    .ok();
                 for root in std::iter::once(root).chain(extra_roots) {
                     if cancelled.load(Ordering::Relaxed) {
                         break;
                     }
                     let root_path = Path::new(&root);
+                    let profile = crate::xnu_ops::volume_io_profile(root_path);
+                    let threads = profile.search_threads();
                     let dev = std::fs::metadata(root_path).map(|m| m.dev()).unwrap_or(0);
                     // Run in-process async CoreServices MDQuery in parallel with the filesystem
                     // search so Spotlight-indexed documents (PDF, DOCX, text) stream in
@@ -174,10 +167,21 @@ impl SearchJob {
                             walk_done.store(true, Ordering::Release);
                             return;
                         }
+                        let pool = (threads > 1)
+                            .then(|| {
+                                rayon::ThreadPoolBuilder::new()
+                                    .num_threads(threads)
+                                    .thread_name(|i| format!("rf-search-{i}"))
+                                    .start_handler(|_| crate::apply_background_io_policy())
+                                    .build()
+                                    .ok()
+                            })
+                            .flatten();
                         let w = Walk {
                             q: q.clone(),
                             include_hidden,
                             scan_content: content_terms.is_some(),
+                            parallel: pool.is_some(),
                             dev,
                             sink: sink.clone(),
                             cancelled: cancelled.clone(),
@@ -672,6 +676,7 @@ struct Walk {
     q: Arc<Query>,
     include_hidden: bool,
     scan_content: bool,
+    parallel: bool,
     dev: u64,
     sink: Arc<HitSink>,
     cancelled: Arc<AtomicBool>,
@@ -699,8 +704,14 @@ impl Walk {
         }
         self.folders.fetch_add(1, Ordering::Relaxed);
         self.sink.push_batch(found);
-        use rayon::prelude::*;
-        below.par_iter().for_each(|d| self.walk(d));
+        if self.parallel && below.len() > 1 {
+            use rayon::prelude::*;
+            below.par_iter().for_each(|d| self.walk(d));
+        } else {
+            for d in &below {
+                self.walk(d);
+            }
+        }
     }
 
     /// Single-pass `getattrlistbulk(2)` directory scan: avoids per-subdir `lstat(2)`

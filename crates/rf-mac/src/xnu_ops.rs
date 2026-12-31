@@ -197,8 +197,320 @@ pub fn safe_write_file_beneath(root_dir: String, rel_path: String, data: Vec<u8>
 }
 
 // ---------------------------------------------------------------------------
-// P1-4: DiskArbitration watcher + non-blocking statfs/APFS volume probing
+// P1-4: DiskArbitration watcher + non-blocking statfs/APFS/IOKit volume probing
 // ---------------------------------------------------------------------------
+
+/// Adaptive I/O concurrency and prefetch profile for a mounted volume.
+/// Mirrors `rf-win`'s `seek_penalty`/`DiskKind` and `rf-linux`'s `slow_to_read`
+/// so spinning HDDs, network shares, and slow removable flash media are never
+/// thrashed by NVMe-scale parallelism or speculative `F_RDADVISE` seeks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VolumeIoProfile {
+    /// Local solid-state media (NVMe, Apple Fabric, SATA SSD, virtual disk image).
+    SolidState,
+    /// Local spinning hard drive (`Device Characteristics -> Medium Type == "Rotational"`).
+    Rotational,
+    /// Non-local mount (`(statfs.f_flags & MNT_LOCAL) == 0`: SMB, NFS, AFP, WebDAV, FUSE).
+    Network,
+    /// Local removable USB / SD / FireWire flash media without explicit `Solid State`.
+    RemovableSlow,
+}
+
+impl VolumeIoProfile {
+    pub(crate) fn is_rotational(self) -> bool {
+        matches!(self, Self::Rotational)
+    }
+
+    pub(crate) fn is_slow(self) -> bool {
+        !matches!(self, Self::SolidState)
+    }
+
+    /// Bounded worker threads for `DiskScan` tree walks.
+    pub(crate) fn diskusage_threads(self) -> usize {
+        match self {
+            Self::SolidState => 12,
+            Self::Network | Self::RemovableSlow => 2,
+            Self::Rotational => 1,
+        }
+    }
+
+    /// Bounded worker threads for `SearchJob` directory walks.
+    pub(crate) fn search_threads(self) -> usize {
+        match self {
+            Self::SolidState => 8,
+            Self::Network | Self::RemovableSlow => 2,
+            Self::Rotational => 1,
+        }
+    }
+
+    /// Bounded worker threads per `folder_size_with` walk.
+    pub(crate) fn folder_size_threads(self) -> usize {
+        match self {
+            Self::SolidState | Self::Network => 2,
+            Self::Rotational | Self::RemovableSlow => 1,
+        }
+    }
+
+    /// Max simultaneous `folder_size_with` walks on the same volume.
+    pub(crate) fn folder_size_slots(self) -> usize {
+        match self {
+            Self::SolidState | Self::Network => 2,
+            Self::Rotational | Self::RemovableSlow => 1,
+        }
+    }
+
+    /// Whether speculative `F_RDADVISE` viewport prefetching is worthwhile.
+    pub(crate) fn allow_prefetch(self) -> bool {
+        matches!(self, Self::SolidState)
+    }
+
+    /// Pure classification helper from `statfs` locality and IOKit properties.
+    pub(crate) fn classify(
+        is_local: bool,
+        medium_type: Option<&str>,
+        interconnect: Option<&str>,
+    ) -> Self {
+        if !is_local {
+            return Self::Network;
+        }
+        if let Some(m) = medium_type {
+            if m.eq_ignore_ascii_case("Rotational") {
+                return Self::Rotational;
+            }
+            if m.eq_ignore_ascii_case("Solid State") {
+                return Self::SolidState;
+            }
+        }
+        if let Some(bus) = interconnect
+            && (bus.eq_ignore_ascii_case("USB")
+                || bus.eq_ignore_ascii_case("Secure Digital")
+                || bus.eq_ignore_ascii_case("FireWire"))
+        {
+            return Self::RemovableSlow;
+        }
+        Self::SolidState
+    }
+}
+
+/// Returns the cached [`VolumeIoProfile`] for the volume containing `path`.
+/// Uses a fast `statfs(2)` lookup keyed by `f_fsid` (unique per mount instance
+/// on XNU) so IOKit is queried at most once per mounted volume.
+pub(crate) fn volume_io_profile(path: &Path) -> VolumeIoProfile {
+    use std::collections::HashMap;
+    use std::ffi::{CStr, CString, c_char};
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::{Mutex, OnceLock};
+
+    const MFSTYPENAMELEN: usize = 16;
+    const MAXPATHLEN: usize = 1024;
+    const MNT_LOCAL: u32 = 0x0000_1000;
+
+    #[repr(C)]
+    struct RawStatfs {
+        f_bsize: u32,
+        f_iosize: i32,
+        f_blocks: u64,
+        f_bfree: u64,
+        f_bavail: u64,
+        f_files: u64,
+        f_ffree: u64,
+        f_fsid: [i32; 2],
+        f_owner: u32,
+        f_type: u32,
+        f_flags: u32,
+        f_fssubtype: u32,
+        f_fstypename: [c_char; MFSTYPENAMELEN],
+        f_mntonname: [c_char; MAXPATHLEN],
+        f_mntfromname: [c_char; MAXPATHLEN],
+        f_flags_ext: u32,
+        f_reserved: [u32; 7],
+    }
+
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return VolumeIoProfile::SolidState;
+    };
+    let mut st = std::mem::MaybeUninit::<RawStatfs>::zeroed();
+    // SAFETY: `c_path` is a valid NUL-terminated path and `st` points to a
+    // properly sized `struct statfs` buffer for Darwin arm64.
+    let rc = unsafe { aapl_darwin::darwin_ffi::statfs(c_path.as_ptr(), st.as_mut_ptr().cast()) };
+    if rc != 0 {
+        return VolumeIoProfile::SolidState;
+    }
+    // SAFETY: `statfs` succeeded and initialized `st`.
+    let st = unsafe { st.assume_init() };
+    let fsid = st.f_fsid;
+
+    static CACHE: OnceLock<Mutex<HashMap<[i32; 2], VolumeIoProfile>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&fsid) {
+        return cached;
+    }
+
+    let is_local = (st.f_flags & MNT_LOCAL) != 0;
+    let profile = if !is_local {
+        VolumeIoProfile::Network
+    } else {
+        // SAFETY: `f_mntfromname` is NUL-terminated by the kernel.
+        let mnt_from = unsafe { CStr::from_ptr(st.f_mntfromname.as_ptr()) }.to_string_lossy();
+        if let Some(bsd_name) = mnt_from.strip_prefix("/dev/") {
+            let (medium, interconnect) = iokit_probe_disk_characteristics(bsd_name);
+            VolumeIoProfile::classify(true, medium.as_deref(), interconnect.as_deref())
+        } else {
+            VolumeIoProfile::SolidState
+        }
+    };
+
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(fsid, profile);
+    profile
+}
+
+/// Walks parent entries in the IOKit `IOService` plane from `bsd_name` (e.g.
+/// `"disk5s1"`, including APFS synthesized volumes and sealed snapshots) to
+/// read `Device Characteristics -> Medium Type` and
+/// `Protocol Characteristics -> Physical Interconnect`.
+fn iokit_probe_disk_characteristics(bsd_name: &str) -> (Option<String>, Option<String>) {
+    use std::ffi::{CStr, CString, c_char, c_void};
+
+    const K_IO_MAIN_PORT_DEFAULT: u32 = 0;
+    const K_IO_REGISTRY_ITERATE_RECURSIVELY: u32 = 0x0000_0001;
+    const K_IO_REGISTRY_ITERATE_PARENTS: u32 = 0x0000_0002;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    // SAFETY: Standard public macOS IOKit C ABI symbols.
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOBSDNameMatching(main_port: u32, options: u32, bsd_name: *const c_char) -> *mut c_void;
+        fn IOServiceGetMatchingService(main_port: u32, matching: *mut c_void) -> u32;
+        fn IORegistryEntrySearchCFProperty(
+            entry: u32,
+            plane: *const c_char,
+            key: *const c_void,
+            allocator: *const c_void,
+            options: u32,
+        ) -> *const c_void;
+        fn IOObjectRelease(object: u32) -> i32;
+    }
+
+    // SAFETY: Standard public macOS CoreFoundation C ABI symbols.
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateWithBytes(
+            alloc: *const c_void,
+            bytes: *const u8,
+            num_bytes: isize,
+            encoding: u32,
+            is_external_representation: u8,
+        ) -> *const c_void;
+        fn CFGetTypeID(cf: *const c_void) -> usize;
+        fn CFDictionaryGetTypeID() -> usize;
+        fn CFStringGetTypeID() -> usize;
+        fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
+        fn CFStringGetCString(
+            the_string: *const c_void,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> u8;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    struct IoObject(u32);
+    impl Drop for IoObject {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                // SAFETY: `self.0` is an owned IOKit service handle.
+                unsafe { IOObjectRelease(self.0) };
+            }
+        }
+    }
+
+    struct CfOwned(*const c_void);
+    impl Drop for CfOwned {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is an owned CoreFoundation object (+1 retain).
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    let make_cf_str = |s: &str| -> Option<CfOwned> {
+        // SAFETY: `s.as_ptr()` is valid UTF-8 for `s.len()` bytes.
+        let p = unsafe {
+            CFStringCreateWithBytes(
+                std::ptr::null(),
+                s.as_ptr(),
+                s.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            )
+        };
+        (!p.is_null()).then_some(CfOwned(p))
+    };
+
+    let search_dict_string = |service: u32, dict_key: &str, field_key: &str| -> Option<String> {
+        let cf_dict_key = make_cf_str(dict_key)?;
+        let cf_field_key = make_cf_str(field_key)?;
+        // SAFETY: `service` is a valid IOKit registry entry, `"IOService\0"` is a
+        // valid plane name, and `cf_dict_key.0` is a valid `CFStringRef`.
+        let raw_dict = unsafe {
+            IORegistryEntrySearchCFProperty(
+                service,
+                c"IOService".as_ptr(),
+                cf_dict_key.0,
+                std::ptr::null(),
+                K_IO_REGISTRY_ITERATE_RECURSIVELY | K_IO_REGISTRY_ITERATE_PARENTS,
+            )
+        };
+        if raw_dict.is_null() {
+            return None;
+        }
+        let dict = CfOwned(raw_dict);
+        // SAFETY: `dict.0` is a non-null `CFTypeRef`.
+        if unsafe { CFGetTypeID(dict.0) != CFDictionaryGetTypeID() } {
+            return None;
+        }
+        // SAFETY: `dict.0` is verified to be a `CFDictionaryRef` and `cf_field_key.0`
+        // is a valid `CFStringRef`. Returned pointer is borrowed (Get Rule).
+        let val = unsafe { CFDictionaryGetValue(dict.0, cf_field_key.0) };
+        if val.is_null() {
+            return None;
+        }
+        // SAFETY: `val` is a non-null `CFTypeRef`.
+        if unsafe { CFGetTypeID(val) != CFStringGetTypeID() } {
+            return None;
+        }
+        let mut buf = [0 as c_char; 128];
+        // SAFETY: `val` is verified to be a `CFStringRef` and `buf` has 128 bytes.
+        let ok = unsafe {
+            CFStringGetCString(val, buf.as_mut_ptr(), buf.len() as isize, K_CF_STRING_ENCODING_UTF8)
+        };
+        if ok == 0 {
+            return None;
+        }
+        // SAFETY: `CFStringGetCString` NUL-terminated `buf` on success.
+        Some(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned())
+    };
+
+    let Ok(c_bsd) = CString::new(bsd_name) else {
+        return (None, None);
+    };
+    // SAFETY: `c_bsd` is a valid NUL-terminated BSD disk name (e.g. "disk5s1").
+    let matching = unsafe { IOBSDNameMatching(K_IO_MAIN_PORT_DEFAULT, 0, c_bsd.as_ptr()) };
+    if matching.is_null() {
+        return (None, None);
+    }
+    // SAFETY: `IOServiceGetMatchingService` consumes one reference to `matching`.
+    let raw_service = unsafe { IOServiceGetMatchingService(K_IO_MAIN_PORT_DEFAULT, matching) };
+    if raw_service == 0 {
+        return (None, None);
+    }
+    let service = IoObject(raw_service);
+    let medium = search_dict_string(service.0, "Device Characteristics", "Medium Type");
+    let interconnect =
+        search_dict_string(service.0, "Protocol Characteristics", "Physical Interconnect");
+    (medium, interconnect)
+}
 
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct VolumeInfo {
@@ -206,6 +518,8 @@ pub struct VolumeInfo {
     pub mount_point: String,
     pub is_local: bool,
     pub is_removable: bool,
+    pub is_rotational: bool,
+    pub is_slow_volume: bool,
     pub supports_clone: bool,
     pub supports_sparse: bool,
     pub available_bytes: u64,
@@ -214,12 +528,13 @@ pub struct VolumeInfo {
     pub opportunistic_available_bytes: Option<u64>,
 }
 
-/// Probes volume capabilities and APFS purgeable-aware space for `path` via
-/// `statfs` + `getattrlist(ATTR_VOL_CAPABILITIES)`.
+/// Probes volume capabilities, IOKit rotational/slow media profile, and APFS
+/// purgeable-aware space for `path` via `statfs` + `getattrlist(ATTR_VOL_CAPABILITIES)`.
 #[uniffi::export]
 pub fn probe_volume(path: String) -> Option<VolumeInfo> {
     let p = Path::new(&path);
     let cap = aapl_io::storage::volume::inspect_volume(p).ok()?;
+    let profile = volume_io_profile(p);
     let space = if cap.is_local {
         aapl_io::storage::volume::inspect_volume_space(p).ok()
     } else {
@@ -230,6 +545,8 @@ pub fn probe_volume(path: String) -> Option<VolumeInfo> {
         mount_point: cap.mount_point,
         is_local: cap.is_local,
         is_removable: cap.is_removable,
+        is_rotational: profile.is_rotational(),
+        is_slow_volume: profile.is_slow(),
         supports_clone: cap.supports_clone,
         supports_sparse: cap.supports_sparse_files,
         available_bytes: space.as_ref().map_or(cap.available_bytes, |s| s.available_bytes),
@@ -888,5 +1205,75 @@ mod tests {
         drop(fs_w);
 
         let _ = remove_path_slim(d.display().to_string());
+    }
+
+    #[test]
+    fn volume_io_profile_classification_and_budgets() {
+        assert_eq!(
+            VolumeIoProfile::classify(false, Some("Solid State"), Some("PCI-Express")),
+            VolumeIoProfile::Network
+        );
+        assert_eq!(
+            VolumeIoProfile::classify(true, Some("Rotational"), Some("SATA")),
+            VolumeIoProfile::Rotational
+        );
+        assert_eq!(
+            VolumeIoProfile::classify(true, Some("Rotational"), Some("USB")),
+            VolumeIoProfile::Rotational
+        );
+        assert_eq!(
+            VolumeIoProfile::classify(true, Some("Solid State"), Some("USB")),
+            VolumeIoProfile::SolidState
+        );
+        assert_eq!(
+            VolumeIoProfile::classify(true, None, Some("USB")),
+            VolumeIoProfile::RemovableSlow
+        );
+        assert_eq!(
+            VolumeIoProfile::classify(true, None, Some("Secure Digital")),
+            VolumeIoProfile::RemovableSlow
+        );
+        assert_eq!(
+            VolumeIoProfile::classify(true, None, Some("Virtual Interface")),
+            VolumeIoProfile::SolidState
+        );
+
+        // Rotational HDD stays single-threaded and skips F_RDADVISE prefetch.
+        let hdd = VolumeIoProfile::Rotational;
+        assert!(hdd.is_rotational());
+        assert!(hdd.is_slow());
+        assert_eq!(hdd.diskusage_threads(), 1);
+        assert_eq!(hdd.search_threads(), 1);
+        assert_eq!(hdd.folder_size_threads(), 1);
+        assert_eq!(hdd.folder_size_slots(), 1);
+        assert!(!hdd.allow_prefetch());
+
+        // Network share caps walks to 2 threads and skips F_RDADVISE prefetch.
+        let net = VolumeIoProfile::Network;
+        assert!(!net.is_rotational());
+        assert!(net.is_slow());
+        assert_eq!(net.diskusage_threads(), 2);
+        assert_eq!(net.search_threads(), 2);
+        assert!(!net.allow_prefetch());
+
+        // Local SSD keeps full concurrency and viewport prefetch.
+        let ssd = VolumeIoProfile::SolidState;
+        assert!(!ssd.is_rotational());
+        assert!(!ssd.is_slow());
+        assert_eq!(ssd.diskusage_threads(), 12);
+        assert_eq!(ssd.search_threads(), 8);
+        assert_eq!(ssd.folder_size_threads(), 2);
+        assert_eq!(ssd.folder_size_slots(), 2);
+        assert!(ssd.allow_prefetch());
+    }
+
+    #[test]
+    fn probe_live_root_and_tmp_volumes() {
+        let root_profile = volume_io_profile(Path::new("/"));
+        assert_eq!(root_profile, volume_io_profile(Path::new("/")));
+        let tmp_vol = probe_volume(std::env::temp_dir().display().to_string()).unwrap();
+        assert!(tmp_vol.is_local);
+        assert_eq!(tmp_vol.is_rotational, volume_io_profile(&std::env::temp_dir()).is_rotational());
+        assert_eq!(tmp_vol.is_slow_volume, volume_io_profile(&std::env::temp_dir()).is_slow());
     }
 }

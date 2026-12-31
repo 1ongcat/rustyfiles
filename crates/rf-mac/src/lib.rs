@@ -580,11 +580,18 @@ pub fn folder_size_with(path: String, on_disk: bool) -> u64 {
     let root = Path::new(&path);
     let Ok(m) = fs::metadata(root) else { return 0 };
     let dev = m.dev();
-    // two sizes at a time on a drive, whoever asks: a size never takes every core
+    let profile = xnu_ops::volume_io_profile(root);
+    let max_slots = profile.folder_size_slots();
+    // at most `max_slots` sizes at a time on a drive (1 on HDD/slow removable, 2 on SSD/network)
     static SLOTS: OnceLock<(Mutex<HashMap<u64, usize>>, Condvar)> = OnceLock::new();
     let slots = SLOTS.get_or_init(|| (Mutex::new(HashMap::new()), Condvar::new()));
     {
-        let mut busy = slots.1.wait_while(slots.0.lock().unwrap_or_else(|e| e.into_inner()), |b| b.get(&dev).copied().unwrap_or(0) >= 2).unwrap_or_else(|e| e.into_inner());
+        let mut busy = slots
+            .1
+            .wait_while(slots.0.lock().unwrap_or_else(|e| e.into_inner()), |b| {
+                b.get(&dev).copied().unwrap_or(0) >= max_slots
+            })
+            .unwrap_or_else(|e| e.into_inner());
         *busy.entry(dev).or_insert(0) += 1;
     }
     struct Release(&'static (Mutex<HashMap<u64, usize>>, Condvar), u64);
@@ -598,7 +605,37 @@ pub fn folder_size_with(path: String, on_disk: bool) -> u64 {
     }
     let _slot = Release(slots, dev);
 
-    // and two threads per drive for the folders under it
+    let on_disk = on_disk.then(clones::Seen::default);
+    let on_disk = on_disk.as_ref();
+    // the folder's own files here; its folders sequentially on HDD or on a 2-thread per-drive pool
+    let mut total = 0u64;
+    let mut dirs = Vec::new();
+    let listed = fs::File::open(root).and_then(|folder| {
+        while let Some(n) = size_batch(root, &folder, dev, on_disk, &mut dirs)? {
+            total += n;
+        }
+        Ok(())
+    });
+    let bulk_ok = !matches!(&listed, Err(e) if matches!(e.raw_os_error(), Some(diskusage::ENOTSUP | diskusage::EINVAL)));
+    if !bulk_ok {
+        // a disk without bulk listings: from the start, a call for each item
+        (total, dirs) = (0, Vec::new());
+        for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+            match size_entry(&entry, dev, on_disk) {
+                SizeEntry::File(n) => total += n,
+                SizeEntry::Dir(p) => dirs.push(p),
+                SizeEntry::Skip => {}
+            }
+        }
+    }
+    if profile.folder_size_threads() <= 1 || dirs.len() <= 1 {
+        let sub: u64 = if bulk_ok {
+            dirs.iter().map(|d| size_walk_bulk(d, dev, on_disk)).sum()
+        } else {
+            dirs.iter().map(|d| size_walk(d, dev, on_disk)).sum()
+        };
+        return total + sub;
+    }
     static POOLS: OnceLock<Mutex<HashMap<u64, Arc<rayon::ThreadPool>>>> = OnceLock::new();
     let pool = POOLS
         .get_or_init(|| Mutex::new(HashMap::new()))
@@ -608,7 +645,7 @@ pub fn folder_size_with(path: String, on_disk: bool) -> u64 {
         .or_insert_with(|| {
             Arc::new(
                 rayon::ThreadPoolBuilder::new()
-                    .num_threads(2)
+                    .num_threads(profile.folder_size_threads())
                     .thread_name(|i| format!("rf-size-{i}"))
                     .start_handler(|_| apply_background_io_policy())
                     .build()
@@ -616,30 +653,11 @@ pub fn folder_size_with(path: String, on_disk: bool) -> u64 {
             )
         })
         .clone();
-    let on_disk = on_disk.then(clones::Seen::default);
-    let on_disk = on_disk.as_ref();
-    // the folder's own files here; its folders on the pool, each walked by size_walk_bulk
-    let mut total = 0u64;
-    let mut dirs = Vec::new();
-    let listed = fs::File::open(root).and_then(|folder| {
-        while let Some(n) = size_batch(root, &folder, dev, on_disk, &mut dirs)? {
-            total += n;
-        }
-        Ok(())
-    });
-    if !matches!(&listed, Err(e) if matches!(e.raw_os_error(), Some(diskusage::ENOTSUP | diskusage::EINVAL))) {
-        return total + pool.install(|| dirs.par_iter().map(|d| size_walk_bulk(d, dev, on_disk)).sum::<u64>());
+    if bulk_ok {
+        total + pool.install(|| dirs.par_iter().map(|d| size_walk_bulk(d, dev, on_disk)).sum::<u64>())
+    } else {
+        total + pool.install(|| dirs.par_iter().map(|d| size_walk(d, dev, on_disk)).sum::<u64>())
     }
-    // a disk without bulk listings: from the start, a call for each item
-    (total, dirs) = (0, Vec::new());
-    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
-        match size_entry(&entry, dev, on_disk) {
-            SizeEntry::File(n) => total += n,
-            SizeEntry::Dir(p) => dirs.push(p),
-            SizeEntry::Skip => {}
-        }
-    }
-    total + pool.install(|| dirs.par_iter().map(|d| size_walk(d, dev, on_disk)).sum::<u64>())
 }
 
 /// The size of the next few hundred items of `folder`, its folders to go into added to `dirs`;

@@ -117,20 +117,40 @@ impl DiskScan {
             .name("rf-diskusage".into())
             .spawn(move || {
                 crate::apply_background_io_policy();
+                let profile = crate::xnu_ops::volume_io_profile(&path);
+                let threads = profile.diskusage_threads();
                 let dev = std::fs::metadata(&path).map(|m| m.dev()).unwrap_or(0);
                 let firmlinks = std::fs::read_to_string("/usr/share/firmlinks").unwrap_or_default();
                 let skip = data_copies(&firmlinks, &path);
-                let w = Walk { dev, skip, cancelled, entries, bytes, unreadable, folders, seen: Seen::default() };
+                let w = Walk {
+                    dev,
+                    parallel: threads > 1,
+                    skip,
+                    cancelled,
+                    entries,
+                    bytes,
+                    unreadable,
+                    folders,
+                    seen: Seen::default(),
+                };
                 // the walk's threads wait on the disk more than they compute, and it must not
-                // take the threads the rest of the app uses
-                match rayon::ThreadPoolBuilder::new()
-                    .num_threads(THREADS)
-                    .thread_name(|i| format!("rf-diskusage-{i}"))
-                    .start_handler(|_| crate::apply_background_io_policy())
-                    .build()
-                {
-                    Ok(pool) => pool.install(|| w.dir(&path, &top, None)),
-                    Err(_) => w.dir(&path, &top, None),
+                // take the threads the rest of the app uses; rotational HDDs stay single-threaded
+                // so the drive head scans sequentially instead of thrashing.
+                if threads <= 1 {
+                    w.dir(&path, &top, None);
+                } else {
+                    match rayon::ThreadPoolBuilder::new()
+                        .num_threads(threads)
+                        .thread_name(|i| format!("rf-diskusage-{i}"))
+                        .start_handler(|_| crate::apply_background_io_policy())
+                        .build()
+                    {
+                        Ok(pool) => pool.install(|| w.dir(&path, &top, None)),
+                        Err(_) => {
+                            let seq = Walk { parallel: false, ..w };
+                            seq.dir(&path, &top, None);
+                        }
+                    }
                 }
                 done.store(true, Ordering::Release);
             })
@@ -295,11 +315,10 @@ fn data_copies(firmlinks: &str, root: &Path) -> HashSet<PathBuf> {
         .collect()
 }
 
-/// Threads of the walk.
-const THREADS: usize = 12;
-
 struct Walk {
     dev: u64,
+    /// False on rotational HDDs (1 thread) so traversal never falls back to rayon's global pool.
+    parallel: bool,
     /// Folders not walked: the second paths of firmlinked folders (`data_copies`).
     skip: HashSet<PathBuf>,
     cancelled: Arc<AtomicBool>,
@@ -377,7 +396,7 @@ impl Walk {
                 link = c.up;
             }
         }
-        if subs.len() <= 2 {
+        if !self.parallel || subs.len() <= 2 {
             for (p, d) in &subs {
                 self.dir(p, d, Some(&here));
             }
@@ -722,6 +741,7 @@ mod tests {
         std::os::unix::fs::symlink("/usr", d.join("link")).unwrap();
         let make_walk = || Walk {
             dev: std::fs::metadata(&d).unwrap().dev(),
+            parallel: false,
             skip: HashSet::new(),
             cancelled: Default::default(),
             entries: Default::default(),

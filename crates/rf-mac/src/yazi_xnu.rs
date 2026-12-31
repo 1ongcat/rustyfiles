@@ -255,6 +255,14 @@ impl Drop for ViewportPreloader {
 }
 
 fn run_preload_batch(current_epoch: &AtomicU64, batch: PreloadBatch) {
+    // WHY: Speculative `F_RDADVISE` cannot be cancelled once queued in the
+    // block layer; on rotational HDDs, network shares, or slow removable flash,
+    // viewport read-ahead wastes head seeks / RTT and starves foreground reads.
+    if let Some(first) = batch.paths.first()
+        && !crate::xnu_ops::volume_io_profile(Path::new(first)).allow_prefetch()
+    {
+        return;
+    }
     for path in &batch.paths {
         if current_epoch.load(Ordering::Acquire) != batch.epoch {
             break;
