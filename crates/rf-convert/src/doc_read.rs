@@ -471,7 +471,7 @@ fn md_blocks_in(nodes: &[markdown::mdast::Node], out: &mut Vec<Block>, cx: &mut 
                         }
                         match load_picture(&url, alt, cx.base, &mut cx.lost) {
                             Some(img) => out.push(Block::Image(img)),
-                            None if !alt.is_empty() => spans.push(Span::plain(format!("[{alt}]"))),
+                            None if !alt.is_empty() => spans.push(style.span(&format!("[{alt}]"))),
                             None => {}
                         }
                     } else {
@@ -627,6 +627,11 @@ fn md_inline(nodes: &[markdown::mdast::Node], style: &mut Style, cx: &mut MdCx) 
                     "sup" | "sub" if closing => style.level = Level::Line,
                     "sup" => style.level = Level::Above,
                     "sub" => style.level = Level::Below,
+                    // (a README writes a link as `<a href="…">` too: issue #8637)
+                    "a" => {
+                        let attrs = h.value.trim().trim_end_matches('>').get(2..).map(parse_attrs).filter(|_| !closing).unwrap_or_default();
+                        style.link = attrs.into_iter().find(|(key, _)| key == "href").map(|(_, href)| href).filter(|href| !href.is_empty() && !href.starts_with('#') && !href.to_ascii_lowercase().starts_with("javascript:"));
+                    }
                     // (in a heading or a table cell a picture is its description, as one written `![…](…)` is)
                     "img" => out.extend(img_tag(&h.value).filter(|(_, alt)| !alt.is_empty()).map(|(_, alt)| style.span(&format!("[{alt}]")))),
                     _ => {}
@@ -2770,6 +2775,17 @@ mod tests {
         let d = markdown(&format!("[![dot](data:image/png;base64,{})](https://a.com) [![badge](https://b.com/x.svg)](https://b.com)", base64_encode(png.get_ref())), None);
         let [Block::Image(i), Block::Para(p)] = &d.blocks[..] else { panic!("{:?}", d.blocks) };
         assert_eq!((i.width, i.alt.as_str(), spans_text(p).as_str(), p[0].link.as_deref()), (3, "dot", "[badge]", Some("https://b.com")));
+    }
+
+    #[test]
+    fn a_link_written_as_html_in_a_markdown_file_keeps_its_address() {
+        let badge = "<a href=\"https://ci.example/run\"><img src=\"https://ci.example/run.svg\" alt=\"build\"></a>";
+        let text = format!("See the <a class=\"x\" href=\"https://a.example/?a=1&amp;b=2\">**guide**</a> or <a href='#top'>top</a>, **<A HREF='https://b.example/'>b</A>** <a name=\"here\"></a>end\n\n{badge} ok\n\n| <a href=\"docs/c.md\">c</a> |\n|---|\n");
+        let d = markdown(&text, None);
+        let [Block::Para(words), Block::Para(picture), Block::Table { rows, .. }] = &d.blocks[..] else { panic!("{:?}", d.blocks) };
+        let links: Vec<(&str, &str)> = words.iter().chain(picture).chain(&rows[0][0]).filter_map(|s| Some((s.text.as_str(), s.link.as_deref()?))).collect();
+        assert_eq!(links, [("guide", "https://a.example/?a=1&b=2"), ("b", "https://b.example/"), ("[build]", "https://ci.example/run"), ("c", "docs/c.md")]);
+        assert_eq!((spans_text(words).as_str(), spans_text(picture).as_str()), ("See the guide or top, b end", "[build] ok"));
     }
 
     #[test]
