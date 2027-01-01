@@ -94,7 +94,9 @@ enum ArchiveWork {
         run(String(localized: "Extracting \(names(urls)) to \(folder.lastPathComponent)"), folder: folder, { watch in
             try urls.map { u in
                 let to = try one(u)
-                _ = try Archive.open(path: u.path, password: nil).extractWatched(innerPaths: [], dest: to.dest, watch: watch)
+                try ArchiveStore.runWithPassword(for: u) { a in
+                    _ = try a.extractWatched(innerPaths: [], dest: to.dest, watch: watch)
+                }
                 watch.next()
                 return to.shown
             }

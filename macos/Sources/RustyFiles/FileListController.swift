@@ -1496,9 +1496,12 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         let inner = selectedInner(archive)
         guard !inner.isEmpty else { return }
         let a = archive.archive
+        let archiveURL = archive.place.archive
         run {
             let dest = ArchiveStore.scratchFolder()
-            _ = try preview ? a.extractForPreview(innerPaths: inner, dest: dest.path) : a.extract(innerPaths: inner, dest: dest.path)
+            try ArchiveStore.runWithPassword(for: archiveURL, archive: a) { arc in
+                _ = try preview ? arc.extractForPreview(innerPaths: inner, dest: dest.path) : arc.extract(innerPaths: inner, dest: dest.path)
+            }
             return inner.map { dest.appendingPathComponent($0) }
         } done: { done($0) }
     }
@@ -1508,8 +1511,13 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     func extractArchive(_ archive: ArchiveView, to dest: URL, onlySelected: Bool) {
         let inner = onlySelected ? selectedInner(archive) : []
         let a = archive.archive
+        let archiveURL = archive.place.archive
         ArchiveWork.run(String(localized: "Extracting \(archive.place.archive.lastPathComponent) to \(dest.lastPathComponent)"), folder: dest,
-                        { _ = try a.extractWatched(innerPaths: inner, dest: dest.path, watch: $0) },
+                        { watch in
+                            try ArchiveStore.runWithPassword(for: archiveURL, archive: a) { arc in
+                                _ = try arc.extractWatched(innerPaths: inner, dest: dest.path, watch: watch)
+                            }
+                        },
                         done: { [weak self] in self?.onOpenFolder?(dest) }, failed: { [weak self] in self?.onError?($0) })
     }
 
@@ -2128,9 +2136,12 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             let fileNames = Set(files.map(\.lastPathComponent))
             let inner = rows.compactMap { folder.item(row: UInt32($0)) }.filter { fileNames.contains($0.name) && !$0.isDir }.map { archive.place.child($0.name) }
             let a = archive.archive
+            let archiveURL = archive.place.archive
             run {
                 let dest = ArchiveStore.scratchFolder()
-                _ = try a.extract(innerPaths: inner, dest: dest.path)
+                try ArchiveStore.runWithPassword(for: archiveURL, archive: a) { arc in
+                    _ = try arc.extract(innerPaths: inner, dest: dest.path)
+                }
                 return inner.map { dest.appendingPathComponent($0) }
             } done: { urls in urls.forEach { NSWorkspace.shared.open($0) } }
             return
@@ -2957,7 +2968,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     fileprivate func dragBegan(rows: [Int]) {
         guard let archive, let folder else { return ArchiveDrag.current = nil }
         let inner = rows.compactMap { folder.item(row: UInt32($0)).map { archive.place.child($0.name) } }
-        ArchiveDrag.current = inner.isEmpty ? nil : ArchiveDrag.Members(archive: archive.archive, inner: inner)
+        ArchiveDrag.current = inner.isEmpty ? nil : ArchiveDrag.Members(archive: archive.archive, inner: inner, url: archive.place.archive)
     }
 
     // MARK: Quick Look

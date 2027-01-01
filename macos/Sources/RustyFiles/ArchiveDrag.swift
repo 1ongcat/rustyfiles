@@ -10,6 +10,13 @@ enum ArchiveDrag {
     struct Members: Sendable {
         let archive: Archive
         let inner: [String]
+        let url: URL?
+
+        init(archive: Archive, inner: [String], url: URL? = nil) {
+            self.archive = archive
+            self.inner = inner
+            self.url = url
+        }
     }
 
     /// The drag under way from an archive, while it lasts.
@@ -37,7 +44,15 @@ enum ArchiveDrag {
         guard let m = current else { return }
         Task.detached(priority: .userInitiated) {
             let scratch = ArchiveStore.scratchFolder()
-            let result = Result { try m.archive.extract(innerPaths: m.inner, dest: scratch.path) }
+            let result: Result<Void, Error> = Result {
+                if let url = m.url {
+                    try ArchiveStore.runWithPassword(for: url, archive: m.archive) { arc in
+                        _ = try arc.extract(innerPaths: m.inner, dest: scratch.path)
+                    }
+                } else {
+                    _ = try m.archive.extract(innerPaths: m.inner, dest: scratch.path)
+                }
+            }
             await MainActor.run {
                 switch result {
                 case .success:

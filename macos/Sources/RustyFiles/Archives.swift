@@ -74,6 +74,71 @@ enum ArchiveStore {
         return field.stringValue
     }
 
+    /// Runs `work` on an archive, prompting for a password and reopening if `ArchiveError.PasswordNeeded`
+    /// is thrown. A ZIP's directory can be listed without its password, so the error only arrives on
+    /// extraction (issue #4021 case 3).
+    nonisolated static func runWithPassword<T>(
+        for url: URL,
+        archive initial: Archive? = nil,
+        _ work: (Archive) throws -> T
+    ) throws -> T {
+        var current: Archive? = initial
+        var triedStored = false
+        var wrong = false
+        while true {
+            do {
+                let a: Archive
+                if let existing = current {
+                    a = existing
+                } else {
+                    let pw = DispatchQueue.main.sync { MainActor.assumeIsolated { password(for: url) } }
+                    let opened = try Archive.open(path: url.path, password: pw)
+                    DispatchQueue.main.async { MainActor.assumeIsolated { store(opened, for: url) } }
+                    current = opened
+                    a = opened
+                }
+                return try work(a)
+            } catch ArchiveError.PasswordNeeded {
+                if !triedStored {
+                    triedStored = true
+                    let saved = DispatchQueue.main.sync { MainActor.assumeIsolated { password(for: url) } }
+                    if let saved, !saved.isEmpty {
+                        do {
+                            let reopened = try Archive.open(path: url.path, password: saved)
+                            DispatchQueue.main.async { MainActor.assumeIsolated { store(reopened, for: url) } }
+                            current = reopened
+                            wrong = true
+                            continue
+                        } catch ArchiveError.PasswordNeeded {
+                            wrong = true
+                        }
+                    }
+                }
+                guard ProcessInfo.processInfo.environment["RF_SELFTEST"] == nil else {
+                    throw FileOps.Failure(message: String(localized: "“\(url.lastPathComponent)” needs a password."))
+                }
+                let pw: String? = DispatchQueue.main.sync {
+                    MainActor.assumeIsolated {
+                        let win = NSApp.keyWindow ?? NSApp.mainWindow
+                        return askPassword(for: url, in: win, wrong: wrong)
+                    }
+                }
+                guard let pw else {
+                    throw FileOps.Failure(message: String(localized: "“\(url.lastPathComponent)” needs a password."))
+                }
+                DispatchQueue.main.sync { MainActor.assumeIsolated { setPassword(pw, for: url) } }
+                wrong = true
+                do {
+                    let reopened = try Archive.open(path: url.path, password: pw)
+                    DispatchQueue.main.async { MainActor.assumeIsolated { store(reopened, for: url) } }
+                    current = reopened
+                } catch ArchiveError.PasswordNeeded {
+                    current = nil
+                }
+            }
+        }
+    }
+
     /// A new, empty folder for files written out of archives (opened, previewed, copied).
     nonisolated static func scratchFolder() -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rustyfiles-archives", isDirectory: true)
