@@ -759,6 +759,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     }
 
     private func reloadItems() {
+        previewFolderGen &+= 1
         Self.volumeUsedCache.removeAll()
         computeGroups()
         listWidths = nil
@@ -2974,6 +2975,11 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     // MARK: Quick Look
 
     private var previewURLs: [URL] = []
+    /// Incremented whenever the folder's row order/contents change so Quick Look knows when to reload.
+    private var previewFolderGen: UInt64 = 0
+    /// Non-nil when QLPreviewPanel is bound directly to `folder` rows (issue #8419: arrow keys update
+    /// `currentPreviewItemIndex` in-place without calling `reloadData()`).
+    private var previewBoundFolderGen: UInt64?
 
     func toggleQuickLook() {
         guard let panel = QLPreviewPanel.shared() else { return }
@@ -2999,48 +3005,93 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         }
     }
 
+    /// True when Quick Look can bind directly to the folder's row list without risking iCloud
+    /// dataless neighbor hydration (#7622) or breaking multi-select / archive previews.
+    private var canUseFolderBackedQuickLook: Bool {
+        archive == nil && folder != nil && !isCloudFolder && selectedRows.count == 1
+    }
+
     private func refreshQuickLook() {
         if archive == nil {
             let inspectURLs = !selectedURLs.isEmpty ? selectedURLs : (url.map { [$0] } ?? [])
             PropertiesWindow.updateInspectorIfVisible(inspectURLs)
         }
         if let archive {
+            previewBoundFolderGen = nil
             previewURLs = []
             guard QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared(), panel.isVisible, panel.dataSource === self
             else { return }
             let wanted = selectedInner(archive)
             extractSelected(from: archive, preview: true) { [weak self] urls in
                 guard let self, self.archive.map({ self.selectedInner($0) }) == wanted else { return }
+                self.previewBoundFolderGen = nil
                 self.previewURLs = urls
                 panel.reloadData()
             }
             return
         }
-        // An open Quick Look panel follows selection and loads each item it is given; a dataless
-        // item handed to it is downloaded whole (issue 7622). Explicit Space-bar previews (beginQuickLook) are unchanged.
-        previewURLs = selectedURLs.filter { !Self.isOnlineOnly($0.path) }
         guard QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared(), panel.isVisible,
             panel.dataSource === self
         else { return }
+
+        if canUseFolderBackedQuickLook, let row = selectedRows.first {
+            if previewBoundFolderGen == previewFolderGen {
+                // Fast path (#8419): update index in-place so Quick Look keeps its prefetched cache.
+                if panel.currentPreviewItemIndex != row {
+                    panel.currentPreviewItemIndex = row
+                }
+            } else {
+                previewBoundFolderGen = previewFolderGen
+                previewURLs = []
+                panel.reloadData()
+                panel.currentPreviewItemIndex = row
+            }
+            return
+        }
+
+        // Multi-selection, empty selection, or cloud folder: pass explicit non-dataless URLs (#7622).
+        previewBoundFolderGen = nil
+        previewURLs = selectedURLs.filter { !Self.isOnlineOnly($0.path) }
         panel.reloadData()
     }
 
     func beginQuickLook(_ panel: QLPreviewPanel) {
-        previewURLs = archive == nil ? selectedURLs : []
-        panel.dataSource = self
-        panel.delegate = self
-        if archive != nil { DispatchQueue.main.async { self.refreshQuickLook() } }
+        if canUseFolderBackedQuickLook, let row = selectedRows.first {
+            previewBoundFolderGen = previewFolderGen
+            previewURLs = []
+            panel.dataSource = self
+            panel.delegate = self
+            panel.currentPreviewItemIndex = row
+        } else {
+            previewBoundFolderGen = nil
+            previewURLs = archive == nil ? selectedURLs : []
+            panel.dataSource = self
+            panel.delegate = self
+            if archive != nil { DispatchQueue.main.async { self.refreshQuickLook() } }
+        }
     }
 
     func endQuickLook(_ panel: QLPreviewPanel) {
+        previewBoundFolderGen = nil
+        previewURLs = []
         panel.dataSource = nil
         panel.delegate = nil
     }
 
-    func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int { previewURLs.count }
+    func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
+        if previewBoundFolderGen != nil, let folder {
+            return Int(folder.count())
+        }
+        return previewURLs.count
+    }
 
     func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> (any QLPreviewItem)! {
-        previewURLs[index] as NSURL
+        if previewBoundFolderGen != nil, let folder,
+           let path = folder.childPath(row: UInt32(index)) {
+            return URL(fileURLWithPath: path) as NSURL
+        }
+        guard index >= 0 && index < previewURLs.count else { return nil }
+        return previewURLs[index] as NSURL
     }
 
     /// Arrow keys pressed while the panel is in front still move through the list.
