@@ -30,6 +30,7 @@ use rf_core::entry::{Entry, EntryKind};
 
 use super::args::PreviewArgs;
 use super::drop::{self, Accepts, DropAction, Over, Where};use super::geometry::Mapping;
+use super::glass_icon::{self, Behind};
 use super::label;
 use super::label_halo;
 use super::label_shadow::{self, Area, LightGrid, Shadow};
@@ -248,6 +249,23 @@ impl PictureShadows {
 /// The names are a little heavier than the program's other texts: white letters over a picture look thinner than on a plain ground.
 const LABEL_WEIGHT: FontWeight = FontWeight::SEMIBOLD;
 
+/// Where a glass folder (`glass_icon`) stands: everything its picture depends on.
+#[derive(Clone, PartialEq)]
+struct GlassPlace {
+    /// The wallpaper it bends: its picture, or its colour. Neither: a live wallpaper.
+    wall: Option<ImageId>,
+    colour: Option<Rgb>,
+    at: (i32, i32),
+    side: u32,
+}
+
+/// A folder's glass picture. The one of the last place stays up until the one of the new place is made.
+struct GlassIcon {
+    have: Option<Arc<RenderImage>>,
+    asked: GlassPlace,
+    seen: u64,
+}
+
 /// A name's shadow picture (`label_halo`); none while it is being made. `seen`: the last frame that drew it.
 struct Halo {
     image: Option<Arc<RenderImage>>,
@@ -406,6 +424,9 @@ pub struct DesktopView {
     wrap: HashMap<WrapKey, Wrapped>,
     halos: HashMap<label_halo::Key, Halo>,
     halos_wanted: Vec<label_halo::Key>,
+    /// The folders of glass (`hyperglass_icons`), and the ones this frame was the first to ask for.
+    glass: HashMap<ItemId, GlassIcon>,
+    glass_wanted: Vec<(ItemId, GlassPlace)>,
     halo_frame: u64,
     /// Painted last and tested first, without changing the grid order used for keyboard navigation.
     pub(super) expanded: Option<ItemId>,
@@ -583,6 +604,8 @@ impl DesktopView {
             wrap: HashMap::new(),
             halos: HashMap::new(),
             halos_wanted: Vec::new(),
+            glass: HashMap::new(),
+            glass_wanted: Vec::new(),
             halo_frame: 0,
             expanded: None,
             label_layout: HashMap::new(),
@@ -1231,6 +1254,94 @@ impl DesktopView {
         .detach();
     }
 
+    /// A plain folder's picture as HyperGlass, when the setting asks for it: `None` = this item is not drawn as glass, `Some(None)` = its
+    /// glass is being made. `at`: the icon's place on the canvas.
+    fn glass_for(&mut self, it: &DesktopItem, at: (i32, i32), frame: &Frame, cx: &mut Context<Self>) -> Option<Option<Arc<RenderImage>>> {
+        if !it.is_dir || it.is_virtual() || !cx.global::<crate::settings::Settings>().hyperglass_icons {
+            return None;
+        }
+        // (a folder with its own icon, a theme's folder picture and an icon pack are the user's choice for this very picture)
+        let dir = self.backend.as_ref()?.dir_of(it.origin)?;
+        if !self.images.update(cx, |c, cx| c.plain_folder(&dir.join(&it.name), it.modified_ms, it.attrs, cx)) {
+            return None;
+        }
+        let live = self.cover.is_some() && self.live_active;
+        // (the wallpaper is on its way: nothing for a moment, not a yellow folder that turns to glass)
+        if !live && self.wall.is_none() {
+            return Some(None);
+        }
+        let wall = self.wall.as_ref().filter(|_| !live).map(|w| (w.image.as_ref().map(|i| i.id), w.background));
+        let on_picture = |canvas: i32| (canvas as f32 * self.map.shown).round() as i32;
+        let place = GlassPlace {
+            wall: wall.and_then(|w| w.0),
+            colour: wall.filter(|w| w.0.is_none()).map(|w| w.1),
+            at: (on_picture(at.0), on_picture(at.1)),
+            side: frame.icon_px,
+        };
+        let now = self.halo_frame;
+        let icon = self.glass.entry(it.id.clone()).or_insert_with(|| GlassIcon { have: None, asked: GlassPlace { side: 0, ..place.clone() }, seen: now });
+        icon.seen = now;
+        if icon.asked != place {
+            icon.asked = place.clone();
+            self.glass_wanted.push((it.id.clone(), place));
+        }
+        Some(icon.have.clone())
+    }
+
+    /// Makes the glass folders this frame was the first to ask for, and lets go of the ones no item uses any more. Called before
+    /// `make_halos`, which ends the frame both count by.
+    fn make_glass(&mut self, cx: &mut Context<Self>) {
+        let now = self.halo_frame;
+        let gone: Vec<_> = self.glass.extract_if(|_, g| g.seen != now).filter_map(|(_, g)| g.have).collect();
+        if !gone.is_empty() {
+            cx.defer(move |cx| gone.into_iter().for_each(|i| cx.drop_image(i, None)));
+        }
+        if self.glass_wanted.is_empty() {
+            return;
+        }
+        let wanted = std::mem::take(&mut self.glass_wanted);
+        let wall = self.wall.as_ref().and_then(|w| w.image.clone());
+        let scale = self.map.window_scale;
+        cx.spawn(async move |this, cx| {
+            let made = cx
+                .background_spawn(async move {
+                    let picture = wall.as_ref().and_then(|w| Some((w.id, w.as_bytes(0)?, w.size(0))));
+                    let mut shape: Option<(u32, glass_icon::Shape)> = None;
+                    let mut made = Vec::with_capacity(wanted.len());
+                    for (id, place) in wanted {
+                        // (all the icons of a desktop have one size)
+                        if shape.as_ref().is_none_or(|(side, _)| *side != place.side) {
+                            shape = Some((place.side, glass_icon::Shape::new(place.side, scale)));
+                        }
+                        let Some((_, shape)) = &shape else { continue };
+                        let behind = match (picture.filter(|p| Some(p.0) == place.wall), place.colour) {
+                            (Some((_, data, size)), _) => Behind::Picture { data, width: size.width.0 as u32, height: size.height.0 as u32, at: place.at },
+                            (None, Some(colour)) => Behind::Colour(colour),
+                            (None, None) => Behind::Unseen,
+                        };
+                        if let Some(image) = to_render_image(&glass_icon::draw(shape, behind)) {
+                            made.push((id, place, image));
+                        }
+                    }
+                    made
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                let mut old = Vec::new();
+                for (id, place, image) in made {
+                    match v.glass.get_mut(&id) {
+                        // (moved again, or gone, while it was being made)
+                        Some(g) if g.asked == place => old.extend(g.have.replace(image)),
+                        _ => {}
+                    }
+                }
+                cx.defer(move |cx| old.into_iter().for_each(|i| cx.drop_image(i, None)));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// The names that keep to their own cell in this frame, because the extra room of a one-line name would run into a neighbour's.
     fn crowded_names(&mut self, order: &[(usize, DesktopItem)], frame: &Frame, window: &Window) -> BTreeSet<ItemId> {
         let tl = frame.tl;
@@ -1348,7 +1459,12 @@ impl DesktopView {
         let (icon_x, icon_y) = (tl.icon_at().0, bounds.icon_y);
         let icon_l = frame.icon_px as f32 / self.map.window_scale;
 
-        let image = self.icon_for(it, frame, cx);
+        let glass = self.glass_for(it, (bounds.rect.left + icon_x as i32, bounds.rect.top + icon_y as i32), frame, cx);
+        let waits_for_glass = matches!(glass, Some(None));
+        let image = match glass {
+            Some(image) => image,
+            None => self.icon_for(it, frame, cx),
+        };
         if let (true, Some(im)) = (ghost, &image) {
             // (a one-line name may stand out on both sides, as `one_line_w` lets it)
             let out = 2 * (tl.text_pad + tl.margin);
@@ -1368,6 +1484,8 @@ impl DesktopView {
         }
         let visual: AnyElement = match image {
             Some(im) => img(im).size(px(icon_l)).object_fit(ObjectFit::Contain).into_any_element(),
+            // (a moment without a picture, not a stand-in that flashes)
+            None if waits_for_glass => div().size(px(icon_l)).into_any_element(),
             None => {
                 crate::shell::timing::icon_pending(&it.name);
                 Self::fallback_icon(it, icon_l, p.dark)
@@ -1746,6 +1864,7 @@ impl Render for DesktopView {
             }
             crate::shell::timing::frame_done(order.len());
             self.update_label_shadows(cx);
+            self.make_glass(cx);
             self.make_halos(cx);
             // where the grabbed icon would land, outlined, unless the pointer is over something that takes the files
             if let (Some(d), Some(g)) = (self.drag.as_ref(), self.grid.as_ref())
