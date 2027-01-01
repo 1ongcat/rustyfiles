@@ -202,7 +202,8 @@ impl Nearby {
         let client = tls::client_config(&me).map_err(net)?;
         let endpoint = {
             let _guard = rt.enter();
-            quinn::Endpoint::server(server, SocketAddr::from((if config.local_only { [127, 0, 0, 1] } else { [0, 0, 0, 0] }, config.port))).map_err(|e| NearbyError::Network(e.to_string()))?
+            let bind_addr = SocketAddr::from((if config.local_only { [127, 0, 0, 1] } else { [0, 0, 0, 0] }, config.port));
+            bind_quic_endpoint(server, bind_addr).map_err(|e| NearbyError::Network(e.to_string()))?
         };
         let inner = Arc::new(Inner {
             trust: Mutex::new(trust::TrustStore::load(&dir)),
@@ -801,6 +802,70 @@ fn usable_addrs(addrs: &[IpAddr], port: u16, endpoint_v6: bool) -> Vec<SocketAdd
     let mut addrs: Vec<IpAddr> = addrs.iter().copied().filter(|a| endpoint_v6 || a.is_ipv4()).collect();
     addrs.sort_by_key(|a| a.is_ipv6());
     addrs.into_iter().map(|a| SocketAddr::new(a, port)).collect()
+}
+
+/// Binds the QUIC UDP endpoint and, on macOS, applies XNU socket tuning
+/// (`SO_NOADDRERR` fast-fail on Wi-Fi/VPN switches, `SO_NOSIGPIPE`,
+/// `SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_AV` for WMM QoS, and 4 MiB buffers).
+fn bind_quic_endpoint(
+    server: quinn::ServerConfig,
+    addr: SocketAddr,
+) -> std::io::Result<quinn::Endpoint> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{c_int, c_void};
+        use std::os::fd::AsRawFd;
+
+        const SOL_SOCKET: c_int = 0xffff;
+        const SO_SNDBUF: c_int = 0x1001;
+        const SO_RCVBUF: c_int = 0x1002;
+        const SO_NOSIGPIPE: c_int = 0x1022;
+        const SO_NOADDRERR: c_int = 0x1023;
+        const SO_NET_SERVICE_TYPE: c_int = 0x1116;
+        const NET_SERVICE_TYPE_AV: c_int = 6;
+
+        // SAFETY: Standard Darwin libSystem `setsockopt(2)`.
+        unsafe extern "C" {
+            fn setsockopt(
+                socket: c_int,
+                level: c_int,
+                option_name: c_int,
+                option_value: *const c_void,
+                option_len: u32,
+            ) -> c_int;
+        }
+
+        let socket = std::net::UdpSocket::bind(addr)?;
+        let fd = socket.as_raw_fd();
+        let set_i32 = |opt: c_int, val: c_int| {
+            // SAFETY: `val` is a valid `c_int` matching `size_of::<c_int>()`.
+            unsafe {
+                let _ = setsockopt(
+                    fd,
+                    SOL_SOCKET,
+                    opt,
+                    (&raw const val).cast::<c_void>(),
+                    std::mem::size_of::<c_int>() as u32,
+                );
+            }
+        };
+        set_i32(SO_NOSIGPIPE, 1);
+        set_i32(SO_NOADDRERR, 1);
+        set_i32(SO_NET_SERVICE_TYPE, NET_SERVICE_TYPE_AV);
+        set_i32(SO_SNDBUF, 4 * 1024 * 1024);
+        set_i32(SO_RCVBUF, 4 * 1024 * 1024);
+
+        quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(server),
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        quinn::Endpoint::server(server, addr)
+    }
 }
 
 #[cfg(test)]

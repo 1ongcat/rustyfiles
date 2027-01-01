@@ -553,6 +553,15 @@ final class PreviewPane: FlippedView {
                     let text = "\(stats.lineCount)\(suffix)"
                     _ = blobCache.store(key: cacheKey, data: Data(text.utf8))
                     out.append((String(localized: "Lines"), text))
+                    if let intel = analyzeTextFileIntelligence(path: url.path, maxBytes: 16 * 1024) {
+                        if let lang = intel.language {
+                            out.append((String(localized: "Language"), lang))
+                        }
+                        let linkCount = intel.urlCount + intel.emailCount
+                        if linkCount > 0 {
+                            out.append((String(localized: "Links"), "\(linkCount)"))
+                        }
+                    }
                 }
             }
         }

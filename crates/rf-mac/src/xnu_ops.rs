@@ -1203,6 +1203,12 @@ pub fn deduplicate_apfs_clones(root: String, min_bytes: u64) -> Result<ApfsDedup
     use std::io::Read;
     use std::os::macos::fs::MetadataExt as _;
 
+    let _nap_guard = aapl_darwin::sys::power::AppNapGuard::acquire_with_timeout(
+        "RustyFiles APFS CoW deduplication",
+        std::time::Duration::from_secs(1800),
+    )
+    .ok();
+
     const SF_DATALESS: u32 = 0x4000_0000;
     let root_path = Path::new(&root);
     let root_meta = std::fs::metadata(root_path).map_err(|e| FsError::from_io(root_path, e))?;
@@ -1499,6 +1505,11 @@ pub struct DecmpfsCompressResult {
 /// all apps remain unchanged; XNU transparently decompresses on read.
 #[uniffi::export]
 pub fn compress_file_transparent_apfs(path: String) -> Result<DecmpfsCompressResult, FsError> {
+    let _nap_guard = aapl_darwin::sys::power::AppNapGuard::acquire_with_timeout(
+        "RustyFiles APFS transparent compression",
+        std::time::Duration::from_secs(300),
+    )
+    .ok();
     let p = Path::new(&path);
     let meta = std::fs::metadata(p).map_err(|e| FsError::from_io(p, e))?;
     if !meta.is_file() {
@@ -1964,6 +1975,781 @@ pub fn sample_silicon_thermal() -> SiliconThermalSummary {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Wave 8-1: App Nap / Idle Sleep Prevention Guard (IOPMAssertion)
+// ---------------------------------------------------------------------------
+
+/// RAII handle holding a macOS `PreventUserIdleSystemSleep` IOKit assertion
+/// with a kernel-enforced safety timeout so long transfers/scans never stall.
+#[derive(uniffi::Object)]
+pub struct AppNapActivityGuard {
+    _guard: Option<aapl_darwin::sys::power::AppNapGuard>,
+}
+
+#[uniffi::export]
+impl AppNapActivityGuard {
+    /// Acquires an idle-sleep prevention assertion for up to `timeout_secs` seconds.
+    #[uniffi::constructor]
+    pub fn acquire(reason: String, timeout_secs: u64) -> Self {
+        let secs = timeout_secs.clamp(5, 7200);
+        let guard = aapl_darwin::sys::power::AppNapGuard::acquire_with_timeout(
+            &reason,
+            std::time::Duration::from_secs(secs),
+        )
+        .ok();
+        Self { _guard: guard }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self._guard.is_some()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 8-2: File Security Anatomy (Quarantine, APFS Protection Class, BSD Flags)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FileSecurityInfo {
+    pub is_quarantined: bool,
+    pub quarantine_agent: Option<String>,
+    pub quarantine_timestamp_secs: Option<u64>,
+    pub protection_class: Option<String>,
+    pub is_immutable: bool,
+    pub is_hidden: bool,
+    pub is_platform_binary: Option<bool>,
+}
+
+/// Inspects native macOS security attributes for a file or bundle:
+/// `com.apple.quarantine`, APFS `F_GETPROTECTIONCLASS`, BSD `UF_IMMUTABLE`/`UF_HIDDEN`,
+/// and Mach-O `F_GETSIGSINFO` platform binary status.
+#[uniffi::export]
+pub fn inspect_file_security(path: String) -> Option<FileSecurityInfo> {
+    use std::os::macos::fs::MetadataExt as _;
+
+    const UF_IMMUTABLE: u32 = 0x0000_0002;
+    const UF_HIDDEN: u32 = 0x0000_8000;
+
+    let p = Path::new(&path);
+    let meta = std::fs::symlink_metadata(p).ok()?;
+    let flags = meta.st_flags();
+    let is_immutable = (flags & UF_IMMUTABLE) != 0;
+    let is_hidden = (flags & UF_HIDDEN) != 0;
+
+    let quarantine_raw = aapl_io::storage::xattr::get_xattr(p, "com.apple.quarantine")
+        .ok()
+        .flatten()
+        .and_then(|b| String::from_utf8(b).ok());
+    let is_quarantined = quarantine_raw.is_some();
+    let (quarantine_agent, quarantine_timestamp_secs) = match quarantine_raw.as_deref() {
+        Some(raw) => {
+            // Format: "<flags>;<hex_timestamp>;<agent_name>;<uuid>"
+            let mut parts = raw.split(';');
+            let _qflags = parts.next();
+            let ts = parts
+                .next()
+                .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok());
+            let agent = parts
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            (agent, ts)
+        }
+        None => (None, None),
+    };
+
+    let (protection_class, is_platform_binary) = if meta.is_file() {
+        if let Ok(f) = std::fs::File::open(p) {
+            let pc = aapl_io::storage::apfs_ext::get_protection_class(&f).ok().map(|c| {
+                match c {
+                    aapl_io::storage::apfs_ext::ProtectionClass::Complete => "Class A (Complete)".to_string(),
+                    aapl_io::storage::apfs_ext::ProtectionClass::CompleteUnlessOpen => "Class B (Unless Open)".to_string(),
+                    aapl_io::storage::apfs_ext::ProtectionClass::CompleteUntilFirstUserAuth => "Class C (Until First Auth)".to_string(),
+                    aapl_io::storage::apfs_ext::ProtectionClass::None => "Class D (None)".to_string(),
+                    aapl_io::storage::apfs_ext::ProtectionClass::Other(v) => format!("Class {v}"),
+                }
+            });
+            let pb = aapl_io::storage::apfs_ext::query_fd_platform_binary(&f, 0).ok();
+            (pc, pb)
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
+    Some(FileSecurityInfo {
+        is_quarantined,
+        quarantine_agent,
+        quarantine_timestamp_secs,
+        protection_class,
+        is_immutable,
+        is_hidden,
+        is_platform_binary,
+    })
+}
+
+/// Removes `com.apple.quarantine` from `path` (and optionally recursively for `.app` bundles).
+/// Returns the number of items whose quarantine attribute was removed.
+#[uniffi::export]
+pub fn clear_quarantine_flag(path: String, recursive: bool) -> Result<u64, FsError> {
+    let root = Path::new(&path);
+    if !root.exists() {
+        return Err(FsError::NotFound { path });
+    }
+    let mut cleared = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(p) = stack.pop() {
+        match aapl_io::storage::xattr::remove_xattr(&p, "com.apple.quarantine") {
+            Ok(true) => cleared = cleared.saturating_add(1),
+            Ok(false) => {}
+            Err(e) if p == root => return Err(FsError::from_io(&p, e)),
+            Err(_) => {}
+        }
+        if recursive
+            && let Ok(meta) = std::fs::symlink_metadata(&p)
+            && meta.is_dir()
+            && let Ok(rd) = std::fs::read_dir(&p)
+        {
+            for entry in rd.flatten() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    Ok(cleared)
+}
+
+/// Atomically toggles `UF_IMMUTABLE` (Finder "Locked" flag) on `path` via APFS `FSIOC_CAS_BSDFLAGS`.
+#[uniffi::export]
+pub fn set_file_immutable(path: String, immutable: bool) -> Result<(), FsError> {
+    use std::os::macos::fs::MetadataExt as _;
+
+    const UF_IMMUTABLE: u32 = 0x0000_0002;
+    let p = Path::new(&path);
+    let f = std::fs::File::open(p).map_err(|e| FsError::from_io(p, e))?;
+    let cur = f.metadata().map_err(|e| FsError::from_io(p, e))?.st_flags();
+    let target = if immutable { cur | UF_IMMUTABLE } else { cur & !UF_IMMUTABLE };
+    if cur == target {
+        return Ok(());
+    }
+    aapl_io::storage::apfs_ext::cas_bsd_flags(&f, cur, target)
+        .map(|_| ())
+        .map_err(|e| FsError::from_io(p, e))
+}
+
+// ---------------------------------------------------------------------------
+// Wave 8-3: Touch ID / LocalAuthentication Biometric Gate
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct BiometryStatus {
+    pub available: bool,
+    pub biometry_kind: String,
+    pub secure_enclave_supported: bool,
+}
+
+/// Non-interactively probes macOS `LocalAuthentication` biometry capabilities.
+#[uniffi::export]
+pub fn probe_biometry_status() -> BiometryStatus {
+    let res = aapl_io::security::local_auth::probe(
+        &aapl_io::security::local_auth::LocalAuthProbeOptions::default(),
+    );
+    match res {
+        Ok(r) => {
+            let biometry_kind = match r.biometry_type.as_str() {
+                "touchID" => "Touch ID".to_string(),
+                "faceID" => "Face ID".to_string(),
+                "opticID" => "Optic ID".to_string(),
+                _ => "Passcode".to_string(),
+            };
+            BiometryStatus {
+                available: r.can_evaluate,
+                biometry_kind,
+                secure_enclave_supported: r.is_secure_enclave_supported,
+            }
+        }
+        Err(_) => BiometryStatus {
+            available: false,
+            biometry_kind: "Unavailable".to_string(),
+            secure_enclave_supported: false,
+        },
+    }
+}
+
+/// Prompts the user for Touch ID / macOS login password via `LAContext`.
+#[uniffi::export]
+pub fn authenticate_device_owner(reason: String) -> Result<(), FsError> {
+    aapl_io::security::local_auth::authenticate(
+        aapl_io::security::local_auth::AuthPolicy::DeviceOwnerAuthentication,
+        &reason,
+    )
+    .map_err(|e| FsError::Other {
+        path: String::new(),
+        message: e.to_string(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Wave 8-4: Block Storage I/O Telemetry & AppleSmartBattery Power Telemetry
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct BlockStorageSummary {
+    pub driver_count: u32,
+    pub bytes_read: u64,
+    pub bytes_written: u64,
+    pub reads: u64,
+    pub writes: u64,
+    pub avg_read_latency_us: u64,
+    pub avg_write_latency_us: u64,
+    pub io_errors: u64,
+}
+
+/// Samples aggregated physical block storage I/O & latency counters via `IOBlockStorageDriver`.
+#[uniffi::export]
+pub fn sample_block_storage_summary() -> Option<BlockStorageSummary> {
+    let totals = aapl_io::storage::block_stats::sample_block_storage_totals().ok()?;
+    if totals.driver_count == 0 {
+        return None;
+    }
+    let avg_read_latency_us = if totals.reads > 0 {
+        (totals.total_read_time_ns / totals.reads) / 1000
+    } else {
+        0
+    };
+    let avg_write_latency_us = if totals.writes > 0 {
+        (totals.total_write_time_ns / totals.writes) / 1000
+    } else {
+        0
+    };
+    Some(BlockStorageSummary {
+        driver_count: totals.driver_count as u32,
+        bytes_read: totals.bytes_read,
+        bytes_written: totals.bytes_written,
+        reads: totals.reads,
+        writes: totals.writes,
+        avg_read_latency_us,
+        avg_write_latency_us,
+        io_errors: totals.errors_read.saturating_add(totals.errors_write),
+    })
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct PowerBatterySummary {
+    pub external_connected: bool,
+    pub is_charging: bool,
+    pub current_capacity_pct: Option<u32>,
+    pub health_pct: Option<f64>,
+    pub cycle_count: Option<u32>,
+    pub temperature_c: Option<f64>,
+    pub system_load_watts: Option<f64>,
+    pub adapter_watts: Option<u32>,
+}
+
+/// Samples rootless `AppleSmartBattery` health, cycle count, adapter wattage, and system load.
+/// Returns `None` on desktop Macs without a battery service.
+#[uniffi::export]
+pub fn sample_power_battery() -> Option<PowerBatterySummary> {
+    let tel = aapl_darwin::sys::power::read_smart_battery_telemetry().ok()?;
+    Some(PowerBatterySummary {
+        external_connected: tel.battery.external_connected.unwrap_or(false),
+        is_charging: tel.battery.is_charging.unwrap_or(false),
+        current_capacity_pct: tel.battery.current_capacity_pct.and_then(|v| u32::try_from(v).ok()),
+        health_pct: tel.battery.health_pct,
+        cycle_count: tel.battery.cycle_count.and_then(|v| u32::try_from(v).ok()),
+        temperature_c: tel.battery.temperature_c,
+        system_load_watts: tel.power_telemetry.system_load_mw.map(|mw| mw as f64 / 1000.0),
+        adapter_watts: tel.adapter.and_then(|a| a.watts).and_then(|w| u32::try_from(w).ok()),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Wave 8-5: Offline Text Intelligence (NaturalLanguage + NSDataDetector)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct TextIntelligenceSummary {
+    pub language: Option<String>,
+    pub url_count: u32,
+    pub email_count: u32,
+    pub phone_count: u32,
+    pub date_count: u32,
+    pub sample_links: Vec<String>,
+    pub entities: Vec<String>,
+}
+
+/// Offline Apple `NaturalLanguage` + `NSDataDetector` analysis on a UTF-8 text file
+/// (bounded to `max_bytes`, capped at 64 KiB for instant preview/properties latency).
+#[uniffi::export]
+pub fn analyze_text_file_intelligence(path: String, max_bytes: u64) -> Option<TextIntelligenceSummary> {
+    use aapl_silicon::compute::data_detector::{CheckingTypes, DetectedKind, detect};
+    use aapl_silicon::compute::nl_tagger::{detect_language, extract_named_entities};
+    use std::io::Read;
+
+    let p = Path::new(&path);
+    let mut f = std::fs::File::open(p).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    let cap = (max_bytes.min(64 * 1024) as usize).max(1024);
+    let mut buf = vec![0u8; cap.min(meta.len() as usize)];
+    let n = f.read(&mut buf).ok()?;
+    buf.truncate(n);
+    if buf.contains(&0) {
+        return None;
+    }
+    let text = std::str::from_utf8(&buf).ok()?;
+    if text.trim().is_empty() {
+        return None;
+    }
+
+    let language = detect_language(text);
+    let matches = detect(text, CheckingTypes::ALL);
+    let mut url_count = 0u32;
+    let mut email_count = 0u32;
+    let mut phone_count = 0u32;
+    let mut date_count = 0u32;
+    let mut sample_links = Vec::new();
+
+    for m in matches {
+        match m.kind {
+            DetectedKind::Link => {
+                url_count = url_count.saturating_add(1);
+                if sample_links.len() < 5 && !sample_links.contains(&m.text) {
+                    sample_links.push(m.text);
+                }
+            }
+            DetectedKind::Email => {
+                email_count = email_count.saturating_add(1);
+                if sample_links.len() < 5 && !sample_links.contains(&m.text) {
+                    sample_links.push(m.text);
+                }
+            }
+            DetectedKind::PhoneNumber => phone_count = phone_count.saturating_add(1),
+            DetectedKind::Date => date_count = date_count.saturating_add(1),
+            _ => {}
+        }
+    }
+
+    let mut entities = Vec::new();
+    for ent in extract_named_entities(text) {
+        let t = ent.text.trim();
+        if t.len() >= 2 && !entities.iter().any(|e: &String| e == t) {
+            entities.push(t.to_string());
+            if entities.len() >= 8 {
+                break;
+            }
+        }
+    }
+
+    Some(TextIntelligenceSummary {
+        language,
+        url_count,
+        email_count,
+        phone_count,
+        date_count,
+        sample_links,
+        entities,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Wave 8-6: Zero-Prompt TCC Preflight Health Check
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct TccPermissionSummary {
+    pub has_app_bundle: bool,
+    pub accessibility_authorized: bool,
+    pub screen_capture_authorized: bool,
+    pub notifications_authorized: bool,
+}
+
+/// Zero-prompt macOS TCC permission status probe (never triggers system dialogs).
+#[uniffi::export]
+pub fn probe_tcc_summary() -> Option<TccPermissionSummary> {
+    let opts = aapl_io::security::tcc_preflight::TccPreflightOptions {
+        include_notifications: Some(false),
+        timeout_secs: Some(2.0),
+        accessibility_target_bundle_id: None,
+    };
+    let report = aapl_io::security::tcc_preflight::probe(&opts).ok()?;
+    Some(TccPermissionSummary {
+        has_app_bundle: report.has_app_bundle,
+        accessibility_authorized: report.accessibility.authorized,
+        screen_capture_authorized: report.screen_capture.authorized,
+        notifications_authorized: report.notifications.authorized,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Wave 9-1: Native Remote Host / NAS Pre-Flight Probe (nw_path + ICMP + TCP)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct RemoteHostProbe {
+    pub host: String,
+    pub port: u16,
+    pub resolved_ip: Option<String>,
+    pub path_satisfied: bool,
+    pub interface_kind: String,
+    pub is_expensive: bool,
+    pub is_constrained: bool,
+    pub icmp_rtt_ms: Option<f64>,
+    pub tcp_reachable: bool,
+    pub tcp_rtt_ms: Option<f64>,
+    pub tcp_mss: Option<u32>,
+    pub proxy_summary: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Pre-flight reachability & latency probe for SMB/NFS/AFP/WebDAV servers using
+/// `nw_path_evaluator`, unprivileged XNU datagram ICMP ping (`SOCK_DGRAM` + `IPPROTO_ICMP`),
+/// and XNU-tuned TCP connect + `TCP_CONNECTION_INFO` RTT/MSS inspection.
+#[uniffi::export]
+pub fn probe_remote_host(host: String, port: u16, timeout_ms: u32) -> RemoteHostProbe {
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+
+    let timeout = Duration::from_millis(u64::from(timeout_ms.clamp(200, 5000)));
+    let path_info = aapl_io::net::nw_path_eval::evaluate_endpoint_path(&host, port);
+    let path_satisfied = path_info.as_ref().is_some_and(|p| p.is_satisfied);
+    let interface_kind = path_info
+        .as_ref()
+        .map(|p| {
+            if p.uses_wired {
+                "Ethernet"
+            } else if p.uses_wifi {
+                "Wi-Fi"
+            } else if p.uses_cellular {
+                "Cellular"
+            } else if p.uses_loopback {
+                "Loopback"
+            } else {
+                "Other"
+            }
+            .to_string()
+        })
+        .unwrap_or_else(|| "Unknown".to_string());
+    let is_expensive = path_info.as_ref().is_some_and(|p| p.is_expensive);
+    let is_constrained = path_info.as_ref().is_some_and(|p| p.is_constrained);
+
+    let scheme = match port {
+        445 => "smb",
+        548 => "afp",
+        2049 => "nfs",
+        443 => "https",
+        80 => "http",
+        21 => "ftp",
+        _ => "https",
+    };
+    let proxy_url = format!("{scheme}://{host}:{port}/");
+    let proxies = aapl_io::net::pac_proxy::resolve_proxies_for_url(&proxy_url);
+    let proxy_summary = proxies.first().map(|p| match p.kind {
+        aapl_io::net::pac_proxy::PacProxyKind::Direct => "Direct".to_string(),
+        kind => match (&p.host, p.port) {
+            (Some(h), Some(pt)) => format!("{kind:?} {h}:{pt}"),
+            (Some(h), None) => format!("{kind:?} {h}"),
+            _ => format!("{kind:?}"),
+        },
+    });
+
+    let addrs: Vec<std::net::SocketAddr> = match (host.as_str(), port).to_socket_addrs() {
+        Ok(it) => it.collect(),
+        Err(e) => {
+            return RemoteHostProbe {
+                host,
+                port,
+                resolved_ip: None,
+                path_satisfied,
+                interface_kind,
+                is_expensive,
+                is_constrained,
+                icmp_rtt_ms: None,
+                tcp_reachable: false,
+                tcp_rtt_ms: None,
+                tcp_mss: None,
+                proxy_summary,
+                error: Some(format!("DNS resolve failed: {e}")),
+            };
+        }
+    };
+
+    let Some(target) = addrs.iter().find(|a| a.is_ipv4()).copied().or_else(|| addrs.first().copied()) else {
+        return RemoteHostProbe {
+            host,
+            port,
+            resolved_ip: None,
+            path_satisfied,
+            interface_kind,
+            is_expensive,
+            is_constrained,
+            icmp_rtt_ms: None,
+            tcp_reachable: false,
+            tcp_rtt_ms: None,
+            tcp_mss: None,
+            proxy_summary,
+            error: Some("No IP address resolved".to_string()),
+        };
+    };
+
+    let icmp_opts = aapl_io::net::icmp_probe::IcmpProbeOptions {
+        timeout: timeout.min(Duration::from_millis(1200)),
+        ..Default::default()
+    };
+    let icmp_rtt_ms = aapl_io::net::icmp_probe::icmp_probe(target.ip(), icmp_opts)
+        .ok()
+        .map(|r| r.rtt_us as f64 / 1000.0);
+
+    let t0 = Instant::now();
+    let (tcp_reachable, tcp_rtt_ms, tcp_mss, error) = match TcpStream::connect_timeout(&target, timeout) {
+        Ok(stream) => {
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let _ = aapl_io::net::tcp_info::tune_tcp_socket_xnu(stream.as_raw_fd(), 5, 0);
+            let info = aapl_io::net::tcp_info::inspect_tcp_connection(stream.as_raw_fd()).ok();
+            let srtt = info.as_ref().map(|i| i.srtt_ms as f64).filter(|&v| v > 0.0);
+            let mss = info.map(|i| i.maxseg).filter(|&v| v > 0);
+            (true, srtt.or(Some(elapsed_ms)), mss, None)
+        }
+        Err(e) => (false, None, None, Some(e.to_string())),
+    };
+
+    RemoteHostProbe {
+        host,
+        port,
+        resolved_ip: Some(target.ip().to_string()),
+        path_satisfied,
+        interface_kind,
+        is_expensive,
+        is_constrained,
+        icmp_rtt_ms,
+        tcp_reachable,
+        tcp_rtt_ms,
+        tcp_mss,
+        proxy_summary,
+        error,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 9-2: Wi-Fi Radio Telemetry, XNU Interface Counters & KernNetWatcher
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct WlanTelemetry {
+    pub interface_name: String,
+    pub power_on: bool,
+    pub rssi_dbm: i64,
+    pub noise_dbm: i64,
+    pub snr_db: i64,
+    pub transmit_rate_mbps: f64,
+    pub channel_number: Option<i64>,
+    pub phy_mode: String,
+    pub ssid: Option<String>,
+}
+
+/// Samples the default macOS Wi-Fi interface radio telemetry via `CoreWLAN`.
+#[uniffi::export]
+pub fn sample_wlan_telemetry() -> Option<WlanTelemetry> {
+    let w = aapl_io::net::wlan::inspect_default_wlan()?;
+    Some(WlanTelemetry {
+        interface_name: w.interface_name,
+        power_on: w.power_on,
+        rssi_dbm: w.rssi_dbm,
+        noise_dbm: w.noise_dbm,
+        snr_db: w.snr_db,
+        transmit_rate_mbps: w.transmit_rate_mbps,
+        channel_number: w.channel_number,
+        phy_mode: w.phy_mode,
+        ssid: w.ssid,
+    })
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct InterfaceTelemetry {
+    pub name: String,
+    pub baudrate_mbps: u64,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub rx_errors: u64,
+    pub tx_errors: u64,
+}
+
+/// Samples active macOS network interface counters via XNU `PF_ROUTE / NET_RT_IFLIST2`.
+#[uniffi::export]
+pub fn sample_network_interfaces() -> Vec<InterfaceTelemetry> {
+    let Ok(list) = aapl_io::net::xnu_net::list_interface_counters() else {
+        return Vec::new();
+    };
+    list.into_iter()
+        .filter(|c| {
+            (c.name.starts_with("en") || c.name.starts_with("utun") || c.name.starts_with("bridge"))
+                && (c.rx_bytes > 0 || c.tx_bytes > 0 || c.baudrate > 0)
+        })
+        .map(|c| InterfaceTelemetry {
+            name: c.name,
+            baudrate_mbps: c.baudrate / 1_000_000,
+            rx_bytes: c.rx_bytes,
+            tx_bytes: c.tx_bytes,
+            rx_errors: c.rx_errors,
+            tx_errors: c.tx_errors,
+        })
+        .collect()
+}
+
+/// Callback for zero-polling XNU `PF_SYSTEM` + `PF_ROUTE` network change notifications.
+#[uniffi::export(callback_interface)]
+pub trait KernNetListener: Send + Sync {
+    fn on_network_change(&self, kind: String);
+}
+
+/// Zero-polling XNU kernel network event watcher (`SYSPROTO_EVENT` + `PF_ROUTE`).
+#[derive(uniffi::Object)]
+pub struct KernNetWatcher {
+    _inner: aapl_io::net::kern_net_watch::KernNetEventWatcher,
+}
+
+#[uniffi::export]
+impl KernNetWatcher {
+    #[uniffi::constructor]
+    pub fn start(listener: Box<dyn KernNetListener>) -> Result<Self, FsError> {
+        let inner = aapl_io::net::kern_net_watch::KernNetEventWatcher::watch(
+            aapl_io::net::kern_net_watch::KernNetFilter::default(),
+            move |ev| {
+                let kind = match ev {
+                    aapl_io::net::kern_net_watch::KernNetEvent::KernelEvent { kev_subclass, .. } => {
+                        format!("kern:{kev_subclass:?}")
+                    }
+                    aapl_io::net::kern_net_watch::KernNetEvent::RouteMessage { kind, .. } => {
+                        format!("route:{kind:?}")
+                    }
+                };
+                listener.on_network_change(kind);
+            },
+        )
+        .map_err(|e| FsError::Other {
+            path: String::new(),
+            message: format!("KernNetEventWatcher failed: {e}"),
+        })?;
+        Ok(Self { _inner: inner })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 9-3: VPN / System Proxy / PAC / DHCP Network Environment Summary
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct NetworkEnvironmentSummary {
+    pub always_on_vpn_present: bool,
+    pub app_vpn_present: bool,
+    pub proxy_enabled: bool,
+    pub resolved_proxy: Option<String>,
+    pub gateway_ip: Option<String>,
+    pub dns_servers: Vec<String>,
+    pub domain_name: Option<String>,
+    pub captive_portal_uri: Option<String>,
+}
+
+/// Samples system VPN presence, System Proxy / PAC resolution, and primary DHCP lease topology.
+#[uniffi::export]
+pub fn sample_network_environment(target_url: Option<String>) -> NetworkEnvironmentSummary {
+    let ne = aapl_io::net::ne_session_probe::probe_ne_session_presence();
+    let sys_proxy = aapl_io::net::system_proxy::inspect_system_proxies();
+    let proxy_enabled = sys_proxy
+        .as_ref()
+        .is_some_and(|p| p.http_enabled || p.https_enabled);
+    let resolved_proxy = target_url.as_deref().and_then(|url| {
+        aapl_io::net::pac_proxy::resolve_proxies_for_url(url)
+            .into_iter()
+            .next()
+            .map(|p| match p.kind {
+                aapl_io::net::pac_proxy::PacProxyKind::Direct => "Direct".to_string(),
+                kind => match (p.host, p.port) {
+                    (Some(h), Some(pt)) => format!("{kind:?} {h}:{pt}"),
+                    (Some(h), None) => format!("{kind:?} {h}"),
+                    _ => format!("{kind:?}"),
+                },
+            })
+    });
+    let dhcp = aapl_io::net::dhcp_topology::query_dhcp_lease(None).ok().flatten();
+    NetworkEnvironmentSummary {
+        always_on_vpn_present: ne.always_on_vpn_present,
+        app_vpn_present: ne.app_vpn_present,
+        proxy_enabled,
+        resolved_proxy,
+        gateway_ip: dhcp.as_ref().and_then(|d| d.routers.first().map(ToString::to_string)),
+        dns_servers: dhcp
+            .as_ref()
+            .map(|d| d.dns_servers.iter().map(ToString::to_string).collect())
+            .unwrap_or_default(),
+        domain_name: dhcp.as_ref().and_then(|d| d.domain_name.clone()),
+        captive_portal_uri: dhcp.and_then(|d| d.captive_portal_uri),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 9-4: XNU net_qos_guideline (#525) & Batch UDP sendmsg_x / recvmsg_x
+// ---------------------------------------------------------------------------
+
+/// Queries XNU `net_qos_guideline` (#525) to check whether the kernel recommends
+/// background traffic class (`SO_TC_BK`) for a transfer of `transfer_bytes`.
+#[uniffi::export]
+pub fn recommend_background_transfer_qos(transfer_bytes: u64, uplink: bool) -> bool {
+    let params = aapl_io::net::tcp_info::NetQosGuidelineParams {
+        transfer_size: transfer_bytes,
+        use_expensive: false,
+        uplink,
+        use_constrained: false,
+    };
+    aapl_io::net::tcp_info::query_net_qos_guideline_with_params(params).unwrap_or(false)
+}
+
+/// Sends a batch of UDP datagrams in a single XNU `sendmsg_x(2)` syscall to `host:port`
+/// and returns the number of datagrams accepted by the kernel.
+#[uniffi::export]
+pub fn send_udp_batch_xnu(
+    host: String,
+    port: u16,
+    payloads: Vec<Vec<u8>>,
+) -> Result<u32, FsError> {
+    use std::net::UdpSocket;
+    use std::os::fd::AsRawFd;
+
+    if payloads.is_empty() {
+        return Ok(0);
+    }
+    let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| FsError::Other {
+        path: String::new(),
+        message: e.to_string(),
+    })?;
+    sock.connect((host.as_str(), port)).map_err(|e| FsError::Other {
+        path: String::new(),
+        message: e.to_string(),
+    })?;
+    let slices: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+    let mut sent_total = 0usize;
+    while sent_total < slices.len() {
+        let n = aapl_io::net::batch_socket::send_batch_connected(
+            sock.as_raw_fd(),
+            &slices[sent_total..],
+            0,
+        )
+        .map_err(|e| FsError::Other {
+            path: String::new(),
+            message: e.to_string(),
+        })?;
+        if n == 0 {
+            break;
+        }
+        sent_total += n;
+    }
+    Ok(sent_total as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2336,5 +3122,104 @@ mod tests {
         assert!(thermal.gpu_model.is_some() || thermal.max_temp_c.is_some());
 
         let _ = remove_path_slim(d.display().to_string());
+    }
+
+    #[test]
+    fn wave8_appnap_security_biometry_blockstats_power_and_nlp() {
+        let d = scratch("wave8");
+
+        // 1. App Nap / Idle Sleep guard acquire & drop
+        let guard = AppNapActivityGuard::acquire("rf-mac wave8 test".into(), 30);
+        assert!(guard.is_active());
+        drop(guard);
+
+        // 2. Quarantine inspect & clear + atomic UF_IMMUTABLE toggle
+        let f = d.join("download.txt");
+        std::fs::write(&f, b"Hello from https://example.com and team@apple.com on 2027-01-01.\n").unwrap();
+        set_xattr_utf8(
+            f.display().to_string(),
+            "com.apple.quarantine".into(),
+            "0081;6955a100;Safari;11111111-2222-3333-4444-555555555555".into(),
+        )
+        .unwrap();
+
+        let sec = inspect_file_security(f.display().to_string()).unwrap();
+        assert!(sec.is_quarantined);
+        assert_eq!(sec.quarantine_agent.as_deref(), Some("Safari"));
+        assert!(sec.quarantine_timestamp_secs.is_some());
+        assert!(!sec.is_immutable);
+
+        let cleared = clear_quarantine_flag(f.display().to_string(), false).unwrap();
+        assert_eq!(cleared, 1);
+        let sec2 = inspect_file_security(f.display().to_string()).unwrap();
+        assert!(!sec2.is_quarantined);
+
+        set_file_immutable(f.display().to_string(), true).unwrap();
+        assert!(inspect_file_security(f.display().to_string()).unwrap().is_immutable);
+        set_file_immutable(f.display().to_string(), false).unwrap();
+        assert!(!inspect_file_security(f.display().to_string()).unwrap().is_immutable);
+
+        // 3. Biometry status probe (non-interactive)
+        let bio = probe_biometry_status();
+        assert!(!bio.biometry_kind.is_empty());
+
+        // 4. Physical block storage I/O stats & battery telemetry
+        let blk = sample_block_storage_summary();
+        assert!(blk.is_some_and(|b| b.driver_count >= 1));
+        let _bat = sample_power_battery();
+
+        // 5. Offline NaturalLanguage + NSDataDetector text intelligence
+        let intel = analyze_text_file_intelligence(f.display().to_string(), 8192).unwrap();
+        assert!(intel.url_count >= 1 || intel.email_count >= 1);
+        assert!(!intel.sample_links.is_empty());
+
+        let _ = remove_path_slim(d.display().to_string());
+    }
+
+    #[test]
+    fn wave9_network_probe_wlan_env_qos_and_batch() {
+        use std::net::{TcpListener, UdpSocket};
+        use std::os::fd::AsRawFd;
+
+        // 1. Remote host pre-flight probe against loopback TCP listener
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_thread = std::thread::spawn(move || {
+            let _ = listener.accept();
+        });
+        let probe = probe_remote_host("127.0.0.1".into(), port, 1000);
+        accept_thread.join().unwrap();
+        assert_eq!(probe.resolved_ip.as_deref(), Some("127.0.0.1"));
+        assert!(probe.tcp_reachable);
+        assert!(probe.tcp_rtt_ms.is_some());
+
+        // 2. Wi-Fi telemetry & XNU interface counters
+        let _wlan = sample_wlan_telemetry();
+        let ifaces = sample_network_interfaces();
+        assert!(!ifaces.is_empty());
+
+        // 3. VPN / Proxy / DHCP network environment summary
+        let env = sample_network_environment(Some("https://example.com".into()));
+        assert!(env.resolved_proxy.is_some());
+
+        // 4. XNU net_qos_guideline + sendmsg_x / recvmsg_x batch UDP roundtrip
+        let _bg = recommend_background_transfer_qos(64 * 1024 * 1024, true);
+        let recv_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        recv_sock.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+        let udp_port = recv_sock.local_addr().unwrap().port();
+        let sent = send_udp_batch_xnu(
+            "127.0.0.1".into(),
+            udp_port,
+            vec![b"ping-1".to_vec(), b"ping-2".to_vec(), b"ping-3".to_vec()],
+        )
+        .unwrap();
+        assert_eq!(sent, 3);
+        let mut b0 = [0u8; 32];
+        let mut b1 = [0u8; 32];
+        let mut b2 = [0u8; 32];
+        let mut slots: [&mut [u8]; 3] = [&mut b0, &mut b1, &mut b2];
+        let lens = aapl_io::net::batch_socket::recv_batch(recv_sock.as_raw_fd(), &mut slots, 0).unwrap();
+        assert!(!lens.is_empty());
+        assert!(b0[..lens[0]].starts_with(b"ping-"));
     }
 }

@@ -4,13 +4,23 @@ import Network
 
 /// This Mac's network link, told to Ferry so other devices can guess a transfer's speed before
 /// anything has been measured: the kind from the path the system uses, the rate from Wi-Fi's
-/// current transmit rate or the wired interface's link speed. Read again when the network
-/// changes and every 30 s (Wi-Fi's rate drifts), as the Windows app reads its link.
+/// current transmit rate or the wired interface's link speed. Driven by NWPathMonitor plus a
+/// zero-polling XNU `PF_SYSTEM` + `PF_ROUTE` kernel event watcher for instant interface/route
+/// change detection, with a 30 s fallback refresh for Wi-Fi rate drift.
 @MainActor
 final class LinkMonitor {
     static let shared = LinkMonitor()
 
+    private final class KernelBridge: KernNetListener, @unchecked Sendable {
+        func onNetworkChange(kind: String) {
+            Task { @MainActor in
+                LinkMonitor.shared.report()
+            }
+        }
+    }
+
     private let monitor = NWPathMonitor()
+    private var kernWatcher: KernNetWatcher?
     private var timer: Timer?
     private var path: NWPath?
     private var running = false
@@ -25,6 +35,7 @@ final class LinkMonitor {
             }
         }
         monitor.start(queue: .main)
+        kernWatcher = try? KernNetWatcher.start(listener: KernelBridge())
         timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { _ in
             MainActor.assumeIsolated { LinkMonitor.shared.report() }
         }
@@ -34,6 +45,7 @@ final class LinkMonitor {
         guard running else { return }
         running = false
         monitor.cancel()
+        kernWatcher = nil
         timer?.invalidate()
         timer = nil
     }
@@ -42,7 +54,9 @@ final class LinkMonitor {
     func current() -> (FerryLink, UInt32) {
         guard let path, path.status == .satisfied else { return (.unknown, 0) }
         if path.usesInterfaceType(.wifi) {
-            let rate = CWWiFiClient.shared().interface()?.transmitRate() ?? 0
+            let rate = sampleWlanTelemetry()?.transmitRateMbps
+                ?? CWWiFiClient.shared().interface()?.transmitRate()
+                ?? 0
             return (.wifi, UInt32(max(rate, 0)))
         }
         if path.usesInterfaceType(.wiredEthernet) {

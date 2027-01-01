@@ -18,10 +18,23 @@ enum ConnectServer {
         let alert = NSAlert()
         alert.messageText = String(localized: "Connect to server")
         alert.informativeText = String(localized: "A server address, such as smb://nas.local/share, afp://, nfs://, ftp:// or https:// for WebDAV.")
-        let field = NSComboBox(frame: NSRect(x: 0, y: 26, width: 300, height: 26))
+        let field = NSComboBox(frame: NSRect(x: 0, y: 50, width: 256, height: 26))
         field.addItems(withObjectValues: recent)
         field.stringValue = recent.first ?? "smb://"
         field.completes = true
+
+        let probeLabel = NSTextField(labelWithString: "")
+        probeLabel.font = .systemFont(ofSize: 11)
+        probeLabel.textColor = .secondaryLabelColor
+        probeLabel.lineBreakMode = .byTruncatingTail
+        probeLabel.frame = NSRect(x: 0, y: 26, width: 320, height: 18)
+
+        let probeAction = ProbeAction(field: field, label: probeLabel)
+        let probeBtn = NSButton(title: String(localized: "Probe"), target: probeAction, action: #selector(ProbeAction.run))
+        probeBtn.bezelStyle = .rounded
+        probeBtn.controlSize = .small
+        probeBtn.frame = NSRect(x: 262, y: 52, width: 58, height: 22)
+
         // servers on this network (Bonjour), added to the dropdown as they answer; a spinner and a
         // line under the field say it is looking, then how many answered (Bonjour never says "done")
         let spinner = NSProgressIndicator(frame: NSRect(x: 0, y: 3, width: 16, height: 16))
@@ -31,12 +44,15 @@ enum ConnectServer {
         let status = NSTextField(labelWithString: String(localized: "Searching this network…"))
         status.font = .systemFont(ofSize: 11)
         status.textColor = .secondaryLabelColor
-        status.frame = NSRect(x: 22, y: 2, width: 278, height: 16)
-        let box = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 52))
+        status.frame = NSRect(x: 22, y: 2, width: 298, height: 16)
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 78))
         box.addSubview(field)
+        box.addSubview(probeBtn)
+        box.addSubview(probeLabel)
         box.addSubview(spinner)
         box.addSubview(status)
         alert.accessoryView = box
+        _ = probeAction
         var count = 0
         let finder = Finder { address in
             if !field.objectValues.contains(where: { ($0 as? String) == address }) {
@@ -67,6 +83,63 @@ enum ConnectServer {
         }
         recent = [text] + recent.filter { $0 != text }
         mount(url, window: window, then: open)
+    }
+
+    /// Runs a non-blocking XNU pre-flight probe (nw_path + unprivileged ICMP + TCP RTT/MSS)
+    /// against the address currently typed in the Connect to Server dialog.
+    @MainActor
+    private final class ProbeAction: NSObject {
+        private weak var field: NSComboBox?
+        private weak var label: NSTextField?
+
+        init(field: NSComboBox, label: NSTextField) {
+            self.field = field
+            self.label = label
+        }
+
+        @objc func run() {
+            guard let field, let label else { return }
+            var text = field.stringValue.trimmingCharacters(in: .whitespaces)
+            if !text.contains("://") { text = "smb://" + text }
+            guard let url = URL(string: text), let host = url.host, !host.isEmpty else {
+                label.textColor = .systemRed
+                label.stringValue = String(localized: "Enter a valid server address first.")
+                return
+            }
+            let defaultPort: UInt16 = switch url.scheme?.lowercased() {
+            case "smb": 445
+            case "afp": 548
+            case "nfs": 2049
+            case "ftp": 21
+            case "http": 80
+            default: 443
+            }
+            let port = url.port.map { UInt16(clamping: $0) } ?? defaultPort
+            label.textColor = .secondaryLabelColor
+            label.stringValue = String(localized: "Probing \(host):\(port)…")
+            DispatchQueue.global(qos: .userInitiated).async {
+                let res = probeRemoteHost(host: host, port: port, timeoutMs: 1800)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { [weak label] in
+                        guard let label else { return }
+                        if res.tcpReachable {
+                            var parts: [String] = []
+                            if let ip = res.resolvedIp { parts.append("\(ip):\(res.port)") }
+                            if let ms = res.tcpRttMs { parts.append(String(format: "TCP %.1f ms", ms)) }
+                            if let icmp = res.icmpRttMs { parts.append(String(format: "ICMP %.1f ms", icmp)) }
+                            parts.append(res.interfaceKind)
+                            if let px = res.proxySummary, px != "Direct" { parts.append(px) }
+                            label.textColor = .systemGreen
+                            label.stringValue = "✓ " + parts.joined(separator: " · ")
+                        } else {
+                            label.textColor = .systemRed
+                            let reason = res.error ?? String(localized: "Unreachable")
+                            label.stringValue = "✗ \(reason)"
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Looks for file servers announcing themselves on the local network. Scheduled in the

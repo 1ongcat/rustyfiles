@@ -386,7 +386,85 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
             card([(String(localized: "Tags"), value(tags.joined(separator: ", ")))])
         }
 
-        // a downloaded file: where it came from, and Unblock (Gatekeeper's quarantine)
+        // Native macOS Security card: Gatekeeper Quarantine (+ Touch ID clear), APFS Protection Class, Platform Binary
+        if let sec = inspectFileSecurity(path: u.path),
+           sec.isQuarantined || sec.protectionClass != nil || sec.isPlatformBinary == true
+        {
+            section(String(localized: "Security"))
+            var views: [NSView] = []
+            if sec.isQuarantined {
+                let agent = sec.quarantineAgent ?? String(localized: "Unknown app")
+                var qText = "Quarantined by \(agent)"
+                if let ts = sec.quarantineTimestampSecs {
+                    let d = ItemDisplay.date(Int64(ts * 1000), style: AppSettings.dateStyle)
+                    qText += " · \(d)"
+                }
+                let qLabel = value(qText)
+                views.append(qLabel)
+                let bio = probeBiometryStatus()
+                let btnTitle = bio.available
+                    ? String(localized: "Remove Quarantine (\(bio.biometryKind))…")
+                    : String(localized: "Remove Quarantine…")
+                let isBundle = folder || u.pathExtension.lowercased() == "app"
+                var clearBtn: NSButton?
+                let btn = button(btnTitle) { [weak self] in
+                    clearBtn?.isEnabled = false
+                    let path = u.path
+                    let needAuth = bio.available
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        if needAuth {
+                            do {
+                                try authenticateDeviceOwner(reason: "Remove macOS Quarantine from \(u.lastPathComponent)")
+                            } catch {
+                                DispatchQueue.main.async {
+                                    MainActor.assumeIsolated {
+                                        clearBtn?.isEnabled = true
+                                        qLabel.stringValue = error.localizedDescription
+                                    }
+                                }
+                                return
+                            }
+                        }
+                        let res = Result { try clearQuarantineFlag(path: path, recursive: isBundle) }
+                        DispatchQueue.main.async {
+                            MainActor.assumeIsolated {
+                                clearBtn?.isEnabled = true
+                                switch res {
+                                case .success(let count):
+                                    qLabel.stringValue = count > 0
+                                        ? "Quarantine removed (\(count) item\(count == 1 ? "" : "s"))."
+                                        : String(localized: "No quarantine attribute found.")
+                                    self?.build()
+                                case .failure(let e):
+                                    qLabel.stringValue = e.localizedDescription
+                                }
+                            }
+                        }
+                    }
+                }
+                btn.controlSize = .small
+                clearBtn = btn
+                views.append(btn)
+            }
+            var metaParts: [String] = []
+            if let pc = sec.protectionClass {
+                metaParts.append(pc)
+            }
+            if sec.isPlatformBinary == true {
+                metaParts.append("Apple Platform Binary")
+            }
+            if !metaParts.isEmpty {
+                views.append(value(metaParts.joined(separator: " · ")))
+            }
+            let col = NSStackView(views: views)
+            col.orientation = .vertical
+            col.alignment = .leading
+            col.spacing = 6
+            let c = PropertiesCard()
+            c.fill(col)
+            add(c)
+        }
+
         section(String(localized: "Comments"))
         let comment = NSTextField(string: Self.finderComment(u))
         comment.placeholderString = String(localized: "Add a Finder comment…")
@@ -570,6 +648,35 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
                 c.fill(col)
                 add(c)
             }
+
+            if !onlineOnly,
+               let sz = v?.fileSize, sz > 0, sz <= 2 * 1024 * 1024,
+               let intel = analyzeTextFileIntelligence(path: u.path, maxBytes: 32 * 1024),
+               intel.language != nil || intel.urlCount > 0 || intel.emailCount > 0 || !intel.entities.isEmpty
+            {
+                section(String(localized: "Text Intelligence"))
+                var rows: [(String, NSView)] = []
+                if let lang = intel.language {
+                    rows.append((String(localized: "Language"), value(lang)))
+                }
+                var detParts: [String] = []
+                if intel.urlCount > 0 { detParts.append("\(intel.urlCount) URL\(intel.urlCount == 1 ? "" : "s")") }
+                if intel.emailCount > 0 { detParts.append("\(intel.emailCount) email\(intel.emailCount == 1 ? "" : "s")") }
+                if intel.phoneCount > 0 { detParts.append("\(intel.phoneCount) phone\(intel.phoneCount == 1 ? "" : "s")") }
+                if intel.dateCount > 0 { detParts.append("\(intel.dateCount) date\(intel.dateCount == 1 ? "" : "s")") }
+                if !detParts.isEmpty {
+                    rows.append((String(localized: "Detected"), value(detParts.joined(separator: " · "))))
+                }
+                if !intel.sampleLinks.isEmpty {
+                    rows.append((String(localized: "Links"), value(intel.sampleLinks.prefix(3).joined(separator: "\n"))))
+                }
+                if !intel.entities.isEmpty {
+                    rows.append((String(localized: "Entities"), value(intel.entities.prefix(5).joined(separator: ", "))))
+                }
+                if !rows.isEmpty {
+                    card(rows)
+                }
+            }
         }
 
         if folder {
@@ -581,7 +688,9 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
                 let snaps = listVolumeApfsSnapshots(volumePath: u.path)
                 let remount = networkVolumeRemountUrl(path: u.path)
                 let thermal = sampleSiliconThermal()
-                if !nvmeList.isEmpty || topo != nil || watermark != nil || !snaps.isEmpty || remount != nil {
+                let blkStats = sampleBlockStorageSummary()
+                let power = samplePowerBattery()
+                if !nvmeList.isEmpty || topo != nil || watermark != nil || !snaps.isEmpty || remount != nil || blkStats != nil || power != nil {
                     section(String(localized: "Storage Health"))
                     var rows: [(String, NSView)] = []
                     if let wm = watermark {
@@ -603,6 +712,10 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
                         if d.powerOnHours > 0 { parts.append("\(d.powerOnHours)h") }
                         rows.append((d.model, value(parts.joined(separator: " · "))))
                     }
+                    if let blk = blkStats {
+                        let ioText = "R \(formatSize(bytes: blk.bytesRead)) (\(blk.avgReadLatencyUs)µs) · W \(formatSize(bytes: blk.bytesWritten)) (\(blk.avgWriteLatencyUs)µs)"
+                        rows.append((String(localized: "Block I/O"), value(ioText)))
+                    }
                     if let topo {
                         let summary = "\(topo.containerCount) containers · \(topo.volumeCount) volumes (\(topo.encryptedVolumes) encrypted)"
                         rows.append((String(localized: "APFS"), value(summary)))
@@ -613,6 +726,34 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
                     if let util = thermal.gpuUtilPct { thermParts.append("GPU \(util)%") }
                     if !thermParts.isEmpty {
                         rows.append((String(localized: "Thermal"), value(thermParts.joined(separator: " · "))))
+                    }
+                    if let p = power {
+                        var pParts: [String] = []
+                        if let pct = p.currentCapacityPct {
+                            pParts.append("\(pct)%\(p.isCharging ? " ⚡" : "")")
+                        }
+                        if let h = p.healthPct { pParts.append(String(format: "Health %.0f%%", h)) }
+                        if let cyc = p.cycleCount { pParts.append("\(cyc) cycles") }
+                        if let w = p.systemLoadWatts { pParts.append(String(format: "%.1fW", w)) }
+                        if let aw = p.adapterWatts, p.externalConnected { pParts.append("\(aw)W AC") }
+                        if !pParts.isEmpty {
+                            rows.append((String(localized: "Power"), value(pParts.joined(separator: " · "))))
+                        }
+                    }
+                    if let wlan = sampleWlanTelemetry(), wlan.powerOn {
+                        var wParts: [String] = [wlan.phyMode]
+                        if wlan.transmitRateMbps > 0 { wParts.append(String(format: "%.0f Mbps", wlan.transmitRateMbps)) }
+                        wParts.append("RSSI \(wlan.rssiDbm) dBm")
+                        wParts.append("SNR \(wlan.snrDb) dB")
+                        rows.append((String(localized: "Wi-Fi"), value(wParts.joined(separator: " · "))))
+                    }
+                    let netEnv = sampleNetworkEnvironment(targetUrl: remount)
+                    var netParts: [String] = []
+                    if let gw = netEnv.gatewayIp { netParts.append("GW \(gw)") }
+                    if let px = netEnv.resolvedProxy, px != "Direct" { netParts.append("Proxy \(px)") }
+                    if netEnv.alwaysOnVpnPresent || netEnv.appVpnPresent { netParts.append("VPN active") }
+                    if !netParts.isEmpty {
+                        rows.append((String(localized: "Network"), value(netParts.joined(separator: " · "))))
                     }
                     card(rows)
                 }
