@@ -4439,6 +4439,7 @@ impl Workspace {
         }
         let places = cx.try_global::<SessionScrolls>().map(|s| s.0.clone()).unwrap_or_default();
         for v in self.tabs[start..].iter().flat_map(|t| std::iter::once(&t.left).chain(t.right.as_ref())) {
+            v.update(cx, |v, _| v.from_session = true);
             for place in &places {
                 v.update(cx, |v, _| v.put_at_place(place));
             }
@@ -6533,7 +6534,8 @@ impl Workspace {
 
     fn handle_parent_backspace(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
         // (Backspace the user gave to a command of their own is that command's: issue 6080)
-        let enabled = cx.global::<crate::settings::Settings>().backspace_to_parent && !crate::actions::backspace_is_taken(cx);
+        let s = cx.global::<crate::settings::Settings>();
+        let enabled = s.backspace_to_parent && !crate::actions::backspace_is_taken(s);
         // Check the input before the delete action can change its value. Only the filter
         // and the focused file list may navigate; rename, address and search keep their keys.
         let recording = crate::keymap_editor::capturing(cx).is_some();
@@ -16149,15 +16151,19 @@ impl Render for Workspace {
             backdrop_layers.push(div().absolute().inset_0().bg(h).into_any_element());
         }
         if let Some(path) = bg_image {
-            backdrop_layers.push(
-                img(crate::background_picture::source(path))
-                    .absolute()
-                    .inset_0()
-                    .size_full()
-                    .object_fit(ObjectFit::Cover)
-                    .opacity(bg_opacity.clamp(0.05, 0.6))
-                    .into_any_element(),
-            );
+            if let Some(picture) = crate::background_picture::for_window(&path, window, cx) {
+                backdrop_layers.push(
+                    img(picture)
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .opacity(bg_opacity.clamp(0.05, 0.6))
+                        .into_any_element(),
+                );
+            }
+        } else {
+            crate::background_picture::clear(cx);
         }
         let frame_key = (p.dark, window.appearance());
         if self.frame_dark != Some(frame_key) {
