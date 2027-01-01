@@ -46,6 +46,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             setCoreTexts(texts: texts)
         }
         AppSettings.apply()
+        if AppSettings.followFinderPreferences && ProcessInfo.processInfo.environment["RF_SELFTEST"] == nil {
+            FinderPreferencesSync.apply()
+        }
         // RF_NOFERRY (development): a second copy of the app must not join the network as this Mac
         if ProcessInfo.processInfo.environment["RF_NOFERRY"] == nil { FerryService.shared.startIfEnabled() }
         // RF_SELFTEST (development): copies, moves, undoes and redoes in a scratch folder, prints, quits
@@ -266,6 +269,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Advanced › Keep running when the last window closes.
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if AppSettings.followFinderPreferences && ProcessInfo.processInfo.environment["RF_SELFTEST"] == nil {
+            FinderPreferencesSync.apply()
+        }
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { !AppSettings.keepRunning }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

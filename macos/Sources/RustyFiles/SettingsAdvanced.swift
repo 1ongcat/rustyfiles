@@ -13,6 +13,15 @@ extension AppSettings {
         NotificationCenter.default.post(name: .rfSettingsChanged, object: nil, userInfo: ["key": key])
     }
 
+    /// Automatically mirror matching Finder preferences on launch and activation.
+    static var followFinderPreferences: Bool {
+        get { d.bool(forKey: "followFinderPreferences") }
+        set {
+            store(newValue, "followFinderPreferences")
+            if newValue { _ = FinderPreferencesSync.apply() }
+        }
+    }
+
     static let defaultPackageExtensions = ["app", "appex", "bundle", "framework", "plugin", "prefpane", "kext", "xcodeproj", "xcworkspace", "playground", "photoslibrary", "rtfd"]
 
     static var packageExtensions: [String] {
@@ -404,6 +413,16 @@ extension SettingsContent {
                     ? [(String(localized: "Give it back to Finder"), { DefaultFileManager.giveBack() })]
                     : [(String(localized: "Make rustyfiles the default"), { DefaultFileManager.claim() })])),
             .card(
+                title: String(localized: "Import Finder preferences"),
+                detail: FinderPreferencesSync.lastStatus ?? String(localized: "Copy Finder’s extensions, hidden files, folders-first sorting, extension-change warning, status bar, and view mode into rustyfiles."),
+                icon: "download",
+                control: .buttons([(String(localized: "Import from Finder"), { FinderPreferencesSync.importInteractive() })])),
+            .card(
+                title: String(localized: "Follow Finder preferences"),
+                detail: String(localized: "Automatically keep those preferences in sync with Finder whenever rustyfiles becomes active."),
+                icon: "refresh-cw",
+                control: .toggle(get: { AppSettings.followFinderPreferences }, set: { AppSettings.followFinderPreferences = $0 })),
+            .card(
                 title: String(localized: "Shortcut that opens rustyfiles from any app"),
                 detail: String(localized: "Like Win+E on Windows: a new window at Home, whatever app is in front."), icon: "keyboard",
                 control: .choice(
@@ -520,6 +539,88 @@ enum ArchiveDefaults {
                 if let error { Log.write("default app for \(t.identifier): \(error.localizedDescription)") }
             }
         }
+    }
+}
+
+/// Reads native macOS Finder & NSGlobalDomain preferences (`com.apple.finder`) and mirrors
+/// matching settings into `AppSettings` (one-shot import or continuous follow on activation).
+@MainActor
+enum FinderPreferencesSync {
+    private static let finderDomain = "com.apple.finder" as CFString
+    private(set) static var lastStatus: String?
+
+    private static func finderBool(_ key: String) -> Bool? {
+        guard let val = CFPreferencesCopyAppValue(key as CFString, finderDomain) else { return nil }
+        if let b = val as? Bool { return b }
+        if let n = val as? NSNumber { return n.boolValue }
+        if let s = val as? String {
+            let low = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if ["1", "true", "yes"].contains(low) { return true }
+            if ["0", "false", "no"].contains(low) { return false }
+        }
+        return nil
+    }
+
+    private static func finderString(_ key: String) -> String? {
+        CFPreferencesCopyAppValue(key as CFString, finderDomain) as? String
+    }
+
+    private static func globalBool(_ key: String) -> Bool? {
+        guard let val = CFPreferencesCopyAppValue(key as CFString, kCFPreferencesAnyApplication) else { return nil }
+        if let b = val as? Bool { return b }
+        if let n = val as? NSNumber { return n.boolValue }
+        return nil
+    }
+
+    /// Syncs matching Finder preferences into `AppSettings`, returning the number of changed keys.
+    @discardableResult
+    static func apply() -> Int {
+        CFPreferencesAppSynchronize(finderDomain)
+        CFPreferencesAppSynchronize(kCFPreferencesAnyApplication)
+        var changed = 0
+
+        if let showExt = globalBool("AppleShowAllExtensions"), AppSettings.showExtensions != showExt {
+            AppSettings.showExtensions = showExt
+            changed += 1
+        }
+        if let showHidden = finderBool("AppleShowAllFiles"), AppSettings.showHidden != showHidden {
+            AppSettings.showHidden = showHidden
+            changed += 1
+        }
+        if let foldersFirst = finderBool("_FXSortFoldersFirst"), AppSettings.foldersFirst != foldersFirst {
+            AppSettings.foldersFirst = foldersFirst
+            changed += 1
+        }
+        if let warnExt = finderBool("FXEnableExtensionChangeWarning"), AppSettings.warnExtensionChange != warnExt {
+            AppSettings.warnExtensionChange = warnExt
+            changed += 1
+        }
+        if let statusBar = finderBool("ShowStatusBar"), AppSettings.showStatusBar != statusBar {
+            AppSettings.showStatusBar = statusBar
+            changed += 1
+        }
+        if let style = finderString("FXPreferredViewStyle") {
+            let mapped: ViewMode? = switch style {
+            case "Nlsv": .details
+            case "icnv": .tiles
+            case "clmv": .columns
+            case "glyv", "Flwv": .gallery
+            default: nil
+            }
+            if let mapped, AppSettings.defaultView != mapped {
+                AppSettings.defaultView = mapped
+                changed += 1
+            }
+        }
+        return changed
+    }
+
+    static func importInteractive() {
+        let count = apply()
+        lastStatus = count > 0
+            ? String(localized: "Imported \(count) updated settings from Finder.")
+            : String(localized: "RustyFiles already matches your current Finder preferences.")
+        NotificationCenter.default.post(name: .rfSettingsChanged, object: nil, userInfo: ["key": "finderSync"])
     }
 }
 
