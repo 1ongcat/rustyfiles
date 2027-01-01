@@ -541,6 +541,11 @@ final class PreviewPane: FlippedView {
                     }
                 } else if ext == "plist", let fmt = inspectPlistFormat(path: url.path) {
                     out.append((String(localized: "Plist Format"), fmt))
+                } else if ["icc", "icm"].contains(ext), let icc = inspectIccProfileFile(path: url.path) {
+                    if let desc = icc.description, !desc.isEmpty {
+                        out.append((String(localized: "Color Profile"), desc))
+                    }
+                    out.append((String(localized: "Gamut"), icc.isWideGamut ? "Wide Gamut" : "Standard"))
                 }
                 let meta = quickPropertiesRaw(url)
                 let cacheKey = "lines:\(url.path):\(meta?.fileSize ?? 0):\(meta?.contentModificationDate?.timeIntervalSince1970 ?? 0)"

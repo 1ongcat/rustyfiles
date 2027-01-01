@@ -24,6 +24,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "aapl_media"
+version = "0.1.0"
+dependencies = [
+ "objc2-color-sync",
+ "objc2-core-foundation",
+ "serde",
+]
+
+[[package]]
+name = "aapl_sched"
+version = "0.1.0"
+dependencies = [
+ "aapl_darwin",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "aapl_silicon"
 version = "0.1.0"
 dependencies = [
@@ -1547,6 +1565,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-color-sync"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "465c2f4a492208698dd4c31aa47ca7947c2520f84051b19d1cdfc70263a55c41"
+dependencies = [
+ "objc2",
+ "objc2-core-foundation",
+]
+
+[[package]]
 name = "objc2-core-foundation"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1953,6 +1981,8 @@ version = "0.8.9"
 dependencies = [
  "aapl_darwin",
  "aapl_io",
+ "aapl_media",
+ "aapl_sched",
  "aapl_silicon",
  "anyhow",
  "rayon",

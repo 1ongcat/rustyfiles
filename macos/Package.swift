@@ -23,8 +23,12 @@ let package = Package(
             linkerSettings: [
                 // The static library by full path, so the linker never picks the .dylib next to it.
                 .unsafeFlags([rustLib]),
+                .linkedFramework("Accelerate"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("AVFoundation"),
+                .linkedFramework("ColorSync"),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("ImageIO"),
                 .linkedFramework("Network"),
                 .linkedFramework("Quartz"),
                 .linkedFramework("Vision"),

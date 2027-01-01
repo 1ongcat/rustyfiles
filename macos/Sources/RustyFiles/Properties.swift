@@ -500,6 +500,34 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
                 card(rows)
             }
 
+            if !onlineOnly, ["icc", "icm"].contains(ext),
+               let icc = inspectIccProfileFile(path: u.path)
+            {
+                section(String(localized: "Color Profile"))
+                var rows: [(String, NSView)] = []
+                if let desc = icc.description, !desc.isEmpty {
+                    rows.append((String(localized: "Profile"), value(desc)))
+                }
+                var traits: [String] = []
+                traits.append(icc.isWideGamut ? "Wide Gamut" : "Standard Gamut")
+                if icc.isMatrixBased { traits.append("Matrix") }
+                if icc.isPqBased { traits.append("HDR PQ") }
+                if icc.isHlgBased { traits.append("HDR HLG") }
+                traits.append(icc.verifyOk ? "Valid ✓" : "Invalid ✗")
+                rows.append((String(localized: "ColorSync"), value(traits.joined(separator: " · "))))
+                card(rows)
+            }
+
+            if !onlineOnly, ["jpg", "jpeg", "png", "heic", "heif", "webp", "tif", "tiff", "bmp", "gif"].contains(ext),
+               let imgHash = computeImagePerceptualHash(path: u.path)
+            {
+                section(String(localized: "Perceptual Hash"))
+                card([
+                    ("dHash", value(imgHash.dhashHex)),
+                    ("pHash", value(imgHash.phashHex)),
+                ])
+            }
+
             if !onlineOnly, ext == "plist", let fmt = inspectPlistFormat(path: u.path) {
                 section(String(localized: "Property List"))
                 let status = value("Format: \(fmt)")
@@ -548,6 +576,7 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
                     ? String(localized: "Transparently compress in-place with APFS LZFSE (no .zip needed).")
                     : infoParts.joined(separator: " · "))
                 var views: [NSView] = [status]
+                var actionBtns: [NSView] = []
                 if let sz = v?.fileSize, sz > 4096, sz <= 64 * 1024 * 1024 {
                     var compBtn: NSButton?
                     let btn = button(String(localized: "Compress Transparently…")) {
@@ -578,7 +607,42 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
                     }
                     btn.controlSize = .small
                     compBtn = btn
-                    views.append(btn)
+                    actionBtns.append(btn)
+                }
+                if let sz = v?.fileSize, sz >= 256 * 1024 {
+                    var punchBtn: NSButton?
+                    let pBtn = button(String(localized: "Punch Zero Holes…")) {
+                        punchBtn?.isEnabled = false
+                        status.stringValue = String(localized: "Scanning for zero blocks (F_PUNCHHOLE)…")
+                        let path = u.path
+                        DispatchQueue.global(qos: .utility).async {
+                            let res = Result { try punchSparseZeroHoles(path: path) }
+                            DispatchQueue.main.async {
+                                MainActor.assumeIsolated {
+                                    punchBtn?.isEnabled = true
+                                    switch res {
+                                    case .success(let r):
+                                        if r.punchedHoles > 0 {
+                                            status.stringValue = "Punched \(r.punchedHoles) sparse hole\(r.punchedHoles == 1 ? "" : "s"), reclaimed \(formatSize(bytes: r.reclaimedBytes))."
+                                        } else {
+                                            status.stringValue = String(localized: "No 64 KiB+ all-zero runs found.")
+                                        }
+                                    case .failure(let e):
+                                        status.stringValue = e.localizedDescription
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    pBtn.controlSize = .small
+                    punchBtn = pBtn
+                    actionBtns.append(pBtn)
+                }
+                if !actionBtns.isEmpty {
+                    let row = NSStackView(views: actionBtns)
+                    row.orientation = .horizontal
+                    row.spacing = 8
+                    views.append(row)
                 }
                 let col = NSStackView(views: views)
                 col.orientation = .vertical
@@ -755,6 +819,8 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
                     if !netParts.isEmpty {
                         rows.append((String(localized: "Network"), value(netParts.joined(separator: " · "))))
                     }
+                    let sil = sampleSiliconTopology()
+                    rows.append((String(localized: "Silicon"), value("\(sil.pCoreCount)P+\(sil.eCoreCount)E cores · \(sil.recommendedWorkers) workers (\(sil.recommendedThrottledWorkers) throttled)")))
                     card(rows)
                 }
             } else if let vol = probeVolume(path: u.path), vol.supportsClone {
@@ -793,10 +859,37 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
                 }
                 purgeBtn.controlSize = .small
                 purgeBtn.isEnabled = !purgeStatus
+                var simBtn: NSButton?
+                let similarBtn = button(String(localized: "Find Similar Images…")) {
+                    simBtn?.isEnabled = false
+                    status.stringValue = String(localized: "Hashing images with pHash / dHash…")
+                    let path = u.path
+                    DispatchQueue.global(qos: .utility).async {
+                        let res = Result { try findSimilarImages(root: path, maxHammingDistance: 8, maxImages: 2000) }
+                        DispatchQueue.main.async {
+                            MainActor.assumeIsolated {
+                                simBtn?.isEnabled = true
+                                switch res {
+                                case .success(let r):
+                                    if r.groups.isEmpty {
+                                        status.stringValue = "Scanned \(r.scannedImages) images: no visually similar pairs found."
+                                    } else {
+                                        let totalDup = r.groups.reduce(0) { $0 + $1.memberPaths.count }
+                                        status.stringValue = "Found \(r.groups.count) similar group\(r.groups.count == 1 ? "" : "s") (\(totalDup) images across \(r.scannedImages) scanned)."
+                                    }
+                                case .failure(let e):
+                                    status.stringValue = e.localizedDescription
+                                }
+                            }
+                        }
+                    }
+                }
+                similarBtn.controlSize = .small
+                simBtn = similarBtn
                 let actions = NSStackView(views: [btn, purgeBtn])
                 actions.orientation = .horizontal
                 actions.spacing = 8
-                let col = NSStackView(views: [status, actions])
+                let col = NSStackView(views: [status, actions, similarBtn])
                 col.orientation = .vertical
                 col.alignment = .leading
                 col.spacing = 6

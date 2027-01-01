@@ -2750,6 +2750,502 @@ pub fn send_udp_batch_xnu(
     Ok(sent_total as u32)
 }
 
+// ---------------------------------------------------------------------------
+// Wave 10-1: Image Perceptual Hashing & Visual Similarity Finder (ImageIO + pHash/dHash)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ImageHashInfo {
+    pub dhash_hex: String,
+    pub phash_hex: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SimilarImageGroup {
+    pub representative_path: String,
+    pub member_paths: Vec<String>,
+    pub max_distance: u32,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SimilarImagesReport {
+    pub scanned_images: u32,
+    pub groups: Vec<SimilarImageGroup>,
+}
+
+/// Decodes any macOS ImageIO-supported image (JPEG/PNG/HEIC/WebP/TIFF/BMP/GIF)
+/// into a compact `64x64` RGBA8 bitmap via `CoreGraphics` + `ImageIO` (zero third-party crates).
+fn decode_image_rgba8_64(path: &Path) -> Option<(Vec<u8>, u32, u32)> {
+    use std::ffi::{c_void, c_char};
+    use std::os::unix::ffi::OsStrExt;
+
+    type CFRef = *const c_void;
+    const K_CF_URL_POSIX_PATH_STYLE: isize = 0;
+    const K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
+    const K_CG_BITMAP_BYTE_ORDER_32_BIG: u32 = 4 << 12;
+
+    // SAFETY: Standard public macOS CoreFoundation / CoreGraphics / ImageIO C APIs.
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: CFRef);
+        fn CFURLCreateFromFileSystemRepresentation(
+            allocator: CFRef,
+            buffer: *const u8,
+            buf_len: isize,
+            is_directory: u8,
+        ) -> CFRef;
+        fn CFDictionaryCreate(
+            allocator: CFRef,
+            keys: *const CFRef,
+            values: *const CFRef,
+            num_values: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> CFRef;
+        fn CFNumberCreate(allocator: CFRef, the_type: isize, value_ptr: *const c_void) -> CFRef;
+        static kCFBooleanTrue: CFRef;
+        static kCFTypeDictionaryKeyCallBacks: c_char;
+        static kCFTypeDictionaryValueCallBacks: c_char;
+    }
+
+    #[link(name = "ImageIO", kind = "framework")]
+    unsafe extern "C" {
+        fn CGImageSourceCreateWithURL(url: CFRef, options: CFRef) -> CFRef;
+        fn CGImageSourceCreateThumbnailAtIndex(source: CFRef, index: usize, options: CFRef) -> CFRef;
+        fn CGImageSourceCreateImageAtIndex(source: CFRef, index: usize, options: CFRef) -> CFRef;
+        static kCGImageSourceCreateThumbnailFromImageAlways: CFRef;
+        static kCGImageSourceThumbnailMaxPixelSize: CFRef;
+        static kCGImageSourceCreateThumbnailWithTransform: CFRef;
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGImageGetWidth(image: CFRef) -> usize;
+        fn CGImageGetHeight(image: CFRef) -> usize;
+        fn CGColorSpaceCreateDeviceRGB() -> CFRef;
+        fn CGBitmapContextCreate(
+            data: *mut c_void,
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bytes_per_row: usize,
+            space: CFRef,
+            bitmap_info: u32,
+        ) -> CFRef;
+        fn CGContextDrawImage(ctx: CFRef, rect: CGRect, image: CFRef);
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let _ = K_CF_URL_POSIX_PATH_STYLE;
+
+    // SAFETY: Every CF object created is checked for null and released before returning.
+    unsafe {
+        let url = CFURLCreateFromFileSystemRepresentation(
+            std::ptr::null(),
+            bytes.as_ptr(),
+            bytes.len() as isize,
+            0,
+        );
+        if url.is_null() {
+            return None;
+        }
+        let src = CGImageSourceCreateWithURL(url, std::ptr::null());
+        CFRelease(url);
+        if src.is_null() {
+            return None;
+        }
+
+        let max_px: i32 = 128;
+        let max_px_num = CFNumberCreate(std::ptr::null(), 3 /* kCFNumberSInt32Type */, (&raw const max_px).cast());
+        let keys = [
+            kCGImageSourceCreateThumbnailFromImageAlways,
+            kCGImageSourceThumbnailMaxPixelSize,
+            kCGImageSourceCreateThumbnailWithTransform,
+        ];
+        let vals = [kCFBooleanTrue, max_px_num, kCFBooleanTrue];
+        let opts = CFDictionaryCreate(
+            std::ptr::null(),
+            keys.as_ptr(),
+            vals.as_ptr(),
+            3,
+            (&raw const kCFTypeDictionaryKeyCallBacks).cast(),
+            (&raw const kCFTypeDictionaryValueCallBacks).cast(),
+        );
+
+        let mut img = CGImageSourceCreateThumbnailAtIndex(src, 0, opts);
+        if img.is_null() {
+            img = CGImageSourceCreateImageAtIndex(src, 0, std::ptr::null());
+        }
+        if !opts.is_null() {
+            CFRelease(opts);
+        }
+        if !max_px_num.is_null() {
+            CFRelease(max_px_num);
+        }
+        CFRelease(src);
+        if img.is_null() {
+            return None;
+        }
+
+        let w = CGImageGetWidth(img) as u32;
+        let h = CGImageGetHeight(img) as u32;
+        if w == 0 || h == 0 {
+            CFRelease(img);
+            return None;
+        }
+
+        let target = 64usize;
+        let mut rgba = vec![0u8; target * target * 4];
+        let cs = CGColorSpaceCreateDeviceRGB();
+        if cs.is_null() {
+            CFRelease(img);
+            return None;
+        }
+        let ctx = CGBitmapContextCreate(
+            rgba.as_mut_ptr().cast(),
+            target,
+            target,
+            8,
+            target * 4,
+            cs,
+            K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST | K_CG_BITMAP_BYTE_ORDER_32_BIG,
+        );
+        CFRelease(cs);
+        if ctx.is_null() {
+            CFRelease(img);
+            return None;
+        }
+        CGContextDrawImage(
+            ctx,
+            CGRect {
+                origin: CGPoint { x: 0.0, y: 0.0 },
+                size: CGSize { width: target as f64, height: target as f64 },
+            },
+            img,
+        );
+        CFRelease(ctx);
+        CFRelease(img);
+        Some((rgba, w, h))
+    }
+}
+
+/// Computes native perceptual hashes (`dHash` + DCT `pHash`) for an image file using
+/// `ImageIO` thumbnail decode + `aapl_silicon::compute::phash`.
+#[uniffi::export]
+pub fn compute_image_perceptual_hash(path: String) -> Option<ImageHashInfo> {
+    let p = Path::new(&path);
+    let (rgba, width, height) = decode_image_rgba8_64(p)?;
+    let dhash = aapl_silicon::compute::phash::dhash_rgba8(&rgba, 64, 64);
+    let phash = aapl_silicon::compute::phash::phash_rgba8(&rgba, 64, 64);
+    Some(ImageHashInfo {
+        dhash_hex: format!("{dhash:016x}"),
+        phash_hex: format!("{phash:016x}"),
+        width,
+        height,
+    })
+}
+
+/// Scans `root` for visually similar images (by combined `dHash` / `pHash` Hamming distance)
+/// using parallel `rayon` hashing and `ImageIO` thumbnail decoding.
+#[uniffi::export]
+pub fn find_similar_images(
+    root: String,
+    max_hamming_distance: u32,
+    max_images: u32,
+) -> Result<SimilarImagesReport, FsError> {
+    use rayon::prelude::*;
+
+    const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "heic", "heif", "webp", "tif", "tiff", "bmp", "gif"];
+    let root_path = Path::new(&root);
+    if !root_path.is_dir() {
+        return Err(FsError::NotFound { path: root });
+    }
+    let cap = (max_images as usize).clamp(2, 5000);
+    let threshold = max_hamming_distance.min(20);
+
+    let mut candidates = Vec::new();
+    let mut stack = vec![root_path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if candidates.len() >= cap {
+            break;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
+            if m.is_dir() {
+                if !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
+                    stack.push(p);
+                }
+            } else if m.is_file()
+                && let Some(ext) = p.extension().and_then(|e| e.to_str())
+                && IMAGE_EXTS.contains(&ext.to_ascii_lowercase().as_str())
+            {
+                candidates.push(p);
+                if candidates.len() >= cap {
+                    break;
+                }
+            }
+        }
+    }
+
+    let hashed: Vec<(String, u64, u64)> = candidates
+        .par_iter()
+        .filter_map(|p| {
+            let (rgba, _, _) = decode_image_rgba8_64(p)?;
+            let dh = aapl_silicon::compute::phash::dhash_rgba8(&rgba, 64, 64);
+            let ph = aapl_silicon::compute::phash::phash_rgba8(&rgba, 64, 64);
+            Some((p.display().to_string(), dh, ph))
+        })
+        .collect();
+
+    let scanned_images = hashed.len() as u32;
+    let mut visited = vec![false; hashed.len()];
+    let mut groups = Vec::new();
+
+    for i in 0..hashed.len() {
+        if visited[i] {
+            continue;
+        }
+        let mut members = vec![hashed[i].0.clone()];
+        let mut max_d = 0u32;
+        for j in (i + 1)..hashed.len() {
+            if visited[j] {
+                continue;
+            }
+            let dist_d = (hashed[i].1 ^ hashed[j].1).count_ones();
+            let dist_p = (hashed[i].2 ^ hashed[j].2).count_ones();
+            let dist = dist_d.min(dist_p);
+            if dist <= threshold {
+                visited[j] = true;
+                members.push(hashed[j].0.clone());
+                max_d = max_d.max(dist);
+            }
+        }
+        if members.len() > 1 {
+            visited[i] = true;
+            groups.push(SimilarImageGroup {
+                representative_path: members[0].clone(),
+                member_paths: members,
+                max_distance: max_d,
+            });
+        }
+    }
+
+    Ok(SimilarImagesReport { scanned_images, groups })
+}
+
+// ---------------------------------------------------------------------------
+// Wave 10-2: ICC Color Profile Inspection (aapl_media::color_sync)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct IccProfileSummary {
+    pub description: Option<String>,
+    pub is_wide_gamut: bool,
+    pub is_matrix_based: bool,
+    pub is_pq_based: bool,
+    pub is_hlg_based: bool,
+    pub verify_ok: bool,
+}
+
+/// Inspects an `.icc` or `.icm` color profile file using native Apple `ColorSync.framework`.
+#[uniffi::export]
+pub fn inspect_icc_profile_file(path: String) -> Option<IccProfileSummary> {
+    let p = Path::new(&path);
+    let meta = std::fs::metadata(p).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 32 * 1024 * 1024 {
+        return None;
+    }
+    let bytes = std::fs::read(p).ok()?;
+    let info = aapl_media::color_sync::inspect_icc_bytes(&bytes).ok()?;
+    Some(IccProfileSummary {
+        description: info.description,
+        is_wide_gamut: info.is_wide_gamut,
+        is_matrix_based: info.is_matrix_based,
+        is_pq_based: info.is_pq_based,
+        is_hlg_based: info.is_hlg_based,
+        verify_ok: info.verify_ok,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Wave 10-3: APFS Sparse Hole Punching (F_PUNCHHOLE via trim_active_file)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct HolePunchReport {
+    pub logical_bytes: u64,
+    pub punched_holes: u32,
+    pub reclaimed_bytes: u64,
+}
+
+/// Scans `path` for contiguous 64 KiB-aligned all-zero runs and punches APFS sparse holes
+/// (`F_PUNCHHOLE`) in-place, reclaiming physical disk blocks without altering logical file content.
+#[uniffi::export]
+pub fn punch_sparse_zero_holes(path: String) -> Result<HolePunchReport, FsError> {
+    use std::io::Read;
+    use std::os::macos::fs::MetadataExt as _;
+
+    const CHUNK: usize = 64 * 1024;
+    let _nap_guard = aapl_darwin::sys::power::AppNapGuard::acquire_with_timeout(
+        "RustyFiles APFS sparse hole punch",
+        std::time::Duration::from_secs(600),
+    )
+    .ok();
+
+    let p = Path::new(&path);
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(p)
+        .map_err(|e| FsError::from_io(p, e))?;
+    let meta_before = file.metadata().map_err(|e| FsError::from_io(p, e))?;
+    if !meta_before.is_file() {
+        return Err(FsError::from_io(
+            p,
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"),
+        ));
+    }
+    let logical_bytes = meta_before.len();
+    let alloc_before = meta_before.st_blocks().saturating_mul(512);
+
+    let mut buf = vec![0u8; CHUNK];
+    let mut offset = 0u64;
+    let mut zero_run_start: Option<u64> = None;
+    let mut zero_run_len = 0u64;
+    let mut punched_holes = 0u32;
+
+    loop {
+        let n = file.read(&mut buf).map_err(|e| FsError::from_io(p, e))?;
+        if n == 0 {
+            break;
+        }
+        let is_full_zero = n == CHUNK && buf.iter().all(|&b| b == 0);
+        if is_full_zero {
+            if zero_run_start.is_none() {
+                zero_run_start = Some(offset);
+            }
+            zero_run_len = zero_run_len.saturating_add(n as u64);
+        } else if let Some(start) = zero_run_start.take() {
+            if aapl_io::storage::apfs::punch_hole(&file, start, zero_run_len).is_ok() {
+                punched_holes = punched_holes.saturating_add(1);
+            }
+            zero_run_len = 0;
+        }
+        offset = offset.saturating_add(n as u64);
+    }
+
+    if let Some(start) = zero_run_start.take()
+        && zero_run_len >= CHUNK as u64
+        && aapl_io::storage::apfs::punch_hole(&file, start, zero_run_len).is_ok()
+    {
+        punched_holes = punched_holes.saturating_add(1);
+    }
+
+    let alloc_after = file
+        .metadata()
+        .map(|m| m.st_blocks().saturating_mul(512))
+        .unwrap_or(alloc_before);
+    let reclaimed_bytes = alloc_before.saturating_sub(alloc_after);
+
+    Ok(HolePunchReport {
+        logical_bytes,
+        punched_holes,
+        reclaimed_bytes,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Wave 10-4: Apple Silicon P/E-Core Topology & Gradient2 Adaptive Concurrency
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SiliconTopologySummary {
+    pub p_core_count: u32,
+    pub e_core_count: u32,
+    pub cache_line_bytes: u64,
+    pub recommended_workers: u32,
+    pub recommended_throttled_workers: u32,
+    pub cluster_names: Vec<String>,
+}
+
+/// Probes live Apple Silicon P-core / E-core cluster topology via `aapl_sched::topology`.
+#[uniffi::export]
+pub fn sample_silicon_topology() -> SiliconTopologySummary {
+    let topo = aapl_sched::topology::SiliconTopology::detect();
+    SiliconTopologySummary {
+        p_core_count: topo.p_core_count,
+        e_core_count: topo.e_core_count,
+        cache_line_bytes: topo.cache_line_bytes,
+        recommended_workers: topo.recommended_workers(false) as u32,
+        recommended_throttled_workers: topo.recommended_workers(true) as u32,
+        cluster_names: topo.cluster_names,
+    }
+}
+
+/// Latency-driven adaptive concurrency controller backed by `aapl_sched::adaptive_limit::Gradient2Limit`
+/// for smooth thumbnailing, indexing, and network-volume I/O throttling.
+#[derive(uniffi::Object)]
+pub struct AdaptiveConcurrencyLimiter {
+    inner: std::sync::Mutex<aapl_sched::adaptive_limit::Gradient2Limit>,
+}
+
+#[uniffi::export]
+impl AdaptiveConcurrencyLimiter {
+    #[uniffi::constructor]
+    pub fn new(initial: u32, min_limit: u32, max_limit: u32) -> Self {
+        let cfg = aapl_sched::adaptive_limit::Gradient2Config {
+            initial_limit: initial.max(1) as usize,
+            min_limit: min_limit.max(1) as usize,
+            max_limit: max_limit.max(min_limit.max(1)) as usize,
+            ..Default::default()
+        };
+        Self {
+            inner: std::sync::Mutex::new(aapl_sched::adaptive_limit::Gradient2Limit::new(cfg)),
+        }
+    }
+
+    pub fn current_limit(&self) -> u32 {
+        self.inner.lock().map(|g| g.limit() as u32).unwrap_or(1)
+    }
+
+    pub fn record_sample(&self, rtt_us: u64, inflight: u32) -> u32 {
+        self.inner
+            .lock()
+            .map(|mut g| g.on_sample(rtt_us.saturating_mul(1000), inflight as usize) as u32)
+            .unwrap_or(1)
+    }
+
+    pub fn short_rtt_us(&self) -> f64 {
+        self.inner.lock().map(|g| g.short_rtt_ns() / 1000.0).unwrap_or(0.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3221,5 +3717,65 @@ mod tests {
         let lens = aapl_io::net::batch_socket::recv_batch(recv_sock.as_raw_fd(), &mut slots, 0).unwrap();
         assert!(!lens.is_empty());
         assert!(b0[..lens[0]].starts_with(b"ping-"));
+    }
+
+    #[test]
+    fn wave10_phash_icc_hole_punch_and_sched() {
+        let d = scratch("wave10");
+
+        // 1. ICC ColorSync profile inspection using system Display P3 profile bytes
+        let icc_bytes = aapl_media::color_sync::system_profile_icc_bytes(
+            aapl_media::color_sync::ColorSpacePreset::DisplayP3,
+        )
+        .unwrap();
+        let icc_path = d.join("display_p3.icc");
+        std::fs::write(&icc_path, &icc_bytes).unwrap();
+        let icc = inspect_icc_profile_file(icc_path.display().to_string()).unwrap();
+        assert!(icc.is_wide_gamut);
+        assert!(icc.verify_ok);
+
+        // 2. APFS Sparse Hole Punching (F_PUNCHHOLE)
+        let sparse = d.join("disk.img");
+        let mut blob = vec![0u8; 512 * 1024];
+        blob[0..4096].fill(0xAB);
+        blob[512 * 1024 - 4096..].fill(0xCD);
+        std::fs::write(&sparse, &blob).unwrap();
+        let punch = punch_sparse_zero_holes(sparse.display().to_string()).unwrap();
+        assert_eq!(punch.logical_bytes, 512 * 1024);
+        assert!(punch.punched_holes >= 1);
+        // Logical contents must remain byte-for-byte identical.
+        assert_eq!(std::fs::read(&sparse).unwrap(), blob);
+
+        // 3. Apple Silicon topology & Gradient2 adaptive concurrency limiter
+        let topo = sample_silicon_topology();
+        assert!(topo.p_core_count + topo.e_core_count >= 1);
+        assert!(topo.recommended_workers >= 1);
+        let lim = AdaptiveConcurrencyLimiter::new(8, 2, 32);
+        assert_eq!(lim.current_limit(), 8);
+        let after_fast = lim.record_sample(500, 6);
+        assert!((2..=32).contains(&after_fast));
+
+        // 4. Image perceptual hash & similar image detection (two minimal 1x1 BMPs)
+        // 58-byte valid 1x1 24-bit BMP
+        let bmp: [u8; 58] = [
+            0x42, 0x4D, 0x3A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00, 0x00,
+            0x28, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00,
+            0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x13, 0x0B, 0x00, 0x00,
+            0x13, 0x0B, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x80,
+            0xFF, 0x00,
+        ];
+        let img1 = d.join("a.bmp");
+        let img2 = d.join("b.bmp");
+        std::fs::write(&img1, bmp).unwrap();
+        std::fs::write(&img2, bmp).unwrap();
+        let h1 = compute_image_perceptual_hash(img1.display().to_string()).unwrap();
+        assert_eq!(h1.width, 1);
+        assert_eq!(h1.dhash_hex.len(), 16);
+        let sim = find_similar_images(d.display().to_string(), 6, 100).unwrap();
+        assert_eq!(sim.scanned_images, 2);
+        assert_eq!(sim.groups.len(), 1);
+        assert_eq!(sim.groups[0].member_paths.len(), 2);
+
+        let _ = remove_path_slim(d.display().to_string());
     }
 }
