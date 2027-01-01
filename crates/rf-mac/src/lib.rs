@@ -18,6 +18,7 @@ uniffi::setup_scaffolding!();
 
 mod organize;
 mod archive;
+mod fast_index;
 mod ferry;
 mod search;
 mod rename;
@@ -28,6 +29,7 @@ mod namequery;
 mod xnu_ops;
 mod yazi_xnu;
 pub use archive::{Archive, ArchiveError, ArchiveFormat, can_make_rar, compress, is_archive, smart_extract_target};
+pub use fast_index::{FastIndex, FastIndexHit, FastIndexStatus};
 pub use yazi_xnu::{
     DdsListener, DdsSubscription, IsolatedWorker, PathTracker, ViewportPreloader,
     VnodeDirListener, VnodeDirWatcher, WorkerOutput, dds_publish, set_thread_lane_qos,

@@ -365,6 +365,7 @@ private final class HyperSearchRun: @unchecked Sendable {
     private var query: SpotlightQuery?
     private let queue = OperationQueue()
     private let extra: Set<String>
+    private let typed: String
     private let words: [String]
     private let home = NSHomeDirectory()
     private let show: ([HyperSearchRow], Bool) -> Void
@@ -381,6 +382,7 @@ private final class HyperSearchRun: @unchecked Sendable {
     init?(_ typed: String, packageExtensions: Set<String>, show: @escaping ([HyperSearchRow], Bool) -> Void) {
         guard let predicate = HyperSearchMatch.predicate(typed) else { return nil }
         extra = packageExtensions
+        self.typed = typed
         words = HyperSearchMatch.words(typed)
         self.show = show
         query = SpotlightQuery(predicate, limit: HyperSearchMatch.limit, queue: queue) { [weak self] paths, done in
@@ -388,12 +390,18 @@ private final class HyperSearchRun: @unchecked Sendable {
         }
     }
 
-    /// The apps go first on the queue, so the first list drawn has them.
+    /// The apps go first on the queue, then the optional local FastSearchIndex (~1 ms), then Spotlight.
     func start() {
         queue.addOperation { [weak self] in
             guard let self else { return }
             appNames = HyperSearchApps.current()
             take(Array(appNames.keys), apps: true, done: false)
+            if FastSearchIndex.shared.isEnabled {
+                let fastPaths = FastSearchIndex.shared.query(typed, limit: 200).map(\.path)
+                if !fastPaths.isEmpty {
+                    take(fastPaths, apps: false, done: false)
+                }
+            }
         }
         query?.start()
     }

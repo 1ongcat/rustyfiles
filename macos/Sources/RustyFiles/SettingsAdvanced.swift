@@ -506,6 +506,25 @@ extension SettingsContent {
                 detail: String(localized: "\"RustyFiles --state\" prints the open windows, their tabs' folders and the selection as JSON. Only programs of this Mac user can read it, and nothing can be changed through it."),
                 icon: "square-terminal",
                 control: .toggle(get: { AppSettings.scriptState }, set: { AppSettings.scriptState = $0 })),
+            .card(
+                title: String(localized: "Fast search index"),
+                detail: FastSearchIndex.statusDetail(),
+                icon: "search",
+                control: .toggle(get: { AppSettings.fastSearchIndex }, set: { AppSettings.fastSearchIndex = $0 })),
+            .card(
+                title: String(localized: "Indexed folders"),
+                detail: AppSettings.fastSearchRoots.joined(separator: ", "),
+                icon: "folder-search",
+                control: .buttons([
+                    (String(localized: "Add folder…"), { FastSearchIndex.addRootInteractive() }),
+                    (String(localized: "Rebuild"), { FastSearchIndex.shared.rebuild() }),
+                    (String(localized: "Reset"), { AppSettings.fastSearchRoots = [NSHomeDirectory()] }),
+                ])),
+            .card(
+                title: String(localized: "Let launchers query the search index"),
+                detail: String(localized: "\"RustyFiles --search \\\"query\\\" --limit 50\" prints matching paths, kinds, sizes and dates as JSON over a local user-only socket. Requires Fast search index."),
+                icon: "square-terminal",
+                control: .toggle(get: { AppSettings.scriptSearch }, set: { AppSettings.scriptSearch = $0 })),
             .section(String(localized: "Settings and files")),
             .card(
                 title: String(localized: "Settings file"), detail: String(localized: "Export all settings to a file, or import them from one."), icon: "file-cog",

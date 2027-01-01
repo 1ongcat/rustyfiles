@@ -21,6 +21,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Updater.start()
         Support.countStart()
         StateAPI.apply()
+        FastSearchIndex.shared.apply()
+        SearchAPI.apply()
         AppIcon.apply()
         // HyperDownload's browser host follows the installed program (and a browser installed since)
         if ProcessInfo.processInfo.environment["RF_SELFTEST"] == nil { DispatchQueue.global(qos: .utility).async { HyperDownload.registerBrowserHost() } }
