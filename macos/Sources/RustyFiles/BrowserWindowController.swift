@@ -38,6 +38,8 @@ final class BrowserTab {
     }
     var back: [URL] = []
     var forward: [URL] = []
+    /// Last scroll offset per visited folder URL so Back/Forward restores scroll position (#7947).
+    var scrollHistory: [String: CGFloat] = [:]
     var folder: Folder?
     var error: (text: String, needsAccess: Bool)?
     /// Set while the tab shows a folder inside an archive.
@@ -1204,6 +1206,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
             return openTab(url, activate: true)
         }
         saveTabState()
+        if let y = tab.scrollY { tab.scrollHistory[tab.url.absoluteString] = y }
         tab.back.append(tab.url)
         tab.forward.removeAll()
         tab.url = url
@@ -1748,10 +1751,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     @objc func goBack(_ sender: Any?) {
         guard let url = tab.back.popLast() else { return }
         saveTabState()
+        if let y = tab.scrollY { tab.scrollHistory[tab.url.absoluteString] = y }
         tab.forward.append(tab.url)
         tab.url = url
         tab.selection = []
-        tab.scrollY = nil
+        tab.scrollY = tab.scrollHistory[url.absoluteString]
         load(tab)
         refreshTabs()
     }
@@ -1759,10 +1763,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     @objc func goForward(_ sender: Any?) {
         guard let url = tab.forward.popLast() else { return }
         saveTabState()
+        if let y = tab.scrollY { tab.scrollHistory[tab.url.absoluteString] = y }
         tab.back.append(tab.url)
         tab.url = url
         tab.selection = []
-        tab.scrollY = nil
+        tab.scrollY = tab.scrollHistory[url.absoluteString]
         load(tab)
         refreshTabs()
     }

@@ -284,8 +284,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             self?.applyColumnWidths()
         }
         header.onResetWidth = { [weak self] col in
-            ColumnWidths.set(col, nil)
-            self?.applyColumnWidths()
+            self?.autoFitColumn(col)
         }
 
         message.alignment = .center
@@ -2007,6 +2006,77 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         }
     }
 
+    /// Double-clicking a column divider auto-fits the column to its content width (#7850);
+    /// double-clicking again when already fitted resets it to the default width.
+    private func autoFitColumn(_ col: ListColumn) {
+        let headerFont = NSFont.systemFont(ofSize: 11, weight: .medium)
+        let cellFont = Metrics.textSm
+        var widest = ceil((col.title as NSString).size(withAttributes: [.font: headerFont]).width) + 28
+        if let f = displayedFolder {
+            let total = Int(f.count())
+            let visible = table.rows(in: table.visibleRect)
+            let start = max(0, visible.location)
+            let end = min(total, max(start + visible.length, min(total, 200)))
+            let attrs: [NSAttributedString.Key: Any] = [.font: cellFont]
+            for row in start..<end {
+                guard let item = f.item(row: UInt32(row)) else { continue }
+                let text = autoFitText(for: col, item: item, row: row)
+                guard !text.isEmpty else { continue }
+                let extra: CGFloat = col == .status ? 42 : 24
+                let w = ceil((text as NSString).size(withAttributes: attrs).width) + extra
+                if w > widest { widest = w }
+            }
+        }
+        let minW = table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier(col.rawValue))?.minWidth ?? 60
+        let fitted = min(max(widest, minW), 480)
+        if let current = ColumnWidths.get(col), abs(current - fitted) < 2 {
+            ColumnWidths.set(col, nil)
+        } else {
+            ColumnWidths.set(col, fitted)
+        }
+        applyColumnWidths()
+    }
+
+    private func autoFitText(for col: ListColumn, item: FileItem, row: Int) -> String {
+        switch col {
+        case .name: return display.name(item)
+        case .modified: return display.date(item.modifiedMs)
+        case .created: return item.createdMs > 0 ? display.date(item.createdMs) : ""
+        case .size: return item.isDir ? "" : formatSize(bytes: item.size)
+        case .type: return display.kind(item)
+        case .tags: return (tagsByName[item.name] ?? []).joined(separator: ", ")
+        case .git: return gitByName[item.name] ?? ""
+        case .dimensions, .duration, .artist, .album, .title, .camera: return propsByName[item.name]?[col] ?? ""
+        case .folder:
+            guard let path = displayedFolder?.childPath(row: UInt32(row)) else { return "" }
+            return ((path as NSString).deletingLastPathComponent as NSString).abbreviatingWithTildeInPath
+        case .status:
+            return String(localized: "Available on this device")
+        }
+    }
+
+    private func tabRename(_ editor: NSTextView, forward: Bool) -> Bool {
+        guard let edit = renaming, archive == nil, !isGathered,
+              let folder, let url, let original = folder.item(row: UInt32(edit.row)),
+              original.name == edit.original, !editor.hasMarkedText() else { return false }
+        let stride = forward ? 1 : -1
+        var row = edit.row + stride
+        while foldedRows.contains(row) { row += stride }
+        guard row >= 0, row < Int(folder.count()), let target = folder.item(row: UInt32(row)) else { return true }
+        let value = editor.string
+        let clean = value.trimmingCharacters(in: .whitespaces)
+        guard !clean.isEmpty else { NSSound.beep(); return true }
+        if clean == edit.original {
+            endRename(commit: false)
+            selectRows(IndexSet(integer: row), scrollToFirst: true)
+            beginRename()
+        } else {
+            let next = RenameStep(directory: url, name: target.name, position: RenamePosition(target.name, utf16: 0, directory: target.isDir, fromEnd: false))
+            endRename(commit: true, movingTo: next, editorValue: value)
+        }
+        return true
+    }
+
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
         let event = NSApp.currentEvent
         let flags = event?.modifierFlags ?? []
@@ -2021,6 +2091,10 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             }
         }
         switch selector {
+        case #selector(NSResponder.insertTab(_:)):
+            return tabRename(textView, forward: true)
+        case #selector(NSResponder.insertBacktab(_:)):
+            return tabRename(textView, forward: false)
         case #selector(NSResponder.insertNewline(_:)):
             endRename(commit: true)
             return true
@@ -2385,7 +2459,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             ("scissors", String(localized: "Cut (⌘X)"), true, { [weak self] in self?.cutItems() }),
             ("copy", String(localized: "Copy (⌘C)"), true, { [weak self] in self?.copyItems() }),
             ("clipboard-paste", String(localized: "Paste (⌘V)"), Clipboard.hasFiles, { [weak self] in self?.pasteItems(into: singleDir ? urls.first : nil) }),
-            ("text-cursor-input", String(localized: "Rename (F2)"), items.count >= 1 && archive == nil, { [weak self] in self?.beginRename() }),
+            ("text-cursor-input", AppSettings.returnRenames ? String(localized: "Rename (Return)") : String(localized: "Rename (F2)"), items.count >= 1 && archive == nil, { [weak self] in self?.beginRename() }),
             ("share-2", String(localized: "Share"), true, { [weak self] in self?.shareSelected() }),
             ("trash", String(localized: "Move to Trash (⌘⌫)"), true, { [weak self] in self?.trashSelected() }),
             ("wrench", String(localized: "Properties (⌘I)"), true, { PropertiesWindow.show(urls) }),
@@ -3115,7 +3189,9 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         let chars = event.charactersIgnoringModifiers ?? ""
         switch (chars, mods) {
         case (" ", []): toggleQuickLook()
-        case ("\r", []), ("\u{3}", []): openSelected()
+        case ("\r", []), ("\u{3}", []):
+            if AppSettings.returnRenames { beginRename() } else { openSelected() }
+        case ("o", [.command]): openSelected()
         case (String(Character(UnicodeScalar(NSF2FunctionKey)!)), _): beginRename()
         case ("\u{7f}", []): onBack?()
         // Columns: → goes into the selected folder, ← back out to the parent

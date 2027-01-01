@@ -650,6 +650,9 @@ extension SettingsContent {
                 title: String(localized: "Keep the caret when renaming with arrows"), detail: String(localized: "In Details, use Up and Down to rename adjacent files. Hold Option to count from the end of the name."), icon: "keyboard",
                 control: .toggle(get: { AppSettings.renameKeepCaret }, set: { AppSettings.renameKeepCaret = $0 })),
             .card(
+                title: String(localized: "Return renames, ⌘O opens"), detail: String(localized: "Use Finder’s keyboard shortcuts: Return starts renaming the selected item, and ⌘O or ⌘↓ opens it."), icon: "keyboard",
+                control: .toggle(get: { AppSettings.returnRenames }, set: { AppSettings.returnRenames = $0 })),
+            .card(
                 title: String(localized: "Typing in a folder"), detail: String(localized: "What is typed in the search box filters this folder; Enter searches the subfolders too."), icon: "keyboard",
                 control: .choice(
                     options: [("select", String(localized: "Selects the item whose name starts with those letters")), ("filter", String(localized: "Filters this folder"))],

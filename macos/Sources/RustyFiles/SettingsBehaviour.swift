@@ -97,6 +97,12 @@ extension AppSettings {
         set { store(newValue, "renameKeepCaret") }
     }
 
+    /// Finder-style keys (#7716): Return renames the selected item, and ⌘O (or ⌘↓) opens it. Off by default.
+    static var returnRenames: Bool {
+        get { flag("returnRenames", false) }
+        set { store(newValue, "returnRenames") }
+    }
+
     /// Letters typed in a folder go to the filter box instead of selecting the item they start (Windows' type_to_filter).
     static var typeToFilter: Bool {
         get { flag("typeToFilter", false) }
