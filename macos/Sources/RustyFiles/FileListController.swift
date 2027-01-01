@@ -442,6 +442,12 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         if !urls.isEmpty { PropertiesWindow.show(urls) } else if let url { PropertiesWindow.show([url]) }
     }
 
+    func showInspector() {
+        guard archive == nil else { return }
+        let urls = selectedURLs
+        if !urls.isEmpty { PropertiesWindow.showInspector(urls) } else if let url { PropertiesWindow.showInspector([url]) }
+    }
+
     /// The pane shows the focused item: the last one clicked, else the first selected.
     func updatePreview() {
         guard previewShown, archive == nil, let folder else {
@@ -1595,6 +1601,19 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         }
     }
 
+    /// Finder's ⌃⌘N: creates a new folder in the current directory, moves the selected items into it,
+    /// and starts inline rename (with full FileUndo support).
+    func newFolderWithSelection() {
+        guard archive == nil, let dir = url, dir.isFileURL else { return }
+        let urls = selectedURLs
+        guard !urls.isEmpty else { return }
+        run { try FileOps.newFolder(with: urls, in: dir) } done: { [weak self] made in
+            let back = urls.map { (from: made.appendingPathComponent($0.lastPathComponent), to: $0) }
+            FileUndo.shared.record(.group([.moves(back), .trash([made])]), title: String(localized: "New Folder with Selection"))
+            self?.reloadSelecting([made.lastPathComponent], rename: true)
+        }
+    }
+
     func trashSelected() {
         if archive != nil { return deleteFromArchive() }
         let urls = selectedURLs
@@ -2396,11 +2415,29 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             }
         }
         if let dir = url, dir.isFileURL {
-            b.add(String(localized: "New folder with selection"), "folder-input") { [weak self] in
-                self?.run { try FileOps.newFolder(with: urls, in: dir) } done: { made in
-                    let back = urls.map { (from: made.appendingPathComponent($0.lastPathComponent), to: $0) }
-                    FileUndo.shared.record(.group([.moves(back), .trash([made])]), title: String(localized: "New Folder with Selection"))
-                    self?.reloadSelecting([made.lastPathComponent], rename: true)
+            b.add(String(localized: "New folder with selection"), "folder-input", key: "n", mods: [.command, .control]) { [weak self] in
+                self?.newFolderWithSelection()
+            }
+        }
+        if archive == nil {
+            let onlineItems = urls.filter { Self.isOnlineOnly($0.path) }
+            if !onlineItems.isEmpty {
+                b.add(String(localized: "Download Now"), "cloud-download") { [weak self] in
+                    self?.run {
+                        for u in onlineItems { try FileManager.default.startDownloadingUbiquitousItem(at: u) }
+                    } done: { [weak self] in self?.reloadSelecting([]) }
+                }
+            }
+            let localCloudItems = urls.filter { u in
+                guard !Self.isOnlineOnly(u.path) else { return false }
+                let p = u.standardizedFileURL.path
+                return p.contains("/Library/Mobile Documents/") || p.contains("/Library/CloudStorage/")
+            }
+            if !localCloudItems.isEmpty {
+                b.add(String(localized: "Remove Download"), "cloud-off") { [weak self] in
+                    self?.run {
+                        for u in localCloudItems { try FileManager.default.evictUbiquitousItem(at: u) }
+                    } done: { [weak self] in self?.reloadSelecting([]) }
                 }
             }
         }
@@ -2936,7 +2973,26 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         }
     }
 
+    /// Finder's ⌘⌥Y: opens Quick Look directly in full-screen slideshow mode.
+    func toggleQuickLookSlideshow() {
+        guard let panel = QLPreviewPanel.shared() else { return }
+        if !panel.isVisible {
+            panel.makeKeyAndOrderFront(nil)
+        }
+        DispatchQueue.main.async {
+            if let screen = NSScreen.main, !panel.isInFullScreenMode {
+                panel.enterFullScreenMode(screen, withOptions: nil)
+            } else {
+                panel.toggleFullScreen(nil)
+            }
+        }
+    }
+
     private func refreshQuickLook() {
+        if archive == nil {
+            let inspectURLs = !selectedURLs.isEmpty ? selectedURLs : (url.map { [$0] } ?? [])
+            PropertiesWindow.updateInspectorIfVisible(inspectURLs)
+        }
         if let archive {
             previewURLs = []
             guard QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared(), panel.isVisible, panel.dataSource === self

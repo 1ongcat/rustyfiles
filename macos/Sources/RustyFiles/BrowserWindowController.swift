@@ -752,6 +752,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         titleBar.strip.active = active
         titleBar.needsLayout = true
         window?.title = tab.info.title
+        window?.representedURL = tab.url.isFileURL ? tab.url : nil
     }
 
     private func saveTabState() {
@@ -1875,6 +1876,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     @objc func focusSearch(_ sender: Any?) { navBar.omnibar.mode == .filter ? navBar.omnibar.end() : navBar.omnibar.begin(.filter) }
     @objc func focusAddress(_ sender: Any?) { navBar.omnibar.begin(.path) }
     @objc func newFolder(_ sender: Any?) { list.newFolder() }
+    @objc func newFolderWithSelection(_ sender: Any?) { list.newFolderWithSelection() }
     @objc func cut(_ sender: Any?) { list.cutItems() }
     @objc func copy(_ sender: Any?) { list.copyItems() }
     /// The path of every selected item on the clipboard, one path per line (issue 7162).
@@ -1909,6 +1911,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     @objc func rename(_ sender: Any?) { list.beginRename() }
     @objc func moveToTrash(_ sender: Any?) { list.trashSelected() }
     @objc func toggleQuickLook(_ sender: Any?) { list.toggleQuickLook() }
+    @objc func toggleQuickLookSlideshow(_ sender: Any?) { list.toggleQuickLookSlideshow() }
     @objc func showDetails(_ sender: Any?) { list.setViewMode(.details) }
     @objc func showTiles(_ sender: Any?) { list.setViewMode(.tiles) }
     @objc func showCards(_ sender: Any?) { list.setViewMode(.cards) }
@@ -1918,6 +1921,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
 
     /// Properties of the selection, or of the folder shown when nothing is selected (⌘I).
     @objc func showProperties(_ sender: Any?) { list.showProperties() }
+    /// Floating dynamic Inspector following selection changes (⌘⌥I).
+    @objc func showInspector(_ sender: Any?) { list.showInspector() }
     @objc func makeAlias(_ sender: Any?) { list.makeAliasSelected() }
     @objc func ejectCurrentVolume(_ sender: Any?) { if let vol = ejectableVolume() { eject(vol) } }
 
@@ -2003,7 +2008,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         case #selector(toggleHidden(_:)):
             item.state = AppSettings.showHidden ? .on : .off
             return true
-        case #selector(showProperties(_:)): return list.archiveIsNil && list.url != nil
+        case #selector(newFolderWithSelection(_:)): return list.archiveIsNil && list.url?.isFileURL == true && !list.selectedURLs.isEmpty
+        case #selector(showProperties(_:)), #selector(showInspector(_:)): return list.archiveIsNil && list.url != nil
+        case #selector(toggleQuickLookSlideshow(_:)): return !list.selectedURLs.isEmpty
         case #selector(makeAlias(_:)): return list.archiveIsNil && !list.selectedURLs.isEmpty
         case #selector(ejectCurrentVolume(_:)): return ejectableVolume() != nil
         case #selector(togglePreviewPane(_:)):

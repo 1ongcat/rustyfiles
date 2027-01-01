@@ -17,6 +17,28 @@ import UniformTypeIdentifiers
 @MainActor
 final class PropertiesWindow: NSWindowController, NSWindowDelegate {
     private static var open: [PropertiesWindow] = []
+    /// Shared floating dynamic Inspector window (⌘⌥I) that follows selection changes live.
+    private static var inspector: PropertiesWindow?
+
+    /// Opens or focuses the floating dynamic Inspector (Finder's ⌘⌥I).
+    static func showInspector(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        if let w = inspector, w.window?.isVisible == true {
+            w.update(urls: urls)
+            w.window?.orderFront(nil)
+            return
+        }
+        let w = PropertiesWindow(urls, inspector: true)
+        inspector = w
+        w.showWindow(nil)
+        w.window?.orderFront(nil)
+    }
+
+    /// Updates the floating Inspector if it is currently visible.
+    static func updateInspectorIfVisible(_ urls: [URL]) {
+        guard !urls.isEmpty, let w = inspector, w.window?.isVisible == true else { return }
+        w.update(urls: urls)
+    }
 
     /// One window per item, or per set of items: asked again for what a window already shows,
     /// that window comes to the front instead of a second one opening over it (issue 337).
@@ -59,8 +81,9 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
     }
 
     private var urls: [URL]
-    private let pages: [Page]
+    private var pages: [Page]
     private var page: Page = .general
+    private let isInspector: Bool
     private let tabs = NSSegmentedControl()
     private let scroll = NSScrollView()
     private let stack = NSStackView()
@@ -72,19 +95,49 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
     private var diskValue = NSTextField(labelWithString: "")
     private var contentsValue = NSTextField(labelWithString: "")
 
-    private init(_ urls: [URL]) {
-        self.urls = urls
+    private static func pages(for urls: [URL]) -> [Page] {
         let single = urls.count == 1
         let isFile = single && !Self.isFolder(urls[0])
-        pages = single ? (isFile ? [.general, .permissions, .details, .hashes] : [.general, .permissions, .details]) : [.general]
+        return single ? (isFile ? [.general, .permissions, .details, .hashes] : [.general, .permissions, .details]) : [.general]
+    }
+
+    private static func title(for urls: [URL], inspector: Bool) -> String {
+        let suffix = inspector ? String(localized: "Inspector") : String(localized: "Properties")
+        return urls.count == 1
+            ? "\(FileManager.default.displayName(atPath: urls[0].path)) \(suffix)"
+            : String(localized: "\(urls.count) items \(suffix)")
+    }
+
+    private func update(urls newURLs: [URL]) {
+        guard newURLs.map({ $0.standardizedFileURL.path }) != urls.map({ $0.standardizedFileURL.path }) else { return }
+        urls = newURLs
+        let nextPages = Self.pages(for: newURLs)
+        pages = nextPages
+        if !pages.contains(page) { page = .general }
+        tabs.segmentCount = pages.count
+        for (i, p) in pages.enumerated() {
+            tabs.setLabel(p.title, forSegment: i)
+        }
+        tabs.selectedSegment = pages.firstIndex(of: page) ?? 0
+        tabs.isHidden = pages.count == 1
+        window?.title = Self.title(for: newURLs, inspector: isInspector)
+        build()
+    }
+
+    private init(_ urls: [URL], inspector: Bool = false) {
+        self.urls = urls
+        self.isInspector = inspector
+        pages = Self.pages(for: urls)
         let window = NSWindow(
             contentRect: NSRect(origin: .zero, size: Self.startSize()),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
         window.titlebarAppearsTransparent = true
         window.minSize = NSSize(width: 400, height: 360)
-        window.title = single
-            ? String(localized: "\(FileManager.default.displayName(atPath: urls[0].path)) Properties")
-            : String(localized: "\(urls.count) items Properties")
+        window.title = Self.title(for: urls, inspector: inspector)
+        if inspector {
+            window.level = .floating
+            window.hidesOnDeactivate = true
+        }
         super.init(window: window)
         window.delegate = self
         window.isReleasedWhenClosed = false
