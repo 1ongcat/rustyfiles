@@ -527,6 +527,7 @@ pub(crate) const CMN_MODTIME: u32 = 0x0000_0400;
 pub(crate) const CMN_ACCESSMASK: u32 = 0x0002_0000;
 pub(crate) const CMN_FLAGS: u32 = 0x0004_0000;
 pub(crate) const CMN_FILEID: u32 = 0x0200_0000;
+pub(crate) const CMN_ADDEDTIME: u32 = 0x1000_0000;
 pub(crate) const CMN_ERROR: u32 = 0x2000_0000;
 pub(crate) const CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
 pub(crate) const DIR_ENTRYCOUNT: u32 = 0x0000_0002;
@@ -550,6 +551,7 @@ pub(crate) struct Entry<'a> {
     pub(crate) kind: u32,
     pub(crate) crtime_ms: i64,
     pub(crate) mtime_ms: i64,
+    pub(crate) added_ms: i64,
     pub(crate) access_mask: u32,
     pub(crate) flags: u32,
     pub(crate) inode: u64,
@@ -616,6 +618,10 @@ fn parse(b: &[u8]) -> Option<Entry<'_>> {
     }
     if common & CMN_FILEID != 0 {
         e.inode = u64_at(next(8))?;
+    }
+    if common & CMN_ADDEDTIME != 0 {
+        let ts = next(16);
+        e.added_ms = timespec_to_ms(i64_at(ts)?, i64_at(ts + 8)?);
     }
     if dir & DIR_ENTRYCOUNT != 0 {
         e.dir_entries = Some(u32_at(next(4))?);

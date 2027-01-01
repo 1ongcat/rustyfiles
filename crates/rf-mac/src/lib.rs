@@ -105,6 +105,7 @@ pub enum SortColumn {
     Name,
     Modified,
     Created,
+    Added,
     Size,
     Kind,
 }
@@ -114,7 +115,7 @@ impl From<SortColumn> for SortKey {
         match c {
             SortColumn::Name => SortKey::Name,
             SortColumn::Modified => SortKey::Modified,
-            SortColumn::Created => SortKey::Created,
+            SortColumn::Created | SortColumn::Added => SortKey::Created,
             SortColumn::Size => SortKey::Size,
             SortColumn::Kind => SortKey::Type,
         }
@@ -133,6 +134,8 @@ pub struct FileItem {
     /// Unix time in milliseconds, 0 = unknown.
     pub modified_ms: i64,
     pub created_ms: i64,
+    /// Unix time in milliseconds when the item was added to this folder (`ATTR_CMN_ADDEDTIME`), 0 = unknown.
+    pub added_ms: i64,
     pub hidden: bool,
     /// A symbolic link (shown with the alias arrow).
     pub link: bool,
@@ -149,6 +152,7 @@ impl From<&Entry> for FileItem {
             size: e.size,
             modified_ms: e.modified_ms,
             created_ms: e.created_ms,
+            added_ms: 0,
             hidden: e.is_hidden(),
             link: e.link,
             unread: is_unread(e),
@@ -162,6 +166,9 @@ impl From<&Entry> for FileItem {
 pub struct Folder {
     path: PathBuf,
     entries: Vec<Entry>,
+    /// Parallel to `entries`: `ATTR_CMN_ADDEDTIME` in Unix milliseconds (0 = unknown), fetched at
+    /// zero extra syscalls in `getattrlistbulk(2)` (issue #8189).
+    added_ms: Vec<i64>,
     /// Rows in display order: indices into `entries`, hidden items left out unless asked for.
     order: RwLock<Vec<u32>>,
     /// Cached ascending natural-name rank per entry (`0..entries.len()`), computed once on
@@ -183,8 +190,9 @@ pub struct Folder {
 impl Folder {
     /// A listing made from entries that are not on the disk (a folder inside an archive).
     pub(crate) fn from_entries(path: PathBuf, entries: Vec<Entry>) -> Folder {
+        let added_ms = vec![0; entries.len()];
         Folder {
-            path, entries, order: RwLock::new(Vec::new()), name_rank: std::sync::OnceLock::new(),
+            path, entries, added_ms, order: RwLock::new(Vec::new()), name_rank: std::sync::OnceLock::new(),
             homes: Vec::new(), dir_sizes: Default::default(), dir_entry_counts: Default::default(),
             typeahead: RwLock::new((String::new(), std::time::Instant::now())),
         }
@@ -218,9 +226,9 @@ impl Folder {
         path: String, column: SortColumn, ascending: bool, folders_first: bool, show_hidden: bool,
     ) -> Result<Arc<Self>, FsError> {
         let path = PathBuf::from(path);
-        let (entries, dir_entry_counts) = list(&path)?;
+        let (entries, added_ms, dir_entry_counts) = list(&path)?;
         let folder = Folder {
-            path, entries, order: RwLock::new(Vec::new()), name_rank: std::sync::OnceLock::new(),
+            path, entries, added_ms, order: RwLock::new(Vec::new()), name_rank: std::sync::OnceLock::new(),
             homes: Vec::new(), dir_sizes: Default::default(), dir_entry_counts,
             typeahead: RwLock::new((String::new(), std::time::Instant::now())),
         };
@@ -249,8 +257,9 @@ impl Folder {
         };
         kinds_from_listing(found.iter_mut().map(|(dir, e)| (dir.as_path(), e)));
         let (homes, entries): (Vec<PathBuf>, Vec<Entry>) = found.into_iter().unzip();
+        let added_ms = vec![0; entries.len()];
         let folder = Folder {
-            path: PathBuf::from(label), entries, order: RwLock::new(Vec::new()), name_rank: std::sync::OnceLock::new(),
+            path: PathBuf::from(label), entries, added_ms, order: RwLock::new(Vec::new()), name_rank: std::sync::OnceLock::new(),
             homes, dir_sizes: Default::default(), dir_entry_counts: Default::default(),
             typeahead: RwLock::new((String::new(), std::time::Instant::now())),
         };
@@ -273,8 +282,10 @@ impl Folder {
     }
 
     pub fn item(&self, row: u32) -> Option<FileItem> {
-        let i = *self.order.read().unwrap().get(row as usize)?;
-        Some(FileItem::from(&self.entries[i as usize]))
+        let i = *self.order.read().unwrap().get(row as usize)? as usize;
+        let mut item = FileItem::from(&self.entries[i]);
+        item.added_ms = self.added_ms.get(i).copied().unwrap_or(0);
+        Some(item)
     }
 
     /// Direct child count for the folder at `row` from `getattrlistbulk(ATTR_DIR_ENTRYCOUNT)`,
@@ -429,7 +440,25 @@ impl Folder {
                 };
                 return o.then_with(|| ea.name.to_lowercase().cmp(&eb.name.to_lowercase()));
             }
+            if matches!(column, SortColumn::Added) {
+                if folders_first && ea.is_dir() != eb.is_dir() {
+                    return if ea.is_dir() { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater };
+                }
+                let aa = self.added_ms.get(a as usize).copied().unwrap_or(0);
+                let ab = self.added_ms.get(b as usize).copied().unwrap_or(0);
+                let o = if ascending { aa.cmp(&ab) } else { ab.cmp(&aa) };
+                return o.then_with(|| match &then {
+                    Some(t) => t.compare(ea, eb),
+                    None => ea.name.to_lowercase().cmp(&eb.name.to_lowercase()),
+                });
+            }
             match &then {
+                Some(_) if matches!(then_column, Some(SortColumn::Added)) => {
+                    let aa = self.added_ms.get(a as usize).copied().unwrap_or(0);
+                    let ab = self.added_ms.get(b as usize).copied().unwrap_or(0);
+                    let to = if then_ascending { aa.cmp(&ab) } else { ab.cmp(&aa) };
+                    spec.compare_key(ea, eb).then(to).then_with(|| ea.name.to_lowercase().cmp(&eb.name.to_lowercase()))
+                }
                 Some(t) => spec.compare_key(ea, eb).then_with(|| t.compare(ea, eb)),
                 None => spec.compare(ea, eb),
             }
@@ -467,7 +496,7 @@ impl Folder {
                     *self.typeahead.write().unwrap() = (String::new(), std::time::Instant::now());
                     return;
                 }
-                SortColumn::Size | SortColumn::Modified | SortColumn::Created => {
+                SortColumn::Size | SortColumn::Modified | SortColumn::Created | SortColumn::Added => {
                     let mut keyed: Vec<(u8, u64, u32, u32)> = idx
                         .into_par_iter()
                         .map(|i| {
@@ -479,6 +508,7 @@ impl Folder {
                                 SortColumn::Size => e.size,
                                 SortColumn::Modified => (e.modified_ms as u64) ^ (1u64 << 63),
                                 SortColumn::Created => (e.created_ms as u64) ^ (1u64 << 63),
+                                SortColumn::Added => (self.added_ms.get(i as usize).copied().unwrap_or(0) as u64) ^ (1u64 << 63),
                                 _ => 0,
                             };
                             let sort_key = if ascending { raw_key } else { !raw_key };
@@ -1007,7 +1037,7 @@ fn is_unread(e: &Entry) -> bool {
     e.attrs & UNREAD != 0
 }
 
-fn list(dir: &Path) -> Result<(Vec<Entry>, std::collections::HashMap<String, u32>), FsError> {
+fn list(dir: &Path) -> Result<(Vec<Entry>, Vec<i64>, std::collections::HashMap<String, u32>), FsError> {
     let _span = xnu_ops::signpost_log().begin_interval("list_dir");
     let folder = fs::File::open(dir).map_err(|e| FsError::from_io(dir, e))?;
     // WHY: `0o444` folders (readable without search/+x) open fine but `getattrlistbulk(2)`
@@ -1016,7 +1046,9 @@ fn list(dir: &Path) -> Result<(Vec<Entry>, std::collections::HashMap<String, u32
     const EACCES: i32 = 13;
     match list_bulk(dir, &folder) {
         Err(e) if matches!(e.raw_os_error(), Some(diskusage::ENOTSUP | diskusage::EINVAL | EACCES)) => {
-            Ok((list_each(dir)?, std::collections::HashMap::new()))
+            let entries = list_each(dir)?;
+            let added = vec![0; entries.len()];
+            Ok((entries, added, std::collections::HashMap::new()))
         }
         Err(e) => Err(FsError::from_io(dir, e)),
         Ok(res) => Ok(res),
@@ -1024,13 +1056,14 @@ fn list(dir: &Path) -> Result<(Vec<Entry>, std::collections::HashMap<String, u32
 }
 
 /// Single-pass `getattrlistbulk(2)` directory listing: fetches name, vnode type,
-/// timestamps, POSIX access mask, BSD flags (`UF_HIDDEN`), subdirectory direct entry
-/// counts (`ATTR_DIR_ENTRYCOUNT`), and file byte length for hundreds of items per
-/// syscall instead of per-entry `lstat(2)`.
-fn list_bulk(dir: &Path, folder: &fs::File) -> std::io::Result<(Vec<Entry>, std::collections::HashMap<String, u32>)> {
+/// timestamps (including `ATTR_CMN_ADDEDTIME`), POSIX access mask, BSD flags (`UF_HIDDEN`),
+/// subdirectory direct entry counts (`ATTR_DIR_ENTRYCOUNT`), and file byte length for
+/// hundreds of items per syscall instead of per-entry `lstat(2)`.
+fn list_bulk(dir: &Path, folder: &fs::File) -> std::io::Result<(Vec<Entry>, Vec<i64>, std::collections::HashMap<String, u32>)> {
     use diskusage::{
-        AttrList, CMN_ACCESSMASK, CMN_CRTIME, CMN_ERROR, CMN_FLAGS, CMN_MODTIME, CMN_NAME,
-        CMN_OBJTYPE, CMN_RETURNED_ATTRS, DIR_ENTRYCOUNT, FILE_DATALENGTH, VDIR, VLNK, next_batch,
+        AttrList, CMN_ACCESSMASK, CMN_ADDEDTIME, CMN_CRTIME, CMN_ERROR, CMN_FLAGS, CMN_MODTIME,
+        CMN_NAME, CMN_OBJTYPE, CMN_RETURNED_ATTRS, DIR_ENTRYCOUNT, FILE_DATALENGTH, VDIR, VLNK,
+        next_batch,
     };
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
@@ -1038,13 +1071,14 @@ fn list_bulk(dir: &Path, folder: &fs::File) -> std::io::Result<(Vec<Entry>, std:
     let mut want = AttrList {
         bitmapcount: 5,
         reserved: 0,
-        commonattr: CMN_RETURNED_ATTRS | CMN_ERROR | CMN_NAME | CMN_OBJTYPE | CMN_CRTIME | CMN_MODTIME | CMN_ACCESSMASK | CMN_FLAGS,
+        commonattr: CMN_RETURNED_ATTRS | CMN_ERROR | CMN_NAME | CMN_OBJTYPE | CMN_CRTIME | CMN_MODTIME | CMN_ACCESSMASK | CMN_FLAGS | CMN_ADDEDTIME,
         volattr: 0,
         dirattr: DIR_ENTRYCOUNT,
         fileattr: FILE_DATALENGTH,
         forkattr: 0,
     };
     let mut entries = Vec::new();
+    let mut added_ms = Vec::new();
     let mut dir_entry_counts = std::collections::HashMap::new();
     let mut has_unread = false;
     while next_batch(folder, &mut want, 0, |e| {
@@ -1058,6 +1092,7 @@ fn list_bulk(dir: &Path, folder: &fs::File) -> std::io::Result<(Vec<Entry>, std:
             }
             let hidden = if name_str.starts_with('.') { attrs::HIDDEN } else { 0 };
             entries.push(Entry::new(name_str, EntryKind::File, 0, 0, 0, UNREAD | hidden));
+            added_ms.push(0);
             has_unread = true;
             return;
         }
@@ -1069,6 +1104,7 @@ fn list_bulk(dir: &Path, folder: &fs::File) -> std::io::Result<(Vec<Entry>, std:
                     has_unread = true;
                 }
                 entries.push(resolved);
+                added_ms.push(e.added_ms);
             }
             return;
         }
@@ -1088,11 +1124,12 @@ fn list_bulk(dir: &Path, folder: &fs::File) -> std::io::Result<(Vec<Entry>, std:
         }
         let size = if kind == EntryKind::Dir { 0 } else { e.bytes };
         entries.push(Entry::new(name_str, kind, size, e.mtime_ms, e.crtime_ms, a));
+        added_ms.push(e.added_ms);
     })? {}
     if has_unread {
         kinds_from_listing(entries.iter_mut().map(|e| (dir, e)));
     }
-    Ok((entries, dir_entry_counts))
+    Ok((entries, added_ms, dir_entry_counts))
 }
 
 fn list_each(dir: &Path) -> Result<Vec<Entry>, FsError> {
@@ -1395,7 +1432,9 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let folder = fs::File::open(&d).unwrap();
-        let (bulk_entries, dir_counts) = list_bulk(&d, &folder).unwrap();
+        let (bulk_entries, added_ms, dir_counts) = list_bulk(&d, &folder).unwrap();
+        assert_eq!(added_ms.len(), bulk_entries.len());
+        assert!(added_ms.iter().any(|&t| t > 0), "expected ATTR_CMN_ADDEDTIME to be populated on APFS");
         let bulk = normalize(bulk_entries);
         let each = normalize(list_each(&d).unwrap());
         assert_eq!(bulk, each);

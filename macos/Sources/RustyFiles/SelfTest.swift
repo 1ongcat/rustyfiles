@@ -206,7 +206,7 @@ enum SelfTest {
 
         let display = ItemDisplay()
         let unread = FileItem(
-            name: "a.txt", ext: "txt", isDir: false, size: 0, modifiedMs: 0, createdMs: 0, hidden: false, link: false, unread: true)
+            name: "a.txt", ext: "txt", isDir: false, size: 0, modifiedMs: 0, createdMs: 0, addedMs: 0, hidden: false, link: false, unread: true)
         check(display.size(unread).isEmpty && Grouping.title(unread, by: .size, display: display) == String(localized: "Unknown"),
               "a file whose size is unknown is not shown as an empty one")
 

@@ -2042,6 +2042,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         case .name: return display.name(item)
         case .modified: return display.date(item.modifiedMs)
         case .created: return item.createdMs > 0 ? display.date(item.createdMs) : ""
+        case .added: return item.addedMs > 0 ? display.date(item.addedMs) : ""
         case .size: return item.isDir ? "" : formatSize(bytes: item.size)
         case .type: return display.kind(item)
         case .tags: return (tagsByName[item.name] ?? []).joined(separator: ", ")
@@ -2473,6 +2474,11 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         if archive == nil, urls.count == 1, let original = FinderAlias.original(urls[0]) {
             b.add(String(localized: "Show Original"), "folder-search") { [weak self] in self?.onReveal?(original) }
         }
+        if archive == nil, !urls.isEmpty {
+            b.add(String(localized: "Show in Finder"), "external-link") {
+                NSWorkspace.shared.activateFileViewerSelecting(urls)
+            }
+        }
         let singleArchive = archive == nil && items.count == 1 && !items[0].isDir && AppSettings.archivesAsFolders && urls.first.map { isArchive(path: $0.path) } == true
         if singleDir || singleArchive, let u = urls.first {
             b.add(String(localized: "Open in new tab"), "square-plus") { [weak self] in self?.onOpenInNewTab?(u) }
@@ -2866,6 +2872,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             }
         case .modified: cell.text = display.date(item.modifiedMs)
         case .created: cell.text = item.createdMs > 0 ? display.date(item.createdMs) : ""
+        case .added: cell.text = item.addedMs > 0 ? display.date(item.addedMs) : ""
         case .tags: cell.text = (tagsByName[item.name] ?? []).joined(separator: ", ")
         case .git: cell.text = gitByName[item.name] ?? ""
         case .dimensions, .duration, .artist, .album, .title, .camera: cell.text = propsByName[item.name]?[col] ?? ""
