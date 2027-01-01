@@ -35,9 +35,33 @@ final class SidebarView: FlippedView {
         return v?.volumeIsEjectable == true || v?.volumeIsRemovable == true || v?.volumeIsLocal == false || v?.volumeIsInternal == false
     }
 
-    /// The folder tree's open folders (paths), kept across starts.
+    /// The folder tree's open folders (paths), kept across starts (or per tab when `AppSettings.perTabSidebarTree` is on).
     private var expanded: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "treeExpanded") ?? []) {
-        didSet { UserDefaults.standard.set(Array(expanded), forKey: "treeExpanded") }
+        didSet {
+            if !suppressExpandedPersistence {
+                UserDefaults.standard.set(Array(expanded), forKey: "treeExpanded")
+            }
+        }
+    }
+    private var suppressExpandedPersistence = false
+
+    /// Snapshot of currently expanded folder-tree paths for per-tab state saving.
+    var expandedPaths: Set<String> { expanded }
+
+    /// Restores a tab's saved folder-tree expansion without overwriting global defaults.
+    func restoreExpanded(_ paths: Set<String>) {
+        guard expanded != paths else { return }
+        suppressExpandedPersistence = true
+        expanded = paths
+        suppressExpandedPersistence = false
+        reload()
+    }
+
+    /// Ensures `url` is expanded in the sidebar folder tree (used by spring-loaded drag hover).
+    func expand(_ url: URL) {
+        let p = url.standardizedFileURL.path
+        guard expanded.insert(p).inserted else { return }
+        reload()
     }
 
     func toggle(_ item: Item) {
@@ -471,6 +495,7 @@ final class SidebarListView: HoverView {
         pinGap = nil
         // on the "Pinned" header, folders get pinned (files are ignored, as in Explorer)
         if let h = rowIndex(at: pt), items[h].pinHeader {
+            cancelSpringLoad()
             dropIndex = Self.folders(urls).isEmpty ? nil : h
             return dropIndex == nil ? [] : .link
         }
@@ -479,6 +504,7 @@ final class SidebarListView: HoverView {
             let drag = info.draggingSequenceNumber
             if dragFolders?.drag != drag { dragFolders = (drag, !Self.folders(urls).isEmpty) }
             if dragFolders?.any == true {
+                cancelSpringLoad()
                 (pinGap, dropIndex) = (gap, nil)
                 return info.draggingSourceOperationMask.contains(.link) ? .link : info.draggingSourceOperationMask.contains(.copy) ? .copy : .generic
             }
@@ -487,12 +513,72 @@ final class SidebarListView: HoverView {
         // out of an archive: into folders and drives only
         if ArchiveDrag.carries(info) {
             if let i = dropIndex, items[i].kind == .trash || items[i].kind == .tag { dropIndex = nil }
+            updateSpringLoad(for: dropIndex, valid: dropIndex != nil)
             return dropIndex == nil ? [] : .copy
         }
-        guard let i = dropIndex, let dest = dropURL(i), !urls.isEmpty else { return [] }
-        if items[i].kind == .trash { return .delete }
-        if items[i].kind == .tag { return .link }
+        guard let i = dropIndex, let dest = dropURL(i), !urls.isEmpty else {
+            cancelSpringLoad()
+            return []
+        }
+        if items[i].kind == .trash {
+            cancelSpringLoad()
+            return .delete
+        }
+        if items[i].kind == .tag {
+            cancelSpringLoad()
+            return .link
+        }
+        updateSpringLoad(for: i, valid: true)
         return FileListController.dropKind(info, urls, into: dest) == .copy ? .copy : .move
+    }
+
+    private var springTimer: Timer?
+    private var springTargetURL: URL?
+
+    /// Spring-loaded sidebar folders: hovering dragged files over a sidebar folder/drive/tree row
+    /// expands the tree node (if applicable) and opens it after Finder's springing delay.
+    private func updateSpringLoad(for index: Int?, valid: Bool) {
+        guard valid, let i = index, items.indices.contains(i),
+              let dest = dropURL(i),
+              items[i].kind != .trash, items[i].kind != .tag, items[i].kind != .header
+        else {
+            cancelSpringLoad()
+            return
+        }
+        let item = items[i]
+        let isAlreadyOpen = owner?.selectedURL.map(SidebarView.norm) == SidebarView.norm(dest)
+        let needsTreeExpand = item.kind == .tree && !item.expanded
+        if isAlreadyOpen && !needsTreeExpand {
+            cancelSpringLoad()
+            return
+        }
+        if springTargetURL == dest { return }
+        cancelSpringLoad()
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: "com.apple.springing.enabled") != nil && !defaults.bool(forKey: "com.apple.springing.enabled") {
+            return
+        }
+        let configured = defaults.double(forKey: "com.apple.springing.delay")
+        let delay = configured > 0 ? min(max(configured, 0.2), 2.0) : 0.65
+        springTargetURL = dest
+        springTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.springTargetURL == dest else { return }
+                self.cancelSpringLoad()
+                if item.kind == .tree {
+                    self.owner?.expand(dest)
+                }
+                if self.owner?.selectedURL.map(SidebarView.norm) != SidebarView.norm(dest) {
+                    self.owner?.clicked(item)
+                }
+            }
+        }
+    }
+
+    private func cancelSpringLoad() {
+        springTimer?.invalidate()
+        springTimer = nil
+        springTargetURL = nil
     }
 
     /// The place among the pinned folders whose edge `p` is at (0: before the first), or nil: on a row's middle.
@@ -512,11 +598,13 @@ final class SidebarListView: HoverView {
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { dragOperation(sender) }
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { dragOperation(sender) }
     override func draggingExited(_ sender: NSDraggingInfo?) {
+        cancelSpringLoad()
         (dropIndex, pinGap) = (nil, nil)
         fileDrag = false
     }
 
     override func draggingEnded(_ sender: NSDraggingInfo) {
+        cancelSpringLoad()
         (dropIndex, pinGap) = (nil, nil)
         fileDrag = false
     }
@@ -530,6 +618,7 @@ final class SidebarListView: HoverView {
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         defer {
+            cancelSpringLoad()
             (dropIndex, pinGap) = (nil, nil)
             fileDrag = false
         }

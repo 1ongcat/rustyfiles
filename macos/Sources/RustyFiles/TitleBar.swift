@@ -376,9 +376,43 @@ final class TabStripView: HoverView, NSViewToolTipOwner {
         registerForDraggedTypes([.fileURL] + ArchiveDrag.draggedTypes)
     }
 
+    private var springTimer: Timer?
+    private var springTabIndex: Int?
+
+    private func updateSpringLoad(for tabIndex: Int?) {
+        guard let i = tabIndex, i != active, tabs.indices.contains(i) else {
+            cancelSpringLoad()
+            return
+        }
+        if springTabIndex == i { return }
+        cancelSpringLoad()
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: "com.apple.springing.enabled") != nil && !defaults.bool(forKey: "com.apple.springing.enabled") {
+            return
+        }
+        let configured = defaults.double(forKey: "com.apple.springing.delay")
+        let delay = configured > 0 ? min(max(configured, 0.2), 2.0) : 0.65
+        springTabIndex = i
+        springTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.springTabIndex == i else { return }
+                self.cancelSpringLoad()
+                self.onSelect?(i)
+            }
+        }
+    }
+
+    private func cancelSpringLoad() {
+        springTimer?.invalidate()
+        springTimer = nil
+        springTabIndex = nil
+    }
+
     private func dropOperation(_ info: NSDraggingInfo) -> NSDragOperation {
         let pt = convert(info.draggingLocation, from: nil)
-        dropTab = tab(at: pt).flatMap { dropFolder?($0) != nil ? $0 : nil }
+        let hovered = tab(at: pt)
+        dropTab = hovered.flatMap { dropFolder?($0) != nil ? $0 : nil }
+        updateSpringLoad(for: hovered)
         guard let i = dropTab, let dest = dropFolder?(i) else { return [] }
         if ArchiveDrag.carries(info) { return .copy }
         let urls = FileListController.droppedURLs(info)
@@ -388,10 +422,21 @@ final class TabStripView: HoverView, NSViewToolTipOwner {
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { dropOperation(sender) }
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { dropOperation(sender) }
-    override func draggingExited(_ sender: NSDraggingInfo?) { dropTab = nil }
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        cancelSpringLoad()
+        dropTab = nil
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        cancelSpringLoad()
+        dropTab = nil
+    }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        defer { dropTab = nil }
+        defer {
+            cancelSpringLoad()
+            dropTab = nil
+        }
         guard let i = dropTab, dropOperation(sender) != [] else { return false }
         return onDropFiles?(i, sender) ?? false
     }

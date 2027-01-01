@@ -44,6 +44,8 @@ final class BrowserTab {
     var archive: ArchiveView?
     var selection: [String] = []
     var scrollY: CGFloat?
+    /// Per-tab sidebar folder tree expanded paths (used when `AppSettings.perTabSidebarTree` is enabled).
+    var treeExpanded: Set<String>?
     var loadID = 0
     /// The listing on its way was asked for by the folder's watch (a change in it).
     var fromWatch = false
@@ -757,6 +759,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
             t.selection = l.selectedNames
             t.scrollY = l.scrollY
         }
+        if AppSettings.perTabSidebarTree, tabs.indices.contains(active) {
+            tabs[active].treeExpanded = sidebar.expandedPaths
+        }
     }
 
     private func activate(_ i: Int) {
@@ -771,6 +776,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     /// Shows the active tab: its pane, or both of a dual pane.
     private func showTab() {
         if !dual { rightActive = false }
+        if AppSettings.perTabSidebarTree, tabs.indices.contains(active) {
+            let saved = tabs[active].treeExpanded ?? Set(UserDefaults.standard.stringArray(forKey: "treeExpanded") ?? [])
+            tabs[active].treeExpanded = saved
+            sidebar.restoreExpanded(saved)
+        }
         root.needsLayout = true
         for (t, l) in panes { show(t, in: l) }
         watch()

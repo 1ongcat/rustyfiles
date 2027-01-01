@@ -225,6 +225,12 @@ extension AppSettings {
         set { store(newValue, "treeFollowsPins") }
     }
 
+    /// Each tab keeps its own expanded sidebar folder tree state (upstream #8749).
+    static var perTabSidebarTree: Bool {
+        get { flag("perTabSidebarTree", false) }
+        set { store(newValue, "perTabSidebarTree") }
+    }
+
     /// Places hidden one by one from the sidebar ("Hide this place"): their paths.
     static var hiddenPlaces: [String] {
         get { d.stringArray(forKey: "hiddenPlaces") ?? [] }
@@ -473,6 +479,9 @@ extension SettingsContent {
             rows.append(.card(
                 title: String(localized: "Show pinned folders in the tree"), detail: String(localized: "When following the open folder, highlight its tree row and scroll it into view even if it is pinned."), icon: nil,
                 control: .toggle(get: { AppSettings.treeFollowsPins }, set: { AppSettings.treeFollowsPins = $0 })))
+            rows.append(.card(
+                title: String(localized: "Keep folder tree per tab"), detail: String(localized: "Each tab remembers its own expanded folders in the sidebar tree."), icon: nil,
+                control: .toggle(get: { AppSettings.perTabSidebarTree }, set: { AppSettings.perTabSidebarTree = $0 })))
         }
         rows.append(.section(String(localized: "Home sections")))
         rows += AppSettings.HomeSection.allCases.filter { $0 != .tags || TagsSupport.ready }.map { s in
