@@ -229,6 +229,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         saveSession()
+        GitRepo.terminateAll()
         FerryService.shared.stop()
     }
 

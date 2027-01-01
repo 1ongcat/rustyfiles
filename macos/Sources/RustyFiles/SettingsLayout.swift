@@ -294,7 +294,7 @@ enum Grouping {
 enum GitStatus {
     /// nil when the folder is not in a Git work tree.
     static func read(_ dir: URL) -> [String: String]? {
-        guard GitRepo.repoRoot(dir) != nil, FileManager.default.isExecutableFile(atPath: AppSettings.gitProgram) else { return nil }
+        guard GitRepo.isLocalVolume(dir), GitRepo.repoRoot(dir) != nil, FileManager.default.isExecutableFile(atPath: AppSettings.gitProgram) else { return nil }
         let (st, data, _) = GitRepo.runData(["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--", "."], in: dir)
         guard st == 0 else { return nil }
         // paths are relative to the work tree's root; ask where we are in it

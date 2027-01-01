@@ -217,7 +217,7 @@ final class HomeView: FlippedView {
                 {
                     self?.onOpenFolder?(url)
                 } else {
-                    NSWorkspace.shared.open(url)
+                    NSWorkspace.shared.openAsync(url)
                 }
             }
         }

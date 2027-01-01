@@ -54,6 +54,31 @@ enum GitRepo {
     static let readOnly: [String] = ["-c", "log.showSignature=false", "-c", "protocol.allow=never"]
         + ["file", "ssh", "git", "http", "https", "ext", "fd"].flatMap { ["-c", "protocol.\($0).allow=never"] }
 
+    /// Active `git` subprocesses tracked so app quit or timeout never leaves orphaned children (issue #5839).
+    private static let activeLock = NSLock()
+    nonisolated(unsafe) private static var activeProcesses: [ObjectIdentifier: Process] = [:]
+    /// Dedicated utility queue for read-only git checks so blocking pipe reads never starve Swift Concurrency.
+    static let readQueue = DispatchQueue(label: "rustyfiles.git.read", qos: .utility, attributes: .concurrent)
+    /// Hard timeout (seconds) for read-only browsing commands (`status`, `config`, `rev-parse`).
+    private static let readTimeout: TimeInterval = 8.0
+
+    /// Returns false for SMB/NFS/AFP network volumes so browsing a remote Git repo never hammers or stalls the mount.
+    nonisolated static func isLocalVolume(_ dir: URL) -> Bool {
+        guard dir.isFileURL else { return false }
+        if let info = probeVolume(path: dir.path) {
+            return info.isLocal
+        }
+        return (try? dir.resourceValues(forKeys: [.volumeIsLocalKey]).volumeIsLocal) ?? true
+    }
+
+    /// Terminates all active `git` subprocesses on app quit / update restart.
+    nonisolated static func terminateAll() {
+        let running: [Process] = activeLock.withLock { Array(activeProcesses.values) }
+        for p in running where p.isRunning {
+            p.terminate()
+        }
+    }
+
     private static func exec(_ args: [String], in dir: URL, quiet: Bool) -> (Int32, Data, String) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: AppSettings.gitProgram)
@@ -75,6 +100,26 @@ enum GitRepo {
         p.standardOutput = out
         p.standardError = err
         guard (try? p.run()) != nil else { return (-1, Data(), String(localized: "git could not be started")) }
+
+        let key = ObjectIdentifier(p)
+        activeLock.withLock { activeProcesses[key] = p }
+        defer { activeLock.withLock { _ = activeProcesses.removeValue(forKey: key) } }
+
+        var timeoutWork: DispatchWorkItem?
+        if quiet {
+            let pid = p.processIdentifier
+            let work = DispatchWorkItem { [weak p] in
+                guard let p, p.isRunning else { return }
+                p.terminate()
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
+                    if p.isRunning { kill(pid, SIGKILL) }
+                }
+            }
+            timeoutWork = work
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + readTimeout, execute: work)
+        }
+        defer { timeoutWork?.cancel() }
+
         // (both read at once: a full error pipe would hold git while the output is read)
         var e = Data()
         let errDone = DispatchSemaphore(value: 0)
@@ -143,7 +188,7 @@ enum GitRepo {
     }
 
     static func info(_ dir: URL) -> Info? {
-        guard dir.isFileURL, FileManager.default.isExecutableFile(atPath: AppSettings.gitProgram) else { return nil }
+        guard dir.isFileURL, isLocalVolume(dir), FileManager.default.isExecutableFile(atPath: AppSettings.gitProgram) else { return nil }
         // a quick look for a .git above, so folders outside any repository cost nothing
         guard let d = repoRoot(dir) else { return nil }
         let (st, out, _) = run(["status", "--porcelain=v2", "--branch", "--untracked-files=no"], in: dir)
@@ -400,17 +445,19 @@ extension FileListController {
 
     /// Runs one git command; a network one shows in the Status Center. Then the list and the
     /// strip are read again.
-    /// Reads the branch strip again for the folder shown (off the main thread).
+    /// Reads the branch strip again for the folder shown (off the main thread and off Swift Concurrency's pool).
     func refreshGit() {
         guard let dir = url, dir.isFileURL, archive == nil else {
             status.git = nil
             return
         }
-        Task.detached(priority: .utility) {
+        GitRepo.readQueue.async { [weak self] in
             let info = GitRepo.info(dir)
-            await MainActor.run { [weak self] in
-                guard let self, self.url == dir else { return }
-                self.status.git = info
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.url == dir else { return }
+                    self.status.git = info
+                }
             }
         }
     }

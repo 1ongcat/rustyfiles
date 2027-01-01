@@ -2143,7 +2143,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
                     _ = try arc.extract(innerPaths: inner, dest: dest.path)
                 }
                 return inner.map { dest.appendingPathComponent($0) }
-            } done: { urls in urls.forEach { NSWorkspace.shared.open($0) } }
+            } done: { urls in urls.forEach { NSWorkspace.shared.openAsync($0) } }
             return
         }
         for u in files {
@@ -2151,7 +2151,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             if let app = OpenRules.opener(for: u) {
                 NSWorkspace.shared.open([u], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
             } else {
-                NSWorkspace.shared.open(u)
+                NSWorkspace.shared.openAsync(u)
             }
         }
     }
@@ -2234,7 +2234,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     func sideColumnMenu(_ u: URL, isDir: Bool, isPackage: Bool) -> NSMenu {
         let b = MenuBuilder()
         b.add(String(localized: "Open"), "folder-open") { [weak self] in
-            if isDir && !isPackage { self?.onOpenFolder?(u) } else if let target = FinderAlias.folder(u) { self?.onOpenFolder?(target) } else { NSWorkspace.shared.open(u) }
+            if isDir && !isPackage { self?.onOpenFolder?(u) } else if let target = FinderAlias.folder(u) { self?.onOpenFolder?(target) } else { NSWorkspace.shared.openAsync(u) }
         }
         if isPackage {
             b.add(String(localized: "Show Package Contents"), "folder-open") { [weak self] in self?.onOpenFolder?(u) }

@@ -1,5 +1,13 @@
 import AppKit
 
+extension NSWorkspace {
+    /// Opens a file or folder URL asynchronously so LaunchServices / CoreServicesUIAgent XPC
+    /// never blocks the main thread on a slow or stalled network volume (issue #5839).
+    nonisolated func openAsync(_ url: URL) {
+        open(url, configuration: NSWorkspace.OpenConfiguration()) { _, _ in }
+    }
+}
+
 /// Asking for a star and a coffee, as the Windows app does (installer.rs star_due / donate_due,
 /// donate.rs): a one-time "star it on GitHub" strip after a week and 30 starts, then now and
 /// then a note from the author asking for a coffee, after two weeks and 40 starts and again some
