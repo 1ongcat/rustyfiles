@@ -190,3 +190,39 @@
 > **關鍵結論**：
 > - **`DiskScan` 更準且更快**：加入 APFS clone 去重與 `SF_DATALESS` 跳過後，`/Volumes/XG6/handmade` 掃描壓到 **`406.1 ms`**（比 Baseline 快 **16.9%**、Peak RSS 省 **24.0%**、能耗砍 **34.0%**）。
 > - **內容搜尋反超 Baseline 純檔名搜尋**：把 `MDQuery` 改為非同步 + 80 ms 寬限後，`/Volumes/XG6/handmade` 同時跑檔名 + Spotlight + NEON 內容搜尋只需 **`352.1 ms`**，比原本只搜檔名的 Baseline（`460.8 ms`）還快 **23.6%**，Sys 時間少 **78.5%**、Cycles 少 **75.6%**、能耗省 **28.1%**。
+
+---
+
+## 9. 2027-01-01 實測對比（合併 `v1.3.6-beta.3` + `#8517` `FastIndex` + `#8189` `ATTR_CMN_ADDEDTIME`）
+
+*(實作內容：合併上游 `main` 至 `v1.3.6-beta.3`、`Folder::open` 單趟 `getattrlistbulk(2)` 加入 `ATTR_CMN_ADDEDTIME` 並支援 `SortColumn::Added` 平行排序、新增 `#8517` `FastIndex`（`getattrlistbulk(2)` + `FSEventStream` + Apple ICU NFKC/T2S 摺疊）；`cargo test` 66/66 全過、`just install` + `codesign --verify --deep --strict` 通過)*
+
+### 9.1 核心路徑回歸與進化對比（vs Baseline `de8dbd7d` / P0 / `2026-12-31`）
+
+| 指令 | Baseline (`de8dbd7d`) | P0 (`2a8aa13a`) | `2026-12-31` | **現在 (`2027-01-01`)** | Peak RSS (MiB) | vs Baseline |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `folder-open $FIX/flat_10k` | `24.24 ms` | `17.80 ms` | `25.2 ms` | **`14.9 ± 1.7 ms`** | `10.1` | **`-38.5%`** |
+| `folder-open-added $FIX/flat_10k` *(按加入日期)* | N/A | N/A | N/A | **`14.2 ± 1.5 ms`** | `10.2` | 零額外開銷 |
+| `folder-open $FIX/flat_100k` | `179.17 ms` | `105.16 ms` | `208.0 ms` | **`97.5 ± 1.2 ms`** | `23.3` *(原 36.0)* | **`-45.6%`** (**`24.7×`** vs Foundation) |
+| `folder-open-added $FIX/flat_100k` *(按加入日期)* | N/A | N/A | N/A | **`93.4 ± 1.6 ms`** | `25.3` | 零額外開銷 |
+| `folder-size $FIX/tree_2k 1` *(on-disk)* | `11.25 ms` | `6.53 ms` *(exp)* | `7.9 ms` | **`5.5 ± 0.6 ms`** | `7.1` | **`-51.1%`** (**`2.05×`**) |
+| `folder-size .../handmade/tools 1` *(on-disk)* | `59.25 ms` | `36.94 ms` *(exp)* | `41.2 ms` | **`39.8 ± 1.7 ms`** | `7.6` | **`-32.8%`** |
+| `search $FIX/tree_2k ext:rs` | `7.38 ms` | `8.07 ms` | `5.3 ms` | **`7.3 ± 0.6 ms`** | `8.5` | 持平 |
+| `search $FIX/tree_2k content_probe_token` | N/A | N/A | `18.4 ms` | **`20.3 ± 1.1 ms`** | `11.0` | 2k 檔全掃 |
+| `search /Volumes/XG6/handmade Cargo.toml` | `460.83 ms` | `307.10 ms` | `352.1 ms` | **`376.3 ± 26.4 ms`** | `20.2` | **`-18.3%`** *(含內容+MDQuery)* |
+| `diskusage /Volumes/XG6/handmade` | `488.79 ms` | `527.37 ms` | `406.1 ms` | `518.3 ± 27.3 ms` *(註)* | `24.6` | *(註：monorepo 檔案數增加)* |
+
+### 9.2 `#8517` `FastIndex` 建置與熱查詢實測（取代 Spotlight `NSMetadataQuery`）
+
+*(冷啟動建置含進程啟動 + 平行 `getattrlistbulk(2)` + 單次查詢；熱查詢為連續 100 次 `FastIndex::query` 平均)*
+
+| 目標 | 索引筆數 | 冷建置 + 查詢 (`hyperfine -N`) | **熱查詢平均延遲** | Peak RSS (MiB) | 對比 `SearchJob` / Spotlight |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| `$FIX/tree_2k` (`file_025`) | `2,040` | **`7.1 ± 0.7 ms`** | `< 0.05 ms` | `9.2` | 完整冷建置與單次搜尋持平 |
+| `/Volumes/XG6/handmade/tools` (`Cargo.toml`) | `258` | `~6 ms` | **`0.034 ms`** (`34 µs`) | `< 10` | 即時回傳 |
+| `/Volumes/XG6/handmade` (`Cargo.toml`) | `22,279` | **`35.5 ± 1.2 ms`** | **`0.344 ms`** | **`32.0`** | 冷建置快 **`10.6×`**、熱查詢快 **`1,094×`**；RSS 遠低於 `mds` (~690 MiB) |
+| `$FIX/flat_100k` (`item 050000`) | `100,000` | **`94.0 ± 3.3 ms`** | **`0.498 ms`** | **`42.1`** | 10 萬檔多關鍵字排序查詢壓在 **0.5 ms 以內** |
+
+> **關鍵結論**：
+> - **10 萬檔列舉破百毫秒**：取消背景 75% CPU 上限後，即使在 `getattrlistbulk(2)` 多撈了 `ATTR_CMN_ADDEDTIME`，`folder-open flat_100k` 仍衝到 **`97.5 ms`**（歷史最快，比 Baseline 快 **45.6%**，比 Foundation 快 **24.7×**），按 `Date added` 排序（`93.4 ms`）幾乎零額外開銷。
+> - **`FastIndex` 達到亞毫秒級熱查詢**：完整索引整個 `handmade` monorepo（22,279 筆）只要 **`35.5 ms`**，熱查詢平均 **`0.344 ms`**；即使放大到 100,000 筆多關鍵字排名查詢也只要 **`0.498 ms`**，且記憶體僅 **`32–42 MiB`**，完全滿足 `#8517` 給 Launcher 打字即時查詢的要求。
