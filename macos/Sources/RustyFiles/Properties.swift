@@ -518,14 +518,70 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
                 card(rows)
             }
 
-            if !onlineOnly, ["jpg", "jpeg", "png", "heic", "heif", "webp", "tif", "tiff", "bmp", "gif"].contains(ext),
-               let imgHash = computeImagePerceptualHash(path: u.path)
-            {
-                section(String(localized: "Perceptual Hash"))
-                card([
-                    ("dHash", value(imgHash.dhashHex)),
-                    ("pHash", value(imgHash.phashHex)),
-                ])
+            if !onlineOnly, ["jpg", "jpeg", "png", "heic", "heif", "webp", "tif", "tiff", "bmp", "gif"].contains(ext) {
+                if let imgInfo = inspectImageNative(path: u.path) {
+                    section(String(localized: "Image Analysis"))
+                    var rows: [(String, NSView)] = [
+                        (String(localized: "Dimensions"), value("\(imgInfo.width) × \(imgInfo.height)\(imgInfo.hasAlpha ? " · Alpha" : "")")),
+                    ]
+                    if let luma = imgInfo.meanLuma {
+                        var tone = String(format: "Luma %.0f/255", luma)
+                        if let dark = imgInfo.darkRatioPct, let bright = imgInfo.brightRatioPct {
+                            tone += String(format: " (Dark %.0f%% · Bright %.0f%%)", dark, bright)
+                        }
+                        rows.append((String(localized: "Exposure"), value(tone)))
+                    }
+                    card(rows)
+
+                    let optStatus = value(String(localized: "Create a native ImageIO/vImage optimized copy (max 1568px)."))
+                    var optBtn: NSButton?
+                    let btn = button(String(localized: "Optimize Copy…")) {
+                        optBtn?.isEnabled = false
+                        optStatus.stringValue = String(localized: "Optimizing image…")
+                        let srcPath = u.path
+                        let stem = u.deletingPathExtension().lastPathComponent
+                        let outExt = imgInfo.hasAlpha ? "png" : "jpg"
+                        let dstPath = u.deletingLastPathComponent().appendingPathComponent("\(stem)_optimized.\(outExt)").path
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            let res = Result {
+                                try optimizeImageFileNative(
+                                    src: srcPath,
+                                    dst: dstPath,
+                                    maxEdge: 1568,
+                                    quality: 0.82,
+                                    format: .auto
+                                )
+                            }
+                            DispatchQueue.main.async {
+                                MainActor.assumeIsolated {
+                                    optBtn?.isEnabled = true
+                                    switch res {
+                                    case .success(let r):
+                                        optStatus.stringValue = "Saved \(r.width)×\(r.height) (\(formatSize(bytes: r.outputBytes)), was \(formatSize(bytes: r.originalBytes)))."
+                                    case .failure(let err):
+                                        optStatus.stringValue = err.localizedDescription
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    btn.controlSize = .small
+                    optBtn = btn
+                    let col = NSStackView(views: [optStatus, btn])
+                    col.orientation = .vertical
+                    col.alignment = .leading
+                    col.spacing = 6
+                    let optCard = PropertiesCard()
+                    optCard.fill(col)
+                    add(optCard)
+                }
+                if let imgHash = computeImagePerceptualHash(path: u.path) {
+                    section(String(localized: "Perceptual Hash"))
+                    card([
+                        ("dHash", value(imgHash.dhashHex)),
+                        ("pHash", value(imgHash.phashHex)),
+                    ])
+                }
             }
 
             if !onlineOnly, ext == "plist", let fmt = inspectPlistFormat(path: u.path) {
@@ -821,6 +877,30 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
                     }
                     let sil = sampleSiliconTopology()
                     rows.append((String(localized: "Silicon"), value("\(sil.pCoreCount)P+\(sil.eCoreCount)E cores · \(sil.recommendedWorkers) workers (\(sil.recommendedThrottledWorkers) throttled)")))
+                    let activePorts = sampleIoports().filter { $0.connectionActive }
+                    if !activePorts.isEmpty {
+                        let summary = activePorts.prefix(3).map { p in
+                            let desc = p.portTypeDescription ?? p.name
+                            let xports = p.transportsActive.isEmpty ? "" : " [\(p.transportsActive.joined(separator: ", "))]"
+                            return "\(desc)\(xports)"
+                        }.joined(separator: " · ")
+                        rows.append((String(localized: "I/O Ports"), value("\(activePorts.count) active · \(summary)")))
+                    }
+                    if remount != nil {
+                        let lanLabel = value(String(localized: "Scanning LAN SMB…"))
+                        rows.append((String(localized: "LAN SMB"), lanLabel))
+                        DispatchQueue.global(qos: .utility).async {
+                            let found = discoverLanServices(serviceType: "_smb._tcp", waitMs: 250)
+                            let text = found.isEmpty
+                                ? String(localized: "None discovered")
+                                : found.prefix(4).map { $0.name }.joined(separator: ", ")
+                            DispatchQueue.main.async {
+                                MainActor.assumeIsolated {
+                                    lanLabel.stringValue = text
+                                }
+                            }
+                        }
+                    }
                     card(rows)
                 }
             } else if let vol = probeVolume(path: u.path), vol.supportsClone {

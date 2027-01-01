@@ -3246,6 +3246,361 @@ impl AdaptiveConcurrencyLimiter {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Apple Silicon IOPort topology & hotplug (aapl_darwin::sys::ioport)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct IoPortSummary {
+    pub entry_id: u64,
+    pub name: String,
+    pub port_number: Option<i64>,
+    pub port_type_description: Option<String>,
+    pub connection_active: bool,
+    pub transports_supported: Vec<String>,
+    pub transports_active: Vec<String>,
+}
+
+/// Enumerates Apple Silicon `IOPort` entries (Thunderbolt / USB4 / SD / HDMI)
+/// with active connection state and negotiated transports (L0, zero root).
+#[uniffi::export]
+pub fn sample_ioports() -> Vec<IoPortSummary> {
+    aapl_darwin::sys::ioport::inspect_ioports()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| IoPortSummary {
+            entry_id: p.entry_id,
+            name: p.name,
+            port_number: p.port_number,
+            port_type_description: p.port_type_description,
+            connection_active: p.connection_active.unwrap_or(false),
+            transports_supported: p.transports_supported,
+            transports_active: p.transports_active,
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct IoPortHotplugEvent {
+    pub is_matched: bool,
+    pub io_class: String,
+    pub entry_id: u64,
+    pub name: String,
+}
+
+/// Zero-polling IOKit hotplug monitor backed by `aapl_darwin::sys::ioport::IoServiceHotplugMonitor`.
+#[derive(uniffi::Object)]
+pub struct IoPortHotplugWatcher {
+    _monitor: std::sync::Mutex<aapl_darwin::sys::ioport::IoServiceHotplugMonitor>,
+    events: std::sync::Arc<std::sync::Mutex<Vec<IoPortHotplugEvent>>>,
+}
+
+#[uniffi::export]
+impl IoPortHotplugWatcher {
+    #[uniffi::constructor]
+    pub fn start(io_class: String) -> Result<Self, FsError> {
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&events);
+        let monitor = aapl_darwin::sys::ioport::IoServiceHotplugMonitor::start(
+            &io_class,
+            aapl_darwin::sys::ioport::InitialDrainPolicy::SilentArm,
+            move |ev| {
+                if let Ok(mut guard) = sink.lock() {
+                    if guard.len() >= 256 {
+                        guard.remove(0);
+                    }
+                    guard.push(IoPortHotplugEvent {
+                        is_matched: matches!(
+                            ev.kind,
+                            aapl_darwin::sys::ioport::HotplugEventKind::Matched
+                        ),
+                        io_class: ev.io_class,
+                        entry_id: ev.entry_id,
+                        name: ev.name,
+                    });
+                }
+            },
+        )
+        .map_err(|e| FsError::Other {
+            path: io_class,
+            message: e.to_string(),
+        })?;
+        Ok(Self {
+            _monitor: std::sync::Mutex::new(monitor),
+            events,
+        })
+    }
+
+    pub fn drain_events(&self) -> Vec<IoPortHotplugEvent> {
+        self.events
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CoreFoundation Unicode normalization & ICU script transforms
+// (aapl_silicon::compute::unicode)
+// ---------------------------------------------------------------------------
+
+/// Normalizes a macOS NFD filename or text to canonical NFC.
+#[uniffi::export]
+pub fn normalize_filename_nfc(text: String) -> String {
+    aapl_silicon::compute::unicode::normalize_nfc(&text)
+}
+
+/// Normalizes search text via NFKC + Traditional-to-Simplified Chinese canonicalization
+/// so NFD/NFC, fullwidth/halfwidth, and Traditional/Simplified queries match uniformly.
+#[uniffi::export]
+pub fn normalize_search_text(text: String) -> String {
+    let nfkc = aapl_silicon::compute::unicode::normalize_nfkc(&text);
+    aapl_silicon::compute::unicode::traditional_to_simplified(&nfkc)
+}
+
+/// Transliterates arbitrary Unicode text to ASCII Latin via Apple ICU.
+#[uniffi::export]
+pub fn transliterate_to_ascii_latin(text: String) -> String {
+    aapl_silicon::compute::unicode::to_ascii_latin(&text)
+}
+
+/// Inserts spaces at CJK <-> Latin/Digit boundaries after NFKC normalization
+/// to improve FTS5 recall on mixed-script filenames and OCR snippets.
+#[uniffi::export]
+pub fn segment_cjk_latin_text(text: String) -> String {
+    aapl_silicon::compute::unicode::segment_mixed_script(&text)
+}
+
+// ---------------------------------------------------------------------------
+// Native ImageIO + Accelerate/vImage inspection, histogram & optimization
+// (aapl_silicon::compute::image_opt)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum NativeImageFormat {
+    Auto,
+    Jpeg,
+    Png,
+    Webp,
+}
+
+impl NativeImageFormat {
+    fn to_aapl(self) -> aapl_silicon::compute::image_opt::ImageFormat {
+        match self {
+            Self::Auto => aapl_silicon::compute::image_opt::ImageFormat::Auto,
+            Self::Jpeg => aapl_silicon::compute::image_opt::ImageFormat::Jpeg,
+            Self::Png => aapl_silicon::compute::image_opt::ImageFormat::Png,
+            Self::Webp => aapl_silicon::compute::image_opt::ImageFormat::Webp,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct NativeImageAnalysis {
+    pub width: u32,
+    pub height: u32,
+    pub has_alpha: bool,
+    pub uti: Option<String>,
+    pub file_bytes: u64,
+    pub mean_luma: Option<f64>,
+    pub dark_ratio_pct: Option<f64>,
+    pub bright_ratio_pct: Option<f64>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct NativeImageOptimizeResult {
+    pub output_path: String,
+    pub mime_type: String,
+    pub width: u32,
+    pub height: u32,
+    pub original_width: u32,
+    pub original_height: u32,
+    pub original_bytes: u64,
+    pub output_bytes: u64,
+}
+
+/// Inspects an image file via native `ImageIO` + `Accelerate/vImage` SIMD histogram.
+/// Files larger than 64 MiB skip full RGBA8 histogram decode to stay fast.
+#[uniffi::export]
+pub fn inspect_image_native(path: String) -> Option<NativeImageAnalysis> {
+    const MAX_HISTOGRAM_BYTES: u64 = 64 * 1024 * 1024;
+    const MAX_HISTOGRAM_PIXELS: u64 = 24_000_000;
+
+    let file_bytes = std::fs::metadata(&path).ok()?.len();
+    if file_bytes == 0 || file_bytes > MAX_HISTOGRAM_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    let meta = aapl_silicon::compute::image_opt::inspect_image(&bytes)?;
+
+    let mut mean_luma = None;
+    let mut dark_ratio_pct = None;
+    let mut bright_ratio_pct = None;
+
+    let pixels = u64::from(meta.width).saturating_mul(u64::from(meta.height));
+    if pixels > 0
+        && pixels <= MAX_HISTOGRAM_PIXELS
+        && let Some((rgba, w, h)) = aapl_silicon::compute::image_opt::decode_rgba8(&bytes)
+        && let Ok(hist) = aapl_silicon::compute::image_opt::compute_rgba8_histogram(&rgba, w, h)
+    {
+        let total = (w as f64) * (h as f64);
+        if total > 0.0 {
+            // Rec.709 weighted mean from per-channel 256-bin histograms
+            let channel_mean = |bins: &[u64; 256]| -> f64 {
+                let sum: f64 = bins
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &c)| (i as f64) * (c as f64))
+                    .sum();
+                sum / total
+            };
+            let r_mean = channel_mean(&hist[0]);
+            let g_mean = channel_mean(&hist[1]);
+            let b_mean = channel_mean(&hist[2]);
+            mean_luma = Some(0.2126 * r_mean + 0.7152 * g_mean + 0.0722 * b_mean);
+
+            // Approximate shadow (<32) and highlight (>223) share using green (luma proxy)
+            let dark: u64 = hist[1][..32].iter().sum();
+            let bright: u64 = hist[1][224..].iter().sum();
+            dark_ratio_pct = Some((dark as f64 / total) * 100.0);
+            bright_ratio_pct = Some((bright as f64 / total) * 100.0);
+        }
+    }
+
+    Some(NativeImageAnalysis {
+        width: meta.width,
+        height: meta.height,
+        has_alpha: meta.has_alpha,
+        uti: meta.uti,
+        file_bytes,
+        mean_luma,
+        dark_ratio_pct,
+        bright_ratio_pct,
+    })
+}
+
+/// Downscales and re-encodes an image file using native `ImageIO` + `CoreGraphics`
+/// (`aapl_silicon::compute::image_opt::optimize_image`).
+#[uniffi::export]
+pub fn optimize_image_file_native(
+    src: String,
+    dst: String,
+    max_edge: u32,
+    quality: f32,
+    format: NativeImageFormat,
+) -> Result<NativeImageOptimizeResult, FsError> {
+    let bytes = std::fs::read(&src).map_err(|e| FsError::Other {
+        path: src.clone(),
+        message: e.to_string(),
+    })?;
+    let original_bytes = bytes.len() as u64;
+    let opts = aapl_silicon::compute::image_opt::ImageOptimizeOptions {
+        max_edge: max_edge.max(16),
+        quality: quality.clamp(0.1, 1.0),
+        output_format: format.to_aapl(),
+    };
+    let optimized = aapl_silicon::compute::image_opt::optimize_image(&bytes, opts).ok_or_else(
+        || FsError::Other {
+            path: src.clone(),
+            message: "native image optimization failed".to_string(),
+        },
+    )?;
+    let output_bytes = optimized.bytes.len() as u64;
+    std::fs::write(&dst, &optimized.bytes).map_err(|e| FsError::Other {
+        path: dst.clone(),
+        message: e.to_string(),
+    })?;
+    Ok(NativeImageOptimizeResult {
+        output_path: dst,
+        mime_type: optimized.mime_type,
+        width: optimized.width,
+        height: optimized.height,
+        original_width: optimized.original_width,
+        original_height: optimized.original_height,
+        original_bytes,
+        output_bytes,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Zero-blocking Network.framework Bonjour LAN discovery
+// (aapl_io::net::group_browser)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct BonjourServiceInfo {
+    pub name: String,
+    pub service_type: String,
+    pub domain: String,
+}
+
+/// Persistent zero-blocking Bonjour service browser (`nw_browser_t`) for LAN
+/// SMB/SFTP/Nearby discovery without polling.
+#[derive(uniffi::Object)]
+pub struct BonjourLanBrowser {
+    inner: aapl_io::net::group_browser::BonjourBrowser,
+}
+
+#[uniffi::export]
+impl BonjourLanBrowser {
+    #[uniffi::constructor]
+    pub fn start(service_type: String, domain: Option<String>) -> Result<Self, FsError> {
+        let inner = aapl_io::net::group_browser::BonjourBrowser::start(
+            &service_type,
+            domain.as_deref(),
+        )
+        .map_err(|e| FsError::Other {
+            path: service_type,
+            message: e.to_string(),
+        })?;
+        Ok(Self { inner })
+    }
+
+    pub fn state(&self) -> String {
+        format!("{:?}", self.inner.state())
+    }
+
+    pub fn snapshot(&self) -> Vec<BonjourServiceInfo> {
+        self.inner
+            .snapshot()
+            .into_iter()
+            .map(|s| BonjourServiceInfo {
+                name: s.name,
+                service_type: s.service_type,
+                domain: s.domain,
+            })
+            .collect()
+    }
+
+    pub fn cancel(&self) {
+        self.inner.cancel();
+    }
+}
+
+/// One-shot LAN Bonjour discovery for a given service type (e.g. `"_smb._tcp"`),
+/// waiting up to `wait_ms` (clamped to 50..=3000 ms) before returning the snapshot.
+#[uniffi::export]
+pub fn discover_lan_services(service_type: String, wait_ms: u32) -> Vec<BonjourServiceInfo> {
+    let Ok(browser) =
+        aapl_io::net::group_browser::BonjourBrowser::start(&service_type, Some("local."))
+    else {
+        return Vec::new();
+    };
+    let clamped = wait_ms.clamp(50, 3000);
+    std::thread::sleep(std::time::Duration::from_millis(u64::from(clamped)));
+    let services = browser
+        .snapshot()
+        .into_iter()
+        .map(|s| BonjourServiceInfo {
+            name: s.name,
+            service_type: s.service_type,
+            domain: s.domain,
+        })
+        .collect();
+    browser.cancel();
+    services
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3775,6 +4130,61 @@ mod tests {
         assert_eq!(sim.scanned_images, 2);
         assert_eq!(sim.groups.len(), 1);
         assert_eq!(sim.groups[0].member_paths.len(), 2);
+
+        let _ = remove_path_slim(d.display().to_string());
+    }
+
+    #[test]
+    fn ioport_unicode_image_opt_and_bonjour_smoke() {
+        let d = scratch("wave-new");
+
+        // 1. Apple Silicon IOPort topology & hotplug monitor
+        let ports = sample_ioports();
+        assert!(!ports.is_empty(), "expected at least one Apple Silicon IOPort");
+        let watcher = IoPortHotplugWatcher::start("IOPort".to_string()).unwrap();
+        let _ = watcher.drain_events();
+        drop(watcher);
+
+        // 2. CoreFoundation Unicode normalization & ICU script transforms
+        assert_eq!(normalize_filename_nfc("Cafe\u{0301}".to_string()), "Café");
+        assert_eq!(normalize_search_text("檔案".to_string()), "档案");
+        assert_eq!(segment_cjk_latin_text("APFS壓縮".to_string()), "APFS 壓縮");
+        assert!(!transliterate_to_ascii_latin("東京".to_string()).is_empty());
+
+        // 3. Native ImageIO + vImage inspection & optimization (valid 1x1 24-bit BMP)
+        let bmp: [u8; 58] = [
+            0x42, 0x4D, 0x3A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00, 0x00,
+            0x28, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00,
+            0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x13, 0x0B, 0x00, 0x00,
+            0x13, 0x0B, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x80,
+            0xFF, 0x00,
+        ];
+        let src = d.join("sample.bmp");
+        let dst = d.join("sample_opt.jpg");
+        std::fs::write(&src, bmp).unwrap();
+        let analysis = inspect_image_native(src.display().to_string()).unwrap();
+        assert_eq!(analysis.width, 1);
+        assert_eq!(analysis.height, 1);
+        assert!(analysis.mean_luma.is_some());
+        let opt = optimize_image_file_native(
+            src.display().to_string(),
+            dst.display().to_string(),
+            512,
+            0.82,
+            NativeImageFormat::Jpeg,
+        )
+        .unwrap();
+        assert_eq!(opt.mime_type, "image/jpeg");
+        assert!(opt.output_bytes > 0);
+        assert!(dst.exists());
+
+        // 4. Zero-blocking Network.framework Bonjour LAN browser
+        let browser =
+            BonjourLanBrowser::start("_smb._tcp".to_string(), Some("local.".to_string())).unwrap();
+        let _ = browser.snapshot();
+        assert_ne!(browser.state(), "Failed");
+        browser.cancel();
+        let _ = discover_lan_services("_smb._tcp".to_string(), 60);
 
         let _ = remove_path_slim(d.display().to_string());
     }

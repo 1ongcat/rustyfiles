@@ -546,6 +546,13 @@ final class PreviewPane: FlippedView {
                         out.append((String(localized: "Color Profile"), desc))
                     }
                     out.append((String(localized: "Gamut"), icc.isWideGamut ? "Wide Gamut" : "Standard"))
+                } else if ["jpg", "jpeg", "png", "heic", "heif", "webp", "tif", "tiff", "bmp", "gif"].contains(ext),
+                          let img = inspectImageNative(path: url.path)
+                {
+                    out.append((String(localized: "Image"), "\(img.width)×\(img.height)\(img.hasAlpha ? " · Alpha" : "")"))
+                    if let luma = img.meanLuma {
+                        out.append((String(localized: "Mean Luma"), String(format: "%.0f / 255", luma)))
+                    }
                 }
                 let meta = quickPropertiesRaw(url)
                 let cacheKey = "lines:\(url.path):\(meta?.fileSize ?? 0):\(meta?.contentModificationDate?.timeIntervalSince1970 ?? 0)"

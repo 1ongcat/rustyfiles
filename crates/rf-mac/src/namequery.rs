@@ -63,14 +63,23 @@ pub(crate) fn expand(text: &str) -> String {
     text.split_whitespace().map(|w| kind_word(w).map_or_else(|| w.to_string(), |e| format!("ext:{}", e.join(",")))).collect::<Vec<_>>().join(" ")
 }
 
+/// Canonicalizes a non-ASCII filename or query term via CoreFoundation NFKC +
+/// Apple ICU Traditional-to-Simplified Chinese mapping so macOS NFD/NFC,
+/// fullwidth/halfwidth, and Traditional/Simplified CJK filenames match seamlessly.
+fn canonicalize_unicode(s: &str) -> String {
+    let nfkc = aapl_silicon::compute::unicode::normalize_nfkc(s);
+    aapl_silicon::compute::unicode::traditional_to_simplified(&nfkc)
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct NameQuery {
     pattern: Option<String>,
     /// Pre-lowercased pure ASCII words (no 'i'/'I' to preserve Turkish case-folding parity)
     /// matched with ARM64 NEON SIMD without heap allocations or UTF-8 decoding.
     ascii_words: Vec<Vec<u8>>,
-    /// Remaining words requiring full Unicode/Turkish case-folding.
-    words: Vec<String>,
+    /// Remaining words requiring full Unicode/Turkish case-folding, paired with
+    /// their pre-canonicalized (NFKC + Traditional->Simplified) form for macOS NFD/CJK parity.
+    words: Vec<(String, String)>,
     exts: rf_core::namefilter::NameFilter,
 }
 
@@ -86,7 +95,12 @@ impl NameQuery {
                 if !w.is_empty() && w.is_ascii() && !w.contains(['i', 'I']) {
                     ascii_words.push(w.to_ascii_lowercase().into_bytes());
                 } else {
-                    words.push(w.to_string());
+                    let canon = if w.is_ascii() {
+                        w.to_string()
+                    } else {
+                        canonicalize_unicode(w)
+                    };
+                    words.push((w.to_string(), canon));
                 }
             }
         }
@@ -107,11 +121,49 @@ impl NameQuery {
             return false;
         }
         match &self.pattern {
-            Some(p) => matches_patterns(p, name),
+            Some(p) => {
+                if matches_patterns(p, name) {
+                    return true;
+                }
+                if !name.is_ascii() || !p.is_ascii() {
+                    let canon_name = canonicalize_unicode(name);
+                    let canon_pat = canonicalize_unicode(p);
+                    return matches_patterns(&canon_pat, &canon_name);
+                }
+                false
+            }
             None => {
                 let bytes = name.as_bytes();
-                self.ascii_words.iter().all(|w| contains_ascii_ci_simd(bytes, w))
-                    && self.words.iter().all(|w| contains_ignore_case(name, w))
+                let mut canon_name: Option<String> = None;
+
+                for w in &self.ascii_words {
+                    if !contains_ascii_ci_simd(bytes, w) {
+                        // Fallback for fullwidth ASCII filenames (e.g. "ＲＥＡＤＭＥ.txt") via NFKC.
+                        if name.is_ascii() {
+                            return false;
+                        }
+                        let cn = canon_name
+                            .get_or_insert_with(|| canonicalize_unicode(name))
+                            .as_str();
+                        if !contains_ascii_ci_simd(cn.as_bytes(), w) {
+                            return false;
+                        }
+                    }
+                }
+                for (raw_w, canon_w) in &self.words {
+                    if !contains_ignore_case(name, raw_w) {
+                        if name.is_ascii() && raw_w.is_ascii() {
+                            return false;
+                        }
+                        let cn = canon_name
+                            .get_or_insert_with(|| canonicalize_unicode(name))
+                            .as_str();
+                        if !contains_ignore_case(cn, canon_w) {
+                            return false;
+                        }
+                    }
+                }
+                true
             }
         }
     }
@@ -133,7 +185,7 @@ impl NameQuery {
                 terms.push(s.to_string());
             }
         }
-        for w in &self.words {
+        for (w, _) in &self.words {
             if !w.is_empty() {
                 terms.push(w.clone());
             }
@@ -159,7 +211,11 @@ impl NameQuery {
             return true;
         }
         let text = String::from_utf8_lossy(bytes);
-        self.words.iter().all(|w| contains_ignore_case(&text, w))
+        self.words.iter().all(|(raw_w, canon_w)| {
+            contains_ignore_case(&text, raw_w)
+                || ((!text.is_ascii() || !raw_w.is_ascii())
+                    && contains_ignore_case(&canonicalize_unicode(&text), canon_w))
+        })
     }
 
     /// Returns a safe ASCII substring that `searchfs(2)` can use as a kernel
@@ -169,7 +225,7 @@ impl NameQuery {
         if let Some(word) = self.ascii_words.iter().filter(|w| w.len() >= 2).max_by_key(|w| w.len()) {
             return String::from_utf8(word.clone()).ok();
         }
-        if let Some(word) = self.words.iter().filter(|w| safe(w)).max_by_key(|w| w.len()) {
+        if let Some((word, _)) = self.words.iter().filter(|(w, _)| safe(w)).max_by_key(|(w, _)| w.len()) {
             return Some(word.clone());
         }
         if self.pattern.is_none() && self.ascii_words.is_empty() && self.words.is_empty() && self.exts.exts.len() == 1 && self.exts.not_exts.is_empty() {
@@ -450,5 +506,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn unicode_nfd_nfc_cjk_and_fullwidth_matching() {
+        // macOS APFS/HFS+ NFD filename ("Cafe\u{0301}.pdf") matched by NFC query ("Café")
+        assert!(NameQuery::parse("Café").matches("Cafe\u{0301}.pdf"));
+        assert!(NameQuery::parse("Cafe\u{0301}").matches("Café.pdf"));
+        // Traditional <-> Simplified Chinese cross-matching
+        assert!(NameQuery::parse("档案").matches("2026_檔案管理.pdf"));
+        assert!(NameQuery::parse("檔案").matches("2026_档案管理.pdf"));
+        // Fullwidth ASCII filename matched by halfwidth ASCII query
+        assert!(NameQuery::parse("readme").matches("ＲＥＡＤＭＥ.txt"));
+        // Glob pattern with NFD/NFC and Traditional/Simplified
+        assert!(NameQuery::parse("*档案*.pdf").matches("2026_檔案.pdf"));
     }
 }
