@@ -26,6 +26,9 @@ final class SwipeScrollView: OverlayScrollView {
     var emptyMenu: (() -> NSMenu?)?
     /// Draws optional background content in the viewport area below the document view (issue 3600).
     var drawBelowDocument: ((NSRect) -> Void)?
+    /// When embedded inside a horizontally scrollable Miller columns strip, horizontal scroll
+    /// gestures pan the columns instead of triggering Back/Forward history swipe.
+    weak var horizontalParentScroll: NSScrollView?
 
     /// The two-finger gesture under way: how far the fingers have moved, and where the list
     /// stood sideways when it began.
@@ -42,7 +45,16 @@ final class SwipeScrollView: OverlayScrollView {
     /// usual; when the fingers lift (.ended, or .cancelled as macOS 26 often reports it) a
     /// gesture that went far enough, mostly sideways, goes back or forward.
     override func scrollWheel(with event: NSEvent) {
+        if let parent = horizontalParentScroll, abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY) {
+            travel = nil
+            parent.scrollWheel(with: event)
+            return
+        }
         super.scrollWheel(with: event)
+        guard horizontalParentScroll == nil else {
+            travel = nil
+            return
+        }
         // momentum after the fingers lift is not part of the gesture
         guard event.momentumPhase == [] else { return }
         switch event.phase {

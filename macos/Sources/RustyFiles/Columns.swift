@@ -1,13 +1,85 @@
 import AppKit
 
 /// Columns (Finder-style Miller columns, folder_view.rs `render_columns`): the open folder is
-/// the list's own column, 250 wide; up to two of its parents stand at its left, each marking
-/// the folder on the way, and at its right the folder selected in it shows what is inside.
-/// The side columns are read only: a folder clicked there is opened, a file is selected in
-/// its folder, a double click opens it.
+/// the list's own column, 250 wide; all of its parents stand at its left inside a horizontally
+/// scrollable strip, each marking the folder on the way, and at its right the folder selected
+/// in it shows what is inside. The side columns are read only: a folder clicked there is opened,
+/// a file is selected in its folder, a double click opens it.
 enum ColumnMetrics {
-    static let width: CGFloat = 250
+    /// Matches Finder's `StandardViewOptions.ColumnViewOptions.ColumnWidth` (default 245 pt).
+    static let width: CGFloat = {
+        if let finder = UserDefaults(suiteName: "com.apple.finder"),
+           let opts = finder.dictionary(forKey: "StandardViewOptions")?["ColumnViewOptions"] as? [String: Any],
+           let raw = opts["ColumnWidth"] as? NSNumber {
+            return min(max(CGFloat(raw.doubleValue), 160), 480)
+        }
+        return 245
+    }()
     static let rowH: CGFloat = 28
+}
+
+/// Flipped horizontal canvas holding all Miller columns side by side.
+@MainActor
+final class MillerStripView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+/// Horizontally scrollable container for Miller columns, matching Finder's left/right column
+/// panning via trackpad, Magic Mouse, Shift+wheel, or horizontal scrollbar.
+@MainActor
+final class MillerStripScrollView: OverlayScrollView {
+    let strip = MillerStripView()
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        drawsBackground = false
+        hasHorizontalScroller = true
+        hasVerticalScroller = false
+        horizontalScrollElasticity = .allowed
+        verticalScrollElasticity = .none
+        autohidesScrollers = true
+        scrollerStyle = .overlay
+        documentView = strip
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// Scrolls horizontally so the `[minX, maxX]` range of columns is visible, preferring the
+    /// right edge when the range is wider than the viewport (as Finder does when descending).
+    func revealRange(minX: CGFloat, maxX: CGFloat, animated: Bool) {
+        let viewW = contentView.bounds.width
+        guard viewW > 0 else { return }
+        let maxOffset = max(0, strip.frame.width - viewW)
+        let curX = contentView.bounds.minX
+        let targetX: CGFloat
+        if maxX - minX >= viewW {
+            targetX = min(max(maxX - viewW, 0), maxOffset)
+        } else if maxX > curX + viewW {
+            targetX = min(maxX - viewW, maxOffset)
+        } else if minX < curX {
+            targetX = max(minX, 0)
+        } else {
+            return
+        }
+        guard abs(targetX - curX) > 0.5 else { return }
+        let dest = NSPoint(x: targetX, y: 0)
+        if animated {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.22
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                contentView.animator().setBoundsOrigin(dest)
+            } completionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.reflectScrolledClipView(self.contentView)
+                }
+            }
+        } else {
+            contentView.scroll(to: dest)
+            reflectScrolledClipView(contentView)
+        }
+    }
 }
 
 /// One side column: a folder's items, the one on the way marked.
@@ -113,6 +185,14 @@ final class MillerColumn: OverlayScrollView {
         }
     }
 
+    override func scrollWheel(with event: NSEvent) {
+        if abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY), let parent = enclosingScrollView {
+            parent.scrollWheel(with: event)
+            return
+        }
+        super.scrollWheel(with: event)
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         // the divider at its right (`border_r_1`)
         Palette.of(self).divider.setFill()
@@ -126,6 +206,14 @@ final class MillerColumn: OverlayScrollView {
 final class MillerDivider: NSView {
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func scrollWheel(with event: NSEvent) {
+        if abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY), let parent = enclosingScrollView {
+            parent.scrollWheel(with: event)
+            return
+        }
+        super.scrollWheel(with: event)
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         Palette.of(self).divider.setFill()
         bounds.fill()
@@ -140,6 +228,14 @@ final class MillerRows: HoverView {
         guard let column, p.y >= 4 else { return nil }
         let i = Int((p.y - 4) / ColumnMetrics.rowH)
         return i < column.count ? i : nil
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        if abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY), let parent = enclosingScrollView {
+            parent.scrollWheel(with: event)
+            return
+        }
+        super.scrollWheel(with: event)
     }
 
     override func draw(_ dirtyRect: NSRect) {
