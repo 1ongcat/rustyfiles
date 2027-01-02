@@ -24,6 +24,7 @@ let package = Package(
                 // The static library by full path, so the linker never picks the .dylib next to it.
                 .unsafeFlags([rustLib]),
                 .linkedFramework("Accelerate"),
+                .linkedFramework("AppIntents"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("ColorSync"),
@@ -36,6 +37,7 @@ let package = Package(
                 .linkedFramework("CFNetwork"),
                 .linkedFramework("CoreFoundation"),
                 .linkedFramework("CoreServices"),
+                .linkedFramework("CoreSpotlight"),
                 .linkedFramework("DiskArbitration"),
                 .linkedFramework("IOKit"),
                 .linkedFramework("LatentSemanticMapping"),

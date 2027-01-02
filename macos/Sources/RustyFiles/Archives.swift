@@ -55,8 +55,19 @@ enum ArchiveStore {
 
     static func cached(_ url: URL) -> Archive? { archives[key(url)] }
     static func store(_ archive: Archive, for url: URL) { archives[key(url)] = archive }
-    static func password(for url: URL) -> String? { passwords[url.path] }
+    static func password(for url: URL) -> String? {
+        if let pw = passwords[url.path] { return pw }
+        guard ProcessInfo.processInfo.environment["RF_SELFTEST"] == nil,
+              let saved = KeychainStore.genericPassword(service: KeychainStore.archiveService, account: url.standardizedFileURL.path)
+        else { return nil }
+        passwords[url.path] = saved
+        return saved
+    }
     static func setPassword(_ pw: String, for url: URL) { passwords[url.path] = pw }
+    static func forgetKeychainPassword(for url: URL) {
+        passwords.removeValue(forKey: url.path)
+        KeychainStore.deleteGenericPassword(service: KeychainStore.archiveService, account: url.standardizedFileURL.path)
+    }
 
     /// Asks for an archive's password (nil: cancelled).
     static func askPassword(for url: URL, in window: NSWindow?, wrong: Bool) -> String? {
@@ -65,13 +76,23 @@ enum ArchiveStore {
             ? String(localized: "The password for “\(url.lastPathComponent)” is not right.")
             : String(localized: "“\(url.lastPathComponent)” is protected by a password.")
         alert.informativeText = String(localized: "Enter the password to open it.")
-        let field = PasswordField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-        alert.accessoryView = field
+        let field = PasswordField(frame: NSRect(x: 0, y: 26, width: 260, height: 24))
+        let remember = NSButton(checkboxWithTitle: String(localized: "Remember password in Keychain"), target: nil, action: nil)
+        remember.frame = NSRect(x: 0, y: 0, width: 260, height: 20)
+        remember.state = .off
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: 260, height: 50))
+        box.addSubview(field)
+        box.addSubview(remember)
+        alert.accessoryView = box
         alert.addButton(withTitle: String(localized: "Open"))
         alert.addButton(withTitle: String(localized: "Cancel"))
         alert.window.initialFirstResponder = field.field
         guard alert.runModal() == .alertFirstButtonReturn, !field.stringValue.isEmpty else { return nil }
-        return field.stringValue
+        let pw = field.stringValue
+        if remember.state == .on, ProcessInfo.processInfo.environment["RF_SELFTEST"] == nil {
+            KeychainStore.setGenericPassword(pw, service: KeychainStore.archiveService, account: url.standardizedFileURL.path)
+        }
+        return pw
     }
 
     /// Runs `work` on an archive, prompting for a password and reopening if `ArchiveError.PasswordNeeded`

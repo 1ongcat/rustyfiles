@@ -23,6 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         StateAPI.apply()
         FastSearchIndex.shared.apply()
         SearchAPI.apply()
+        SpotlightIndexer.start()
         AppIcon.apply()
         // HyperDownload's browser host follows the installed program (and a browser installed since)
         if ProcessInfo.processInfo.environment["RF_SELFTEST"] == nil { DispatchQueue.global(qos: .utility).async { HyperDownload.registerBrowserHost() } }
@@ -286,6 +287,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool { true }
+
+    /// Handles opening pinned folders, bookmarks, aliases, or servers from system Spotlight.
+    func application(_ application: NSApplication, continue userActivity: NSUserActivity, restorationHandler: @escaping ([any NSUserActivityRestoring]) -> Void) -> Bool {
+        SpotlightIndexer.handle(userActivity, in: self)
+    }
 
     /// Folders dropped on the Dock icon or opened with `open -a rustyfiles <folder>`.
     func application(_ application: NSApplication, open urls: [URL]) {

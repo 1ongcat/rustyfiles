@@ -193,11 +193,21 @@ enum ConnectServer {
 
     static func mount(_ url: URL, window: NSWindow?, then open: @escaping (URL) -> Void) {
         let job = StatusCenter.shared.add(title: String(localized: "Connecting to \(url.host ?? url.absoluteString)"), folder: nil, cancel: nil)
-        // macOS asks for the name and password itself when the server wants them
+        // Reuse Keychain internet credentials when saved; otherwise macOS prompts for them.
+        let saved = KeychainStore.internetPassword(for: url)
         let ui = NSMutableDictionary()
         ui[kNAUIOptionKey] = kNAUIOptionAllowUI
         var request: AsyncRequestID?
-        let status = NetFSMountURLAsync(url as CFURL, nil, nil, nil, ui, nil, &request, DispatchQueue.main) { status, _, mounts in
+        let status = NetFSMountURLAsync(
+            url as CFURL,
+            nil,
+            saved?.account as CFString?,
+            saved?.password as CFString?,
+            ui,
+            nil,
+            &request,
+            DispatchQueue.main
+        ) { status, _, mounts in
             MainActor.assumeIsolated {
                 let points = (mounts as? [String]) ?? []
                 if status == 0, let first = points.first {

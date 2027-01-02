@@ -299,13 +299,32 @@ final class PreviewPane: FlippedView {
             if let r = Self.resume, r.url == url { putBack(at: r.at, gen: generation, tries: 20) }
         }
         setProperties(Self.quickProperties(url, folder: folder, knownFolderCount: knownFolderCount))
-        if onlineOnly { needsLayout = true; return } // issue 7622: never run slowProperties on a dataless item
-        // the slow ones (folder contents, picture size, duration) come when they are known
         let gen = generation
+        let isCloud = onlineOnly || CloudItemStatus.isCloudPath(url)
         let hasCount = knownFolderCount != nil
         let onDisk = AppSettings.folderSizeOnDisk
+        if onlineOnly {
+            // issue 7622: never run slowProperties on a dataless item; only read cached cloud status metadata.
+            DispatchQueue.global(qos: .userInitiated).async {
+                let status = CloudItemStatus.status(for: url)
+                guard let status else { return }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard gen == self.generation else { return }
+                        self.setProperties(self.properties + [(String(localized: "Cloud status"), status.detailLabel)])
+                    }
+                }
+            }
+            needsLayout = true
+            return
+        }
+        // the slow ones (folder contents, picture size, duration) come when they are known
         DispatchQueue.global(qos: .userInitiated).async {
-            let more = Self.slowProperties(url, folder: folder, skipContains: hasCount, onDisk: onDisk)
+            var more: [(String, String)] = []
+            if isCloud, let status = CloudItemStatus.status(for: url) {
+                more.append((String(localized: "Cloud status"), status.detailLabel))
+            }
+            more.append(contentsOf: Self.slowProperties(url, folder: folder, skipContains: hasCount, onDisk: onDisk))
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard gen == self.generation, !more.isEmpty else { return }

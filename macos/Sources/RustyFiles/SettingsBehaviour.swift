@@ -337,7 +337,10 @@ extension AppSettings {
     /// "@name" in the address bar goes to the folder (settings.rs `folder_aliases`).
     static var folderAliases: [String: String] {
         get { d.dictionary(forKey: "folderAliases") as? [String: String] ?? [:] }
-        set { store(newValue, "folderAliases") }
+        set {
+            store(newValue, "folderAliases")
+            SpotlightIndexer.scheduleReindex()
+        }
     }
 }
 

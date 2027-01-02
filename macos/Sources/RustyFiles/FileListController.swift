@@ -116,6 +116,9 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     /// Tags and Git states of the folder shown, by name (Git when its column is on, tags for the dots too).
     private var tagsByName: [String: [String]] = [:]
     private var gitByName: [String: String] = [:]
+    /// Cached cloud sync states (ubiquitous `URLResourceKey`) for rows in cloud folders.
+    private var cloudStatusByPath: [String: CloudItemState] = [:]
+    private var cloudStatusInFlight: Set<String> = []
     /// The Spotlight properties of the items, for the property columns that are on.
     private var propsByName: [String: [ListColumn: String]] = [:]
     var showHidden = AppSettings.showHidden { didSet { if showHidden != oldValue { rearrange() } } }
@@ -2617,9 +2620,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
                 }
             }
             let localCloudItems = urls.filter { u in
-                guard !Self.isOnlineOnly(u.path) else { return false }
-                let p = u.standardizedFileURL.path
-                return p.contains("/Library/Mobile Documents/") || p.contains("/Library/CloudStorage/")
+                !Self.isOnlineOnly(u.path) && CloudItemStatus.isCloudPath(u)
             }
             if !localCloudItems.isEmpty {
                 b.add(String(localized: "Remove Download"), "cloud-off") { [weak self] in
@@ -2970,13 +2971,42 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         cell.alphaValue = faded(item, row: row) ? 0.5 : 1
         switch col {
         case .status:
-            // as on Windows: a cloud for online-only, a quiet check for what is on this Mac
-            if let path = folder.childPath(row: UInt32(row)), Self.isOnlineOnly(path) {
-                cell.icon = ("cloud", true)
-                cell.text = String(localized: "Online-only")
+            // Show cached ubiquitous sync state when available; fall back to fast `SF_DATALESS` check.
+            if let path = folder.childPath(row: UInt32(row)) {
+                if let state = cloudStatusByPath[path] {
+                    cell.icon = state.icon
+                    cell.text = state.label
+                } else {
+                    if Self.isOnlineOnly(path) {
+                        cell.icon = CloudItemState.onlineOnly.icon
+                        cell.text = CloudItemState.onlineOnly.label
+                    } else {
+                        cell.icon = CloudItemState.local.icon
+                        cell.text = CloudItemState.local.label
+                    }
+                    if isCloudFolder, !cloudStatusInFlight.contains(path) {
+                        cloudStatusInFlight.insert(path)
+                        let currentDir = self.url
+                        let itemURL = URL(fileURLWithPath: path)
+                        DispatchQueue.global(qos: .utility).async { [weak self] in
+                            let state = CloudItemStatus.status(for: itemURL)
+                            DispatchQueue.main.async {
+                                MainActor.assumeIsolated {
+                                    guard let self, self.url == currentDir else { return }
+                                    self.cloudStatusInFlight.remove(path)
+                                    guard let state else { return }
+                                    self.cloudStatusByPath[path] = state
+                                    if let colIdx = self.table.tableColumns.firstIndex(where: { $0.identifier.rawValue == ListColumn.status.rawValue }) {
+                                        self.table.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integer: colIdx))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             } else {
-                cell.icon = ("circle-check", false)
-                cell.text = String(localized: "Available on this device")
+                cell.icon = CloudItemState.local.icon
+                cell.text = CloudItemState.local.label
             }
         case .modified: cell.text = display.date(item.modifiedMs)
         case .created: cell.text = item.createdMs > 0 ? display.date(item.createdMs) : ""
@@ -3968,6 +3998,8 @@ extension FileListController {
             tagsByName = [:]
             gitByName = [:]
             propsByName = [:]
+            cloudStatusByPath = [:]
+            cloudStatusInFlight = []
         }
         guard archive == nil else { return }
         let wantTags = AppSettings.showsColumn(.tags) || viewMode == .details && !onNetwork, wantGit = AppSettings.showsColumn(.git)
