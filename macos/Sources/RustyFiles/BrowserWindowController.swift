@@ -568,10 +568,16 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
             guard let self else { return }
             if item.kind == .connect { return self.connectToServer(nil) }
             guard let url = item.url else { return }
+            if item.kind == .network && !url.isFileURL {
+                ConnectServer.mount(url, window: self.window) { [weak self] mounted in
+                    self?.navigateTakingKeyboard(to: mounted, markFirst: true)
+                }
+                return
+            }
             // a folder opened from the sidebar takes the keyboard: the arrows work in the list at
             // once (the sidebar is mouse-only and would stay first responder); Columns marks its first row
             let opensFolder = url.isFileURL && item.kind != .trash
-            if item.kind == .drive, url.standardizedForNavigation == self.tab.url, self.tab.error != nil {
+            if (item.kind == .drive || item.kind == .network), url.standardizedForNavigation == self.tab.url, self.tab.error != nil {
                 // A drive may have become readable since the first attempt.
                 self.tab.error = nil
                 if self.list.viewMode == .columns { self.list.selectFirstIn = self.tab.url }

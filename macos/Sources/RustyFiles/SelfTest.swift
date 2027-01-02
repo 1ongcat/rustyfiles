@@ -45,7 +45,7 @@ enum SelfTest {
         let sidebarOrder = AppSettings.defaultSidebarSectionOrder
         check(AppSettings.normalizedSidebarSectionOrder([]) == sidebarOrder,
               "a missing sidebar order keeps the original layout")
-        check(AppSettings.normalizedSidebarSectionOrder(["drives", "unknown", "drives"]) == [.drives, .libraries, .pinned, .cloud, .tree, .tags],
+        check(AppSettings.normalizedSidebarSectionOrder(["drives", "unknown", "drives"]) == [.drives, .libraries, .pinned, .cloud, .network, .tree, .tags],
               "the saved sidebar order skips duplicates and unknown sections and appends missing ones")
         check(SidebarSectionOrderView.moving(sidebarOrder, from: 0, before: sidebarOrder.count) == Array(sidebarOrder.dropFirst()) + [.libraries]
                 && SidebarSectionOrderView.moving(sidebarOrder, from: 1, before: 0).first == .pinned

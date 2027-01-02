@@ -11,7 +11,14 @@ enum ConnectServer {
 
     static var recent: [String] {
         get { UserDefaults.standard.stringArray(forKey: key) ?? [] }
-        set { UserDefaults.standard.set(Array(newValue.prefix(10)), forKey: key) }
+        set {
+            UserDefaults.standard.set(Array(newValue.prefix(10)), forKey: key)
+            NotificationCenter.default.post(name: .rfNetworkServersChanged, object: nil)
+        }
+    }
+
+    static func removeRecent(_ address: String) {
+        recent = recent.filter { $0 != address }
     }
 
     static func ask(in window: NSWindow?, then open: @escaping (URL) -> Void) {
@@ -184,7 +191,7 @@ enum ConnectServer {
         }
     }
 
-    private static func mount(_ url: URL, window: NSWindow?, then open: @escaping (URL) -> Void) {
+    static func mount(_ url: URL, window: NSWindow?, then open: @escaping (URL) -> Void) {
         let job = StatusCenter.shared.add(title: String(localized: "Connecting to \(url.host ?? url.absoluteString)"), folder: nil, cancel: nil)
         // macOS asks for the name and password itself when the server wants them
         let ui = NSMutableDictionary()
@@ -222,5 +229,71 @@ enum ConnectServer {
         a.messageText = text
         a.alertStyle = .warning
         if let window { a.beginSheetModal(for: window) } else { a.runModal() }
+    }
+}
+
+extension Notification.Name {
+    static let rfNetworkServersChanged = Notification.Name("rfNetworkServersChanged")
+}
+
+/// Persistent zero-blocking LAN file-server monitor backed by `BonjourLanBrowser` (`nw_browser_t`)
+/// for the Network sidebar section (discussion #5216, PR #7020).
+@MainActor
+final class LanServerMonitor {
+    struct Server: Equatable {
+        let name: String
+        let scheme: String
+        let address: String
+        let url: URL
+    }
+
+    static let shared = LanServerMonitor()
+    private(set) var servers: [Server] = []
+    private var smbBrowser: BonjourLanBrowser?
+    private var afpBrowser: BonjourLanBrowser?
+    private var timer: Timer?
+    private var started = false
+
+    private init() {}
+
+    func start() {
+        guard !started else { return }
+        started = true
+        smbBrowser = try? BonjourLanBrowser.start(serviceType: "_smb._tcp", domain: "local.")
+        afpBrowser = try? BonjourLanBrowser.start(serviceType: "_afp._tcp", domain: "local.")
+        for delay in [0.6, 2.0, 5.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.refreshNow()
+            }
+        }
+        timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.refreshNow() }
+        }
+    }
+
+    func refreshNow() {
+        guard started else { return }
+        var byKey: [String: Server] = [:]
+        // Prefer SMB over AFP when a server advertises both.
+        let batches: [(String, [BonjourServiceInfo])] = [
+            ("afp", afpBrowser?.snapshot() ?? []),
+            ("smb", smbBrowser?.snapshot() ?? []),
+        ]
+        for (scheme, list) in batches {
+            for svc in list {
+                let name = svc.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty else { continue }
+                let host = name.hasSuffix(".local") ? name : "\(name).local"
+                let encodedHost = host.addingPercentEncoding(withAllowedCharacters: .urlHostAllowed) ?? host
+                let addr = "\(scheme)://\(encodedHost)"
+                guard let url = URL(string: addr) else { continue }
+                byKey[name.lowercased()] = Server(name: name, scheme: scheme, address: addr, url: url)
+            }
+        }
+        let next = byKey.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        if next != servers {
+            servers = next
+            NotificationCenter.default.post(name: .rfNetworkServersChanged, object: nil)
+        }
     }
 }

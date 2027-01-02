@@ -6,7 +6,7 @@ import AppKit
 /// background of its own: the window's glass shows.
 @MainActor
 final class SidebarView: FlippedView {
-    enum Kind { case home, place, pinned, cloud, drive, connect, tag, tree, downloads, trash, settings, header }
+    enum Kind { case home, place, pinned, cloud, drive, network, connect, tag, tree, downloads, trash, settings, header }
 
     struct Item {
         let kind: Kind
@@ -15,6 +15,10 @@ final class SidebarView: FlippedView {
         let url: URL?
         /// A tag's colour (drawn as a dot in place of the icon).
         var color: NSColor? = nil
+        /// Optional status dot on the trailing edge (e.g. online/offline Network servers).
+        var statusColor: NSColor? = nil
+        /// Dimmed label for offline/saved Network servers.
+        var dimmed = false
         /// The folder tree: how deep, and whether it has folders inside (a chevron).
         var depth = 0
         var expandable = false
@@ -215,6 +219,7 @@ final class SidebarView: FlippedView {
         }
         NotificationCenter.default.addObserver(self, selector: #selector(refreshEjectIndicators), name: Self.ejectStateChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(volumesChanged), name: .rfPinsChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(volumesChanged), name: .rfNetworkServersChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(settingsChanged(_:)), name: .rfSettingsChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(appDidBecomeActive), name: NSApplication.didBecomeActiveNotification, object: nil)
         watchCloudStorage()
@@ -228,6 +233,7 @@ final class SidebarView: FlippedView {
 
     @objc private func appDidBecomeActive() {
         if cloudWatcher == nil { watchCloudStorage() }
+        LanServerMonitor.shared.refreshNow()
         reload()
     }
 
@@ -290,12 +296,16 @@ final class SidebarView: FlippedView {
                 let keys: [URLResourceKey] = [.volumeLocalizedNameKey, .volumeIsLocalKey, .volumeTotalCapacityKey, .volumeAvailableCapacityKey]
                 // no .skipHiddenVolumes: macOS hides browsable volumes from that list, e.g. virtiofs
                 // shared folders (issue 1023) - filter on volumeIsBrowsable ourselves instead
+                let showNetworkSection = AppSettings.showsSection(.network)
                 let volumes = (fm.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: []) ?? [])
                     .filter { (try? $0.resourceValues(forKeys: [.volumeIsBrowsableKey]))?.volumeIsBrowsable ?? false }
+                    .filter { v in
+                        if !showNetworkSection { return true }
+                        return (try? v.resourceValues(forKeys: [.volumeIsLocalKey]))?.volumeIsLocal != false
+                    }
                 if !volumes.isEmpty {
                     addSection(.drives, String(localized: "Drives")) {
-                        // without it a Mac that is not on a share has no way to reach one from here
-                        volumes.filter { !AppSettings.hidesPlace($0) }.map { v in
+                        let driveRows = volumes.filter { !AppSettings.hidesPlace($0) }.map { v -> Item in
                             let values = try? v.resourceValues(forKeys: Set(keys))
                             let icon = values?.volumeIsLocal == false ? "server" : "hard-drive"
                             var item = Item(kind: .drive, title: values?.volumeLocalizedName ?? v.lastPathComponent, icon: icon, url: v)
@@ -307,8 +317,50 @@ final class SidebarView: FlippedView {
                             }
                             item.ejectable = Self.isEjectable(v)
                             return item
-                        } + [Item(kind: .connect, title: String(localized: "Connect to Server…"), icon: "server", url: nil)]
+                        }
+                        return showNetworkSection
+                            ? driveRows
+                            : driveRows + [Item(kind: .connect, title: String(localized: "Connect to Server…"), icon: "server", url: nil)]
                     }
+                }
+            case .network:
+                LanServerMonitor.shared.start()
+                let netKeys: [URLResourceKey] = [.volumeLocalizedNameKey, .volumeIsLocalKey, .volumeIsBrowsableKey]
+                let mountedShares = (fm.mountedVolumeURLs(includingResourceValuesForKeys: netKeys, options: []) ?? [])
+                    .filter {
+                        let v = try? $0.resourceValues(forKeys: Set(netKeys))
+                        return v?.volumeIsBrowsable == true && v?.volumeIsLocal == false && !AppSettings.hidesPlace($0)
+                    }
+                addSection(.network, String(localized: "Network")) {
+                    var rows: [Item] = []
+                    for share in mountedShares {
+                        let name = (try? share.resourceValues(forKeys: [.volumeLocalizedNameKey]).volumeLocalizedName) ?? share.lastPathComponent
+                        var item = Item(kind: .network, title: name, icon: "server", url: share)
+                        item.ejectable = true
+                        item.statusColor = .systemGreen
+                        rows.append(item)
+                    }
+                    let discovered = LanServerMonitor.shared.servers
+                    var seenHosts = Set<String>()
+                    for srv in discovered {
+                        seenHosts.insert(srv.name.lowercased())
+                        seenHosts.insert((srv.url.host ?? "").lowercased())
+                        var item = Item(kind: .network, title: srv.name, icon: "globe", url: srv.url)
+                        item.statusColor = .systemGreen
+                        rows.append(item)
+                    }
+                    for addr in ConnectServer.recent {
+                        guard let u = URL(string: addr), let host = u.host, !host.isEmpty else { continue }
+                        let key = host.lowercased()
+                        if seenHosts.contains(key) || seenHosts.contains(key.replacingOccurrences(of: ".local", with: "")) { continue }
+                        let label = u.path.count > 1 ? "\(host)\(u.path)" : host
+                        var item = Item(kind: .network, title: label, icon: "server", url: u)
+                        item.statusColor = .tertiaryLabelColor
+                        item.dimmed = true
+                        rows.append(item)
+                    }
+                    rows.append(Item(kind: .connect, title: String(localized: "Connect to Server…"), icon: "server", url: nil))
+                    return rows
                 }
             case .tree:
                 addSection(.tree, String(localized: "Folders")) {
@@ -779,11 +831,17 @@ final class SidebarListView: HoverView {
             } else {
                 Draw.icon(item.icon, in: NSRect(x: r.minX + 8, y: r.minY, width: 16, height: r.height), size: 16, color: iconColor)
             }
-            // (an ejectable drive's name and bar make room for its eject button)
+            // (an ejectable drive's name and bar make room for its eject button, and network rows for a status dot)
             let ejectW: CGFloat = item.ejectable ? 22 : 0
+            let statusW: CGFloat = item.statusColor != nil ? 14 : 0
             if item.ejectable, let url = item.url, !SidebarView.isEjecting(url) {
                 let hotEject = hoverPoint.map { ejectRect(i).contains($0) } ?? false
                 Draw.icon("eject", in: ejectRect(i), size: 14, color: hotEject ? p.text : p.textTertiary)
+            }
+            if let dotColor = item.statusColor {
+                let dotX = r.maxX - 8 - ejectW - 6
+                dotColor.setFill()
+                NSBezierPath(ovalIn: NSRect(x: dotX, y: r.midY - 3, width: 6, height: 6)).fill()
             }
             if let used = item.used {
                 // the name, a 2 px bar 5 under it, the numbers 2 under that (workspace.rs sidebar drives)
@@ -797,7 +855,8 @@ final class SidebarListView: HoverView {
                 }
                 continue
             }
-            Draw.text(item.title, in: NSRect(x: r.minX + 8 + 16 + 8, y: r.minY, width: r.width - 40 - ejectW, height: r.height), font: Self.itemFont, color: p.text)
+            Draw.text(item.title, in: NSRect(x: r.minX + 8 + 16 + 8, y: r.minY, width: max(r.width - 40 - ejectW - statusW, 0), height: r.height),
+                      font: Self.itemFont, color: item.dimmed ? p.textTertiary : p.text)
         }
     }
 
@@ -879,9 +938,24 @@ final class SidebarListView: HoverView {
     /// copy the path, Terminal; a drive that can be ejected also offers Eject. The Trash can be
     /// opened and emptied, as in the Dock. Home and Settings have none, as on Windows.
     override func menu(for event: NSEvent) -> NSMenu? {
-        guard let i = index(at: convert(event.locationInWindow, from: nil)), let url = items[i].url, url.isFileURL, let owner
+        guard let i = index(at: convert(event.locationInWindow, from: nil)), let url = items[i].url, let owner
         else { return nil }
         let item = items[i]
+        if item.kind == .network && !url.isFileURL {
+            let b = MenuBuilder()
+            b.add(String(localized: "Connect"), "server") { owner.clicked(item) }
+            b.add(String(localized: "Copy address"), "clipboard-copy") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(url.absoluteString, forType: .string)
+            }
+            if ConnectServer.recent.contains(url.absoluteString) {
+                b.add(String(localized: "Forget server"), "trash") { ConnectServer.removeRecent(url.absoluteString) }
+            }
+            b.separator()
+            b.add(String(localized: "Refresh network"), "rotate-cw") { LanServerMonitor.shared.refreshNow() }
+            return b.done()
+        }
+        guard url.isFileURL else { return nil }
         if item.kind == .trash {
             let b = MenuBuilder()
             b.add(String(localized: "Open"), "square-arrow-out-up-right") { owner.clicked(item) }
@@ -890,13 +964,13 @@ final class SidebarListView: HoverView {
             b.add(String(localized: "Empty Trash…"), "trash") { [weak self] in TrashBin.empty(window: self?.window) }
             return b.done()
         }
-        let b = owner.folderMenu(url, pinnable: item.kind != .drive) { owner.clicked(item) }
+        let b = owner.folderMenu(url, pinnable: item.kind != .drive && item.kind != .network) { owner.clicked(item) }
         // a cloud folder, a drive, Applications or Library can be hidden on its own (issue 141)
         if [.cloud, .drive, .place].contains(item.kind) {
             b.separator()
             b.add(String(localized: "Hide this place"), "eye-off") { AppSettings.hiddenPlaces.append(url.standardizedFileURL.path) }
         }
-        if item.kind == .drive {
+        if item.kind == .drive || item.kind == .network {
             if item.ejectable {
                 b.separator()
                 let busy = SidebarView.isEjecting(url)
