@@ -296,8 +296,9 @@ final class PreviewPane: FlippedView {
         // the slow ones (folder contents, picture size, duration) come when they are known
         let gen = generation
         let hasCount = knownFolderCount != nil
+        let onDisk = AppSettings.folderSizeOnDisk
         DispatchQueue.global(qos: .userInitiated).async {
-            let more = Self.slowProperties(url, folder: folder, skipContains: hasCount)
+            let more = Self.slowProperties(url, folder: folder, skipContains: hasCount, onDisk: onDisk)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard gen == self.generation, !more.isEmpty else { return }
@@ -485,7 +486,7 @@ final class PreviewPane: FlippedView {
 
     /// Read off the main thread: a folder's contents and size; a picture's dimensions; a
     /// recording's length; Finder tags.
-    nonisolated private static func slowProperties(_ url: URL, folder: Bool, skipContains: Bool = false) -> [(String, String)] {
+    nonisolated private static func slowProperties(_ url: URL, folder: Bool, skipContains: Bool = false, onDisk: Bool = false) -> [(String, String)] {
         var out: [(String, String)] = []
         if folder {
             if !skipContains {
@@ -497,7 +498,10 @@ final class PreviewPane: FlippedView {
             let atRoot = parent.path == "/" || ((try? parent.resourceValues(forKeys: [.isVolumeKey]).isVolume) ?? false)
             let isVolume = (try? url.resourceValues(forKeys: [.isVolumeKey]).isVolume) ?? false
             if !atRoot && !isVolume {
-                out.append((String(localized: "Size"), formatSize(bytes: folderSize(path: url.path))))
+                let bytes = onDisk
+                    ? folderSizeWith(path: url.path, onDisk: true)
+                    : folderSize(path: url.path)
+                out.append((String(localized: "Size"), formatSize(bytes: bytes)))
             }
         } else if let src = CGImageSourceCreateWithURL(url as CFURL, nil),
             let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],

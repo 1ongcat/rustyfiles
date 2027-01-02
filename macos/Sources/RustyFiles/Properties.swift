@@ -1079,72 +1079,44 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
         }
     }
 
-    /// Size, size on disk and contents of everything selected, down every folder, updated as it
-    /// goes ("Calculating…" until the end).
+    nonisolated private static func diskText(_ onDisk: UInt64, shared: UInt64) -> String {
+        guard shared > 0 else { return long(onDisk) }
+        return long(onDisk) + " — " + String(localized: "\(formatSize(bytes: shared)) shared")
+    }
+
+    /// Size, size on disk and contents of everything selected, down every folder. Uses the Rust
+    /// clone-aware single-pass walk so APFS clones and hard links are counted once on disk and
+    /// cloud placeholders are never downloaded (issue 7187).
     private func measure() {
         let calculating = String(localized: "Calculating…")
         [sizeValue, diskValue, contentsValue].forEach { $0.stringValue = calculating }
         let token = work
-        let urls = urls
+        let paths = urls.map(\.path)
         DispatchQueue.global(qos: .userInitiated).async {
-            var total: (bytes: UInt64, disk: UInt64, files: Int, dirs: Int) = (0, 0, 0, 0)
-            var last = Date()
-            let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey, .totalFileAllocatedSizeKey]
-            func post(_ done: Bool) {
-                let t = total
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        guard token == self.work else { return }
-                        let suffix = done ? "" : " — " + String(localized: "calculating…")
-                        self.sizeValue.stringValue = Self.long(t.bytes) + suffix
-                        self.diskValue.stringValue = Self.long(t.disk) + suffix
-                        self.contentsValue.stringValue = String(localized: "\(t.files) files, \(t.dirs) folders") + suffix
-                    }
-                }
-            }
-            for u in urls {
-                let top = try? u.resourceValues(forKeys: Set(keys))
-                guard top?.isDirectory == true else {
-                    total.bytes += UInt64(top?.fileSize ?? 0)
-                    total.disk += UInt64(top?.totalFileAllocatedSize ?? 0)
-                    total.files += 1
-                    continue
-                }
-                if urls.count > 1 { total.dirs += 1 }
-                let walker = FileManager.default.enumerator(at: u, includingPropertiesForKeys: keys, options: [], errorHandler: { _, _ in true })
-                while let item = walker?.nextObject() as? URL {
-                    let v = try? item.resourceValues(forKeys: Set(keys))
-                    if v?.isDirectory == true {
-                        total.dirs += 1
-                    } else {
-                        total.files += 1
-                        total.bytes += UInt64(v?.fileSize ?? 0)
-                        total.disk += UInt64(v?.totalFileAllocatedSize ?? 0)
-                    }
-                    if Date().timeIntervalSince(last) > 0.2 {
-                        last = Date()
-                        post(false)
-                        let stop = DispatchQueue.main.sync { MainActor.assumeIsolated { token != self.work } }
-                        if stop { return }
-                    }
-                }
-            }
-            post(true)
-        }
-    }
-
-    /// Size and size on disk of a package, with the list's walk: measure() would download folders still in the cloud.
-    private func measurePackage(_ u: URL) {
-        [sizeValue, diskValue].forEach { $0.stringValue = String(localized: "Calculating…") }
-        let token = work
-        DispatchQueue.global(qos: .userInitiated).async {
-            let size = folderSize(path: u.path)
-            let disk = folderSizeWith(path: u.path, onDisk: true)
+            let b = folderSizeBreakdown(paths: paths)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard token == self.work else { return }
-                    self.sizeValue.stringValue = Self.long(size)
-                    self.diskValue.stringValue = Self.long(disk)
+                    self.sizeValue.stringValue = Self.long(b.logicalBytes)
+                    self.diskValue.stringValue = Self.diskText(b.onDiskBytes, shared: b.sharedBytes)
+                    self.contentsValue.stringValue = String(localized: "\(b.files) files, \(b.dirs) folders")
+                }
+            }
+        }
+    }
+
+    /// Size and size on disk of a package, with the single-pass clone-aware walk.
+    private func measurePackage(_ u: URL) {
+        [sizeValue, diskValue].forEach { $0.stringValue = String(localized: "Calculating…") }
+        let token = work
+        let path = u.path
+        DispatchQueue.global(qos: .userInitiated).async {
+            let b = folderSizeBreakdown(paths: [path])
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard token == self.work else { return }
+                    self.sizeValue.stringValue = Self.long(b.logicalBytes)
+                    self.diskValue.stringValue = Self.diskText(b.onDiskBytes, shared: b.sharedBytes)
                 }
             }
         }

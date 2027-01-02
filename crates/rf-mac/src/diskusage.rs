@@ -444,6 +444,7 @@ impl Walk {
 
     fn list_bulk(&self, path: &Path) -> std::io::Result<Listing> {
         let folder = std::fs::File::open(path)?;
+        let dirfd = folder.as_raw_fd();
         let mut want = AttrList {
             bitmapcount: 5,
             reserved: 0,
@@ -455,12 +456,12 @@ impl Walk {
         };
         let mut out = Listing::default();
         while !self.cancelled.load(Ordering::Relaxed)
-            && next_batch(&folder, &mut want, FSOPT_ATTR_CMN_EXTENDED.into(), |entry| self.take(path, entry, &mut out))?
+            && next_batch(&folder, &mut want, FSOPT_ATTR_CMN_EXTENDED.into(), |entry| self.take(path, dirfd, entry, &mut out))?
         {}
         Ok(out)
     }
 
-    fn take(&self, parent: &Path, e: Entry, out: &mut Listing) {
+    fn take(&self, parent: &Path, dirfd: std::os::fd::RawFd, e: Entry, out: &mut Listing) {
         if e.error != 0 || e.name.is_empty() {
             return;
         }
@@ -473,7 +474,7 @@ impl Walk {
                 out.dirs.push(name.to_string_lossy().into_owned());
             }
         } else {
-            out.files.push((name.to_string_lossy().into_owned(), self.seen.listed_size_on_disk(parent, &e)));
+            out.files.push((name.to_string_lossy().into_owned(), self.seen.listed_size_on_disk_at(dirfd, &e)));
         }
     }
 }

@@ -727,10 +727,12 @@ fn size_batch(
     path: &Path, folder: &fs::File, dev: u64, on_disk: Option<&clones::Seen>, dirs: &mut Vec<PathBuf>,
 ) -> std::io::Result<Option<u64>> {
     use diskusage::*;
+    use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
     /// From `<sys/stat.h>`: a folder of the system disk that is one of the Data volume (/Users).
     const SF_FIRMLINK: u32 = 0x0080_0000;
+    let dirfd = folder.as_raw_fd();
     let mut want = AttrList {
         bitmapcount: 5,
         reserved: 0,
@@ -746,7 +748,7 @@ fn size_batch(
             return;
         }
         if e.kind == VREG {
-            total += on_disk.map_or(e.bytes, |seen| seen.listed_size_on_disk(path, &e));
+            total += on_disk.map_or(e.bytes, |seen| seen.listed_size_on_disk_at(dirfd, &e));
         } else if e.kind == VDIR && e.flags & SF_DATALESS == 0 {
             let dir = path.join(std::ffi::OsStr::from_bytes(e.name));
             // the attributes of a mount point are those of the folder under it: ask for its disk
@@ -842,6 +844,181 @@ pub fn folder_size(path: String) -> u64 {
     folder_size_with(path, false)
 }
 
+/// Single-pass size breakdown for Properties and packages (issue 7187): logical size,
+/// clone- and hard-link-deduplicated size on disk, shared bytes saved by clones/links,
+/// and file/folder counts.
+#[derive(uniffi::Record, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FolderSizeBreakdown {
+    pub logical_bytes: u64,
+    pub on_disk_bytes: u64,
+    pub shared_bytes: u64,
+    pub files: u64,
+    pub dirs: u64,
+}
+
+impl FolderSizeBreakdown {
+    fn add_assign(&mut self, other: Self) {
+        self.logical_bytes += other.logical_bytes;
+        self.on_disk_bytes += other.on_disk_bytes;
+        self.shared_bytes += other.shared_bytes;
+        self.files += other.files;
+        self.dirs += other.dirs;
+    }
+}
+
+/// Walks one or more selected paths in a single pass, deduplicating APFS clones and hard links
+/// per volume so Properties shows accurate on-disk usage without materializing cloud placeholders.
+#[uniffi::export]
+pub fn folder_size_breakdown(paths: Vec<String>) -> FolderSizeBreakdown {
+    use std::collections::HashMap;
+    use std::os::macos::fs::MetadataExt as _;
+    use std::os::unix::fs::MetadataExt;
+    const SF_DATALESS: u32 = 0x4000_0000;
+
+    let mut total = FolderSizeBreakdown::default();
+    let mut seen_by_dev: HashMap<u64, clones::Seen> = HashMap::new();
+    let multi = paths.len() > 1;
+
+    for raw in &paths {
+        let root = Path::new(raw);
+        let Ok(m) = fs::symlink_metadata(root) else { continue };
+        let dev = m.dev();
+        let seen = seen_by_dev.entry(dev).or_default();
+        if m.file_type().is_symlink() {
+            total.files += 1;
+            total.logical_bytes += m.len();
+            continue;
+        }
+        if !m.is_dir() {
+            let (on_disk, shared) = seen.contribution(root, &m);
+            total.files += 1;
+            total.logical_bytes += m.len();
+            total.on_disk_bytes += on_disk;
+            total.shared_bytes += shared;
+            continue;
+        }
+        if multi {
+            total.dirs += 1;
+        }
+        if m.st_flags() & SF_DATALESS != 0 {
+            continue;
+        }
+        total.add_assign(breakdown_dir(root, dev, seen));
+    }
+    total
+}
+
+fn breakdown_batch(
+    path: &Path, folder: &fs::File, dev: u64, seen: &clones::Seen, dirs: &mut Vec<PathBuf>,
+) -> std::io::Result<Option<FolderSizeBreakdown>> {
+    use diskusage::*;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    const SF_FIRMLINK: u32 = 0x0080_0000;
+    let dirfd = folder.as_raw_fd();
+    let mut want = AttrList {
+        bitmapcount: 5,
+        reserved: 0,
+        commonattr: CMN_RETURNED_ATTRS | CMN_ERROR | CMN_NAME | CMN_OBJTYPE | CMN_FLAGS | CMN_FILEID,
+        volattr: 0,
+        dirattr: DIR_MOUNTSTATUS,
+        fileattr: FILE_LINKCOUNT | FILE_ALLOCSIZE | FILE_DATALENGTH,
+        forkattr: clones::CMNEXT_CLONEID | clones::CMNEXT_CLONE_REFCNT,
+    };
+    let mut out = FolderSizeBreakdown::default();
+    let more = next_batch(folder, &mut want, clones::FSOPT_ATTR_CMN_EXTENDED.into(), |e| {
+        if e.error != 0 {
+            return;
+        }
+        if e.kind == VREG {
+            let (on_disk, shared) = seen.listed_contribution_at(dirfd, &e);
+            out.files += 1;
+            out.logical_bytes += e.bytes;
+            out.on_disk_bytes += on_disk;
+            out.shared_bytes += shared;
+        } else if e.kind == VDIR {
+            out.dirs += 1;
+            if e.flags & SF_DATALESS == 0 {
+                let dir = path.join(std::ffi::OsStr::from_bytes(e.name));
+                let same_disk = e.mount_status == 0 && e.flags & SF_FIRMLINK == 0;
+                if same_disk || fs::symlink_metadata(&dir).is_ok_and(|m| m.dev() == dev) {
+                    dirs.push(dir);
+                }
+            }
+        }
+    })?;
+    Ok(more.then_some(out))
+}
+
+fn breakdown_dir(root: &Path, dev: u64, seen: &clones::Seen) -> FolderSizeBreakdown {
+    struct Level {
+        path: PathBuf,
+        folder: fs::File,
+        dirs: Vec<PathBuf>,
+    }
+    let mut total = FolderSizeBreakdown::default();
+    let mut dirs = Vec::new();
+    let listed = fs::File::open(root).and_then(|folder| {
+        while let Some(part) = breakdown_batch(root, &folder, dev, seen, &mut dirs)? {
+            total.add_assign(part);
+        }
+        Ok(())
+    });
+    let bulk_ok = !matches!(&listed, Err(e) if matches!(e.raw_os_error(), Some(diskusage::ENOTSUP | diskusage::EINVAL)));
+    if !bulk_ok {
+        return breakdown_walk_fallback(root, dev, seen);
+    }
+    let open = |path: PathBuf| fs::File::open(&path).ok().map(|folder| Level { path, folder, dirs: Vec::new() });
+    let mut stack: Vec<Level> = dirs.into_iter().filter_map(open).collect();
+    while let Some(top) = stack.last_mut() {
+        if let Some(below) = top.dirs.pop() {
+            stack.extend(open(below));
+            continue;
+        }
+        match breakdown_batch(&top.path, &top.folder, dev, seen, &mut top.dirs) {
+            Ok(Some(part)) => total.add_assign(part),
+            _ => {
+                stack.pop();
+            }
+        }
+    }
+    total
+}
+
+fn breakdown_walk_fallback(dir: &Path, dev: u64, seen: &clones::Seen) -> FolderSizeBreakdown {
+    use std::os::macos::fs::MetadataExt as _;
+    use std::os::unix::fs::MetadataExt;
+    const SF_DATALESS: u32 = 0x4000_0000;
+    let mut total = FolderSizeBreakdown::default();
+    let mut stack: Vec<fs::ReadDir> = fs::read_dir(dir).into_iter().collect();
+    while let Some(top) = stack.last_mut() {
+        let Some(entry) = top.next() else {
+            stack.pop();
+            continue;
+        };
+        let Ok(entry) = entry else { continue };
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
+        let Ok(m) = entry.metadata() else { continue };
+        if ft.is_dir() {
+            total.dirs += 1;
+            if m.dev() == dev && m.st_flags() & SF_DATALESS == 0 {
+                stack.extend(fs::read_dir(entry.path()));
+            }
+        } else if ft.is_file() {
+            let (on_disk, shared) = seen.contribution(&entry.path(), &m);
+            total.files += 1;
+            total.logical_bytes += m.len();
+            total.on_disk_bytes += on_disk;
+            total.shared_bytes += shared;
+        }
+    }
+    total
+}
+
 #[uniffi::export]
 pub fn core_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
@@ -934,6 +1111,46 @@ mod folder_size_tests {
         // the same bytes written again are blocks of their own
         std::fs::write(d.join("b/copy"), vec![1u8; 200_000]).unwrap();
         assert_eq!(size(true), 2 * single);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn breakdown_counts_apfs_clones_and_hard_links_once_and_reports_shared() {
+        use std::os::unix::fs::MetadataExt;
+        let d = std::env::temp_dir().join(format!("rf-mac-size-breakdown-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("a")).unwrap();
+        std::fs::create_dir_all(d.join("b")).unwrap();
+        std::fs::write(d.join("a/one"), vec![1u8; 200_000]).unwrap();
+        let single = std::fs::metadata(d.join("a/one")).unwrap().blocks() * 512;
+
+        // APFS clone across subfolders
+        assert!(std::process::Command::new("/bin/cp").arg("-c").arg(d.join("a/one")).arg(d.join("b/clone")).status().unwrap().success());
+        let b = super::folder_size_breakdown(vec![d.display().to_string()]);
+        assert_eq!(b.logical_bytes, 400_000);
+        assert_eq!(b.on_disk_bytes, single);
+        assert_eq!(b.shared_bytes, single);
+        assert_eq!(b.files, 2);
+        assert_eq!(b.dirs, 2);
+
+        // Multi-selection across two folders deduplicates clones shared between them
+        let multi = super::folder_size_breakdown(vec![d.join("a").display().to_string(), d.join("b").display().to_string()]);
+        assert_eq!(multi.logical_bytes, 400_000);
+        assert_eq!(multi.on_disk_bytes, single);
+        assert_eq!(multi.shared_bytes, single);
+        assert_eq!(multi.files, 2);
+        assert_eq!(multi.dirs, 2);
+
+        // Hard link instead of clone
+        std::fs::remove_file(d.join("b/clone")).unwrap();
+        std::fs::hard_link(d.join("a/one"), d.join("b/link")).unwrap();
+        let h = super::folder_size_breakdown(vec![d.display().to_string()]);
+        assert_eq!(h.logical_bytes, 400_000);
+        assert_eq!(h.on_disk_bytes, single);
+        assert_eq!(h.shared_bytes, single);
+        assert_eq!(h.files, 2);
+        assert_eq!(h.dirs, 2);
+
         let _ = std::fs::remove_dir_all(&d);
     }
 }
