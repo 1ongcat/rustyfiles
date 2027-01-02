@@ -38,6 +38,93 @@ enum TagStore {
         // a Finder colour tag left out of the user's own list still has its colour (issue 7148)
         return NSWorkspace.shared.fileLabels.firstIndex(of: name).flatMap { color($0) }
     }
+}
+
+/// Flowing row of Finder-style coloured tag pills for Properties and the Preview pane (issue 8403).
+@MainActor
+final class TagBadgeView: NSView {
+    let tags: [String]
+    private static let pillH: CGFloat = 18
+    private static let gapX: CGFloat = 6
+    private static let gapY: CGFloat = 4
+    private static let padX: CGFloat = 7
+    private static let dotSize: CGFloat = 8
+    private static let dotGap: CGFloat = 5
+
+    override var isFlipped: Bool { true }
+
+    init(tags: [String]) {
+        self.tags = tags
+        super.init(frame: .zero)
+        setContentHuggingPriority(.defaultLow, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .vertical)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func pillWidth(for name: String) -> CGFloat {
+        let textW = ceil((name as NSString).size(withAttributes: [.font: Metrics.textXs]).width)
+        let hasDot = TagStore.color(of: name) != nil
+        return Self.padX * 2 + (hasDot ? Self.dotSize + Self.dotGap : 0) + textW
+    }
+
+    private func layoutRects(in width: CGFloat) -> [(String, NSRect)] {
+        let maxW = max(width, 60)
+        var x: CGFloat = 0, y: CGFloat = 0
+        var out: [(String, NSRect)] = []
+        for tag in tags {
+            let pw = min(pillWidth(for: tag), maxW)
+            if x > 0 && x + pw > maxW {
+                x = 0
+                y += Self.pillH + Self.gapY
+            }
+            out.append((tag, NSRect(x: x, y: y, width: pw, height: Self.pillH)))
+            x += pw + Self.gapX
+        }
+        return out
+    }
+
+    func height(forWidth width: CGFloat) -> CGFloat {
+        guard let last = layoutRects(in: width).last else { return Self.pillH }
+        return last.1.maxY
+    }
+
+    override var intrinsicContentSize: NSSize {
+        let w = bounds.width > 1 ? bounds.width : 240
+        return NSSize(width: NSView.noIntrinsicMetric, height: height(forWidth: w))
+    }
+
+    override func layout() {
+        super.layout()
+        invalidateIntrinsicContentSize()
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let p = Palette.of(self)
+        for (tag, r) in layoutRects(in: bounds.width) where r.intersects(dirtyRect) {
+            let col = TagStore.color(of: tag)
+            let fill = col?.withAlphaComponent(0.16) ?? p.hover
+            let stroke = col?.withAlphaComponent(0.4) ?? p.divider
+            let path = NSBezierPath(roundedRect: r.insetBy(dx: 0.5, dy: 0.5), xRadius: r.height / 2, yRadius: r.height / 2)
+            fill.setFill()
+            path.fill()
+            stroke.setStroke()
+            path.lineWidth = 1
+            path.stroke()
+            var tx = r.minX + Self.padX
+            if let col {
+                col.setFill()
+                NSBezierPath(ovalIn: NSRect(x: tx, y: r.midY - Self.dotSize / 2, width: Self.dotSize, height: Self.dotSize)).fill()
+                tx += Self.dotSize + Self.dotGap
+            }
+            Draw.text(tag, in: NSRect(x: tx, y: r.minY, width: max(0, r.maxX - tx - Self.padX), height: r.height),
+                      font: Metrics.textXs, color: p.text)
+        }
+    }
+}
+
+extension TagStore {
 
     static let colorNames: [String] = [
         String(localized: "No colour"), String(localized: "Gray"), String(localized: "Green"), String(localized: "Purple"),

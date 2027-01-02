@@ -343,6 +343,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     private let millerDivider = MillerDivider()
     private var millerNeedsScrollToActive = false
     private var millerAnimateScroll = false
+    private var millerAliasToken = 0
 
     private func wireMillerColumn(_ col: MillerColumn) {
         col.isHidden = true
@@ -399,19 +400,51 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
 
     private func updateMillerNext() {
         guard viewMode == .columns else { return }
+        millerAliasToken += 1
         var next: URL?
-        if selectedRows.count == 1, let row = selectedRows.first, let item = folder?.item(row: UInt32(row)), item.isDir, !display.isPackage(item),
-            let p = folder?.childPath(row: UInt32(row))
+        var aliasCandidate: URL?
+        if selectedRows.count == 1, let row = selectedRows.first, let item = folder?.item(row: UInt32(row)),
+           let p = folder?.childPath(row: UInt32(row))
         {
-            next = URL(fileURLWithPath: p)
-        }
-        if next != millerNext.dir {
-            millerNext.show(next, showHidden: showHidden)
-            if !millerNeedsScrollToActive {
-                millerNeedsScrollToActive = true
-                millerAnimateScroll = true
+            if item.isDir && !display.isPackage(item) {
+                next = URL(fileURLWithPath: p)
+            } else if !item.isDir && archive == nil {
+                aliasCandidate = URL(fileURLWithPath: p)
             }
+        }
+        if let next {
+            if next != millerNext.dir {
+                millerNext.show(next, showHidden: showHidden)
+                if !millerNeedsScrollToActive {
+                    millerNeedsScrollToActive = true
+                    millerAnimateScroll = true
+                }
+                card.needsLayout = true
+            }
+            return
+        }
+        if millerNext.dir != nil {
+            millerNext.show(nil, showHidden: showHidden)
             card.needsLayout = true
+        }
+        // Resolve Finder folder aliases off the main thread so selecting an alias in Columns view
+        // shows its target folder in the next column without stalling the UI (issue 7647).
+        guard let candidate = aliasCandidate else { return }
+        let token = millerAliasToken
+        let showHidden = showHidden
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let target = FinderAlias.folder(candidate) else { return }
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.viewMode == .columns, self.millerAliasToken == token else { return }
+                    if target != self.millerNext.dir {
+                        self.millerNext.show(target, showHidden: showHidden)
+                        self.millerNeedsScrollToActive = true
+                        self.millerAnimateScroll = true
+                        self.card.needsLayout = true
+                    }
+                }
+            }
         }
     }
 

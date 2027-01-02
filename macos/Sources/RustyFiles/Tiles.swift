@@ -636,11 +636,46 @@ final class TileCollectionView: NSCollectionView, NSServicesMenuRequestor {
         list.scheduleClickRename(row: list.gridRow(click.item))
     }
 
+    /// Anchor item for Shift-click range selection in Tiles, Cards and List (PR 5009).
+    private var selectionAnchor: IndexPath?
+
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         let downItem = indexPathForItem(at: point)
         list?.cancelClickRename()
         renameClick = downItem.flatMap { startsRename(event, at: $0) ? ($0, event.locationInWindow) : nil }
+        // Shift-click on an item extends a contiguous index range from the anchor item
+        // (NSCollectionView's default grid Shift-click does not do linear range selection).
+        if event.clickCount == 1, isSelectable, allowsMultipleSelection,
+           let at = downItem,
+           event.modifierFlags.contains(.shift),
+           !event.modifierFlags.contains(.control),
+           let list
+        {
+            window?.makeFirstResponder(self)
+            let anchorPath = selectionAnchor
+                ?? selectionIndexPaths.min(by: { list.gridRow($0) < list.gridRow($1) })
+                ?? at
+            let a = list.gridRow(anchorPath)
+            let b = list.gridRow(at)
+            let lo = min(a, b), hi = max(a, b)
+            var range = Set((lo...hi).map { list.gridPath($0) })
+            if event.modifierFlags.contains(.command) {
+                range.formUnion(selectionIndexPaths)
+            }
+            let old = selectionIndexPaths
+            updateMarqueeSelection(range)
+            if selectionAnchor == nil { selectionAnchor = anchorPath }
+            if old != selectionIndexPaths {
+                delegate?.collectionView?(self, didSelectItemsAt: selectionIndexPaths)
+            }
+            return
+        }
+        if let at = downItem, !event.modifierFlags.contains(.control) {
+            selectionAnchor = at
+        } else if downItem == nil, !event.modifierFlags.contains(.shift), !event.modifierFlags.contains(.command) {
+            selectionAnchor = nil
+        }
         if event.clickCount == 1, isSelectable, allowsMultipleSelection,
            downItem == nil,
            !event.modifierFlags.contains(.control) {

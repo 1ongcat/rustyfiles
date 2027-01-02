@@ -170,12 +170,19 @@ final class PreviewPane: FlippedView {
     private func layoutRows(width: CGFloat) -> CGFloat {
         var y: CGFloat = 0
         for pair in rows.subviews.chunked(2) {
-            guard pair.count == 2, let key = pair[0] as? NSTextField, let value = pair[1] as? NSTextField else { continue }
+            guard pair.count == 2, let key = pair[0] as? NSTextField else { continue }
             let vw = width - 92 - 8
-            value.preferredMaxLayoutWidth = vw
-            let h = max(value.sizeThatFits(NSSize(width: vw, height: 400)).height, 16)
+            let h: CGFloat
+            if let value = pair[1] as? NSTextField {
+                value.preferredMaxLayoutWidth = vw
+                h = max(value.sizeThatFits(NSSize(width: vw, height: 400)).height, 16)
+            } else if let badges = pair[1] as? TagBadgeView {
+                h = max(badges.height(forWidth: vw), 18)
+            } else {
+                h = 16
+            }
             key.frame = NSRect(x: 0, y: y, width: 92, height: 16)
-            value.frame = NSRect(x: 100, y: y, width: vw, height: h)
+            pair[1].frame = NSRect(x: 100, y: y, width: vw, height: h)
             y += h + 6
         }
         return max(y - 6, 0)
@@ -406,17 +413,23 @@ final class PreviewPane: FlippedView {
         properties = list
         rows.subviews.forEach { $0.removeFromSuperview() }
         let p = Palette.of(self)
+        let tagsKey = String(localized: "Tags")
         for (k, v) in list {
             let key = NSTextField(labelWithString: k)
             key.font = Metrics.textXs
             key.textColor = p.textSecondary
             key.lineBreakMode = .byTruncatingTail
-            let value = NSTextField(wrappingLabelWithString: v)
-            value.font = Metrics.textXs
-            value.textColor = p.text
-            value.isSelectable = true
             rows.addSubview(key)
-            rows.addSubview(value)
+            if k == tagsKey {
+                let tagList = v.split(separator: "\u{1F}").map(String.init)
+                rows.addSubview(TagBadgeView(tags: tagList.isEmpty ? [v] : tagList))
+            } else {
+                let value = NSTextField(wrappingLabelWithString: v)
+                value.font = Metrics.textXs
+                value.textColor = p.text
+                value.isSelectable = true
+                rows.addSubview(value)
+            }
         }
         needsLayout = true
     }
@@ -582,7 +595,7 @@ final class PreviewPane: FlippedView {
             }
         }
         if let tags = try? url.resourceValues(forKeys: [.tagNamesKey]).tagNames, !tags.isEmpty {
-            out.append((String(localized: "Tags"), tags.joined(separator: ", ")))
+            out.append((String(localized: "Tags"), tags.joined(separator: "\u{1F}")))
         }
         return out
     }

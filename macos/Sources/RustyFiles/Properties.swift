@@ -436,7 +436,7 @@ final class PropertiesWindow: NSWindowController, NSWindowDelegate {
         add(attrs)
 
         if let tags = v?.tagNames, !tags.isEmpty {
-            card([(String(localized: "Tags"), value(tags.joined(separator: ", ")))])
+            card([(String(localized: "Tags"), TagBadgeView(tags: tags))])
         }
 
         // Native macOS Security card: Gatekeeper Quarantine (+ Touch ID clear), APFS Protection Class, Platform Binary
