@@ -242,6 +242,16 @@ impl Only {
         self.0.iter().filter(|s| brings(s, &p)).map(|s| s.matches('/').count()).max().unwrap_or(0)
     }
 
+    /// Normalized exact targets requested in `Options::only`, for early-exit in streaming
+    /// tar extraction once every requested regular file has been written.
+    pub(crate) fn exact_targets(&self) -> HashSet<String> {
+        self.0.iter().cloned().collect()
+    }
+
+    pub(crate) fn norm_rel(&self, rel: &Path) -> String {
+        only_norm(&rel.to_string_lossy(), self.2)
+    }
+
     pub(crate) fn wants(&self, rel: &Path) -> bool {
         if self.1.get(rel) == Some(&Taken::Skip) {
             return false;
@@ -2287,6 +2297,10 @@ fn extract_tar(
     let mut names = names::TarNames::default();
     // small files are written by a pool while the stream keeps decoding (see parwrite)
     let pw = parwrite::ParWriter::new(parwrite::threads(), direct::wanted(dest));
+    // For selective tar extraction (`Options::only`), stop decompressing as soon as every
+    // requested exact file target has been extracted as a regular file (PR 8353).
+    let mut remaining_files = ex.only.exact_targets();
+    let track_early_exit = !remaining_files.is_empty();
     let res = (|| -> Result<()> {
         for (at, e) in ar.entries().context(crate::tr::tr("Tar okunamadı"))?.enumerate() {
             let mut e = e.and_then(holes::Entry::new).context(crate::tr::tr("Tar girdisi okunamadı"))?;
@@ -2328,6 +2342,12 @@ fn extract_tar(
                     pw.submit(dest.join(ex.unlinked(&rel, false)?), data, mt, mode)?;
                 } else {
                     ex.file(&rel, &name, &mut e, size, mt, None, mode)?;
+                }
+                if track_early_exit {
+                    remaining_files.remove(&ex.only.norm_rel(&rel));
+                    if remaining_files.is_empty() && same.is_empty() {
+                        break;
+                    }
                 }
             } else if t.is_hard_link() {
                 let Some(rel) = sanitize(&name)? else { continue };

@@ -767,8 +767,7 @@ impl Walk {
                     }
                 }
                 if e.kind == VDIR && e.flags & SF_DATALESS == 0 {
-                    let ext = name.rsplit_once('.').map(|(_, x)| x.to_ascii_lowercase()).unwrap_or_default();
-                    if PACKAGES.contains(&ext.as_str()) {
+                    if is_package_name(&name) {
                         return;
                     }
                     let p = path.unwrap_or_else(|| dir.join(os_name));
@@ -792,31 +791,43 @@ impl Walk {
             if !self.include_hidden && name.starts_with('.') {
                 continue;
             }
-            let path = e.path();
+            // Build `PathBuf` lazily only for matching hits, content-scanned files, or
+            // non-package subdirectories (avoids per-item path allocation during name search).
+            let mut path: Option<PathBuf> = None;
             let mut matched = false;
             if !self.q.is_empty() && self.q.matches(&name) {
-                found.push(path.display().to_string());
+                let p = e.path();
+                found.push(p.display().to_string());
+                path = Some(p);
                 matched = true;
             }
             let Ok(ft) = e.file_type() else { continue };
             if !matched && self.scan_content && ft.is_file() && self.q.ext_ok(&name) && is_text_scannable(&name)
                 && let Ok(meta) = e.metadata()
-                && file_content_matches(&path, meta.len(), &self.q)
             {
-                found.push(path.display().to_string());
+                let p = path.get_or_insert_with(|| e.path());
+                if file_content_matches(p, meta.len(), &self.q) {
+                    found.push(p.display().to_string());
+                }
             }
             if ft.is_dir() {
-                let ext = name.rsplit_once('.').map(|(_, x)| x.to_ascii_lowercase()).unwrap_or_default();
-                if PACKAGES.contains(&ext.as_str()) {
+                if is_package_name(&name) {
                     continue;
                 }
-                if std::fs::symlink_metadata(&path).is_ok_and(|m| m.dev() == self.dev) {
-                    below.push(path);
+                let p = path.unwrap_or_else(|| e.path());
+                if std::fs::symlink_metadata(&p).is_ok_and(|m| m.dev() == self.dev) {
+                    below.push(p);
                 }
             }
         }
         Ok(())
     }
+}
+
+/// Zero-allocation check for macOS bundle/package directory extensions.
+fn is_package_name(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| PACKAGES.iter().any(|p| ext.eq_ignore_ascii_case(p)))
 }
 
 #[cfg(test)]

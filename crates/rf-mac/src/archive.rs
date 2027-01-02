@@ -352,6 +352,56 @@ impl Archive {
     }
 }
 
+/// Extracts an entire archive straight into `dest` in a single pass without pre-listing it
+/// first (important for streaming formats like `.tar.gz`, which otherwise get decompressed twice).
+#[uniffi::export]
+pub fn extract_archive_watched(
+    path: String, dest: String, password: Option<String>, watch: Arc<dyn ArchiveWatch>,
+) -> Result<u64, ArchiveError> {
+    let p = PathBuf::from(&path);
+    if is_apple_archive(&p) || is_apple_encrypted_archive(&p) {
+        let a = Archive::open(path, password)?;
+        return a.extract_watched(Vec::new(), dest, watch);
+    }
+    let opts = rf_archive::Options { password: password.map(Into::into), ..Default::default() };
+    let stats = rf_archive::extract_with(
+        &p,
+        Path::new(&dest),
+        &opts,
+        &mut |pr| watch.progress(pr.done_bytes, pr.total_bytes),
+        &|| watch.stopped(),
+    )
+    .map_err(ArchiveError::from_anyhow)?;
+    left_out(&p, stats.skipped);
+    Ok(stats.files)
+}
+
+/// Smart-extracts an archive into `into` in a single pass (avoids listing `.tar.gz` before
+/// extracting, eliminating 2 extra full decompressions). Returns the resulting path to select.
+#[uniffi::export]
+pub fn extract_archive_smart_watched(
+    path: String, into: String, password: Option<String>, watch: Arc<dyn ArchiveWatch>,
+) -> Result<String, ArchiveError> {
+    let p = PathBuf::from(&path);
+    if is_apple_archive(&p) || is_apple_encrypted_archive(&p) {
+        let a = Archive::open(path.clone(), password)?;
+        let target = smart_extract_target(path, into);
+        let _ = a.extract_watched(Vec::new(), target[0].clone(), watch)?;
+        return Ok(target[1].clone());
+    }
+    let opts = rf_archive::Options { password: password.map(Into::into), ..Default::default() };
+    let (stats, shown) = rf_archive::extract_smart_with(
+        &p,
+        Path::new(&into),
+        &opts,
+        &mut |pr| watch.progress(pr.done_bytes, pr.total_bytes),
+        &|| watch.stopped(),
+    )
+    .map_err(ArchiveError::from_anyhow)?;
+    left_out(&p, stats.skipped);
+    Ok(shown.display().to_string())
+}
+
 /// Where "Extract here" writes for `archive` inside `into`, as on Windows: an archive whose
 /// members are all under one folder is written as is, anything else into a new folder named
 /// after the archive. Returns (where to extract, the folder that then holds the result).

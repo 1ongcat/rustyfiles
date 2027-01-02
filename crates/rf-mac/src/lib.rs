@@ -334,29 +334,37 @@ impl Folder {
     /// being extended at it. Threads the buffer like the Windows list's
     /// (`folder_view.rs` `on_typeahead`); the match itself is rf-core's `typeahead_row`.
     pub fn typeahead_row(&self, typed: String, cursor: Option<u32>) -> Option<u32> {
-        let order = self.order.read().unwrap();
-        let names: Vec<&str> = order.iter().map(|&i| self.entries[i as usize].shown()).collect();
+        // a control character or the empty text never starts or extends a search
+        if typed.is_empty() || typed.chars().any(|c| c.is_control()) {
+            return None;
+        }
         let now = std::time::Instant::now();
         let mut guard = self.typeahead.write().unwrap();
         let fresh = guard.0.is_empty() || now.duration_since(guard.1) > std::time::Duration::from_millis(900);
         if fresh {
             guard.0.clear();
         }
-        // a control character or the empty text never starts or extends a search
-        if typed.is_empty() || typed.chars().any(|c| c.is_control()) {
-            return None;
-        }
         guard.0.push_str(&rf_core::entry::fold_case(&typed));
         guard.1 = now;
         // repeating one letter cycles through its matches instead of looking for "ooo"
-        let single_repeat = guard.0.chars().count() > 1 && guard.0.chars().all(|c| Some(c) == guard.0.chars().next());
-        let needle: &str = if single_repeat { guard.0.split_at(guard.0.chars().next().unwrap().len_utf8()).0 } else { &guard.0 };
+        let first_char = guard.0.chars().next()?;
+        let single_repeat = guard.0.chars().count() > 1 && guard.0.chars().all(|c| c == first_char);
+        let needle: &str = if single_repeat { &guard.0[..first_char.len_utf8()] } else { &guard.0 };
         let from = match cursor {
             Some(c) if fresh || single_repeat => c as usize + 1,
             Some(c) => c as usize,
             None => 0,
         };
-        rf_core::entry::typeahead_row(&names, needle, from).map(|r| r as u32)
+        let order = self.order.read().unwrap();
+        let n = order.len();
+        if needle.is_empty() || n == 0 {
+            return None;
+        }
+        let start = from % n;
+        (0..n)
+            .map(|k| (start + k) % n)
+            .find(|&row| rf_core::entry::with_folded(self.entries[order[row] as usize].shown(), |s| s.starts_with(needle)))
+            .map(|r| r as u32)
     }
 
     /// Which items these rows show, as numbers that survive `arrange` (the order changes, the
@@ -416,10 +424,14 @@ impl Folder {
             (0..self.entries.len() as u32).into_par_iter().filter(keep).collect()
         };
         // by size, a folder counts with the size worked out for it; one not counted yet goes
-        // last, whichever way the column is sorted (issue 1348: folders stayed in name order)
-        let sizes = self.dir_sizes.read().unwrap().clone();
-        let by_size = matches!(column, SortColumn::Size) && !sizes.is_empty();
-        let size_of = |e: &Entry| if e.is_dir() { sizes.get(&*e.name).copied() } else { Some(e.size) };
+        // last, whichever way the column is sorted (issue 1348: folders stayed in name order).
+        // Borrow the map under the read lock only when sorting by Size (avoiding cloning it on
+        // every arrange), and tie-break every equal-size pair with `natural_cmp` so folders and
+        // files share one transitive strict weak ordering (issue 9034, PR 9097).
+        let sizes_guard = matches!(column, SortColumn::Size).then(|| self.dir_sizes.read().unwrap());
+        let sizes = sizes_guard.as_deref();
+        let by_size = sizes.is_some_and(|s| !s.is_empty());
+        let size_of = |e: &Entry| if e.is_dir() { sizes.and_then(|s| s.get(&*e.name).copied()) } else { Some(e.size) };
         let cmp = |&a: &u32, &b: &u32| -> std::cmp::Ordering {
             let (ea, eb) = (&self.entries[a as usize], &self.entries[b as usize]);
             // an unknown size goes last too
@@ -428,7 +440,7 @@ impl Folder {
             {
                 return is_unread(ea).cmp(&is_unread(eb));
             }
-            if by_size && (ea.is_dir() || eb.is_dir()) {
+            if by_size {
                 if folders_first && ea.is_dir() != eb.is_dir() {
                     return if ea.is_dir() { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater };
                 }
@@ -438,7 +450,10 @@ impl Folder {
                     (None, Some(_)) => std::cmp::Ordering::Greater,
                     (None, None) => std::cmp::Ordering::Equal,
                 };
-                return o.then_with(|| ea.name.to_lowercase().cmp(&eb.name.to_lowercase()));
+                return o.then_with(|| match &then {
+                    Some(t) => t.compare(ea, eb),
+                    None => rf_core::sort::natural_cmp(ea.shown(), eb.shown()),
+                });
             }
             if matches!(column, SortColumn::Added) {
                 if folders_first && ea.is_dir() != eb.is_dir() {
@@ -449,7 +464,7 @@ impl Folder {
                 let o = if ascending { aa.cmp(&ab) } else { ab.cmp(&aa) };
                 return o.then_with(|| match &then {
                     Some(t) => t.compare(ea, eb),
-                    None => ea.name.to_lowercase().cmp(&eb.name.to_lowercase()),
+                    None => rf_core::sort::natural_cmp(ea.shown(), eb.shown()),
                 });
             }
             match &then {
@@ -457,7 +472,7 @@ impl Folder {
                     let aa = self.added_ms.get(a as usize).copied().unwrap_or(0);
                     let ab = self.added_ms.get(b as usize).copied().unwrap_or(0);
                     let to = if then_ascending { aa.cmp(&ab) } else { ab.cmp(&aa) };
-                    spec.compare_key(ea, eb).then(to).then_with(|| ea.name.to_lowercase().cmp(&eb.name.to_lowercase()))
+                    spec.compare_key(ea, eb).then(to).then_with(|| rf_core::sort::natural_cmp(ea.shown(), eb.shown()))
                 }
                 Some(t) => spec.compare_key(ea, eb).then_with(|| t.compare(ea, eb)),
                 None => spec.compare(ea, eb),
@@ -1158,6 +1173,23 @@ mod folder_size_tests {
 #[cfg(test)]
 mod system_files_tests {
     use super::is_system_file;
+
+    #[test]
+    fn size_sort_tie_breaks_transitively_across_files_and_folders() {
+        use super::{Entry, EntryKind, Folder, PathBuf, SortColumn};
+        // Issue #9034: with folders_first = false and equal sizes, files and folders must share
+        // the exact same natural_cmp tie-breaker so strict weak ordering holds.
+        let entries = vec![
+            Entry::new("a10", EntryKind::File, 100, 0, 0, 0),
+            Entry::new("a5", EntryKind::Dir, 0, 0, 0, rf_core::entry::attrs::DIRECTORY),
+            Entry::new("a2", EntryKind::File, 100, 0, 0, 0),
+        ];
+        let folder = Folder::from_entries(PathBuf::from("/tmp"), entries);
+        folder.set_dir_sizes(std::collections::HashMap::from([("a5".to_string(), 100)]));
+        folder.arrange(SortColumn::Size, true, false, true, String::new(), None, true);
+        let names: Vec<String> = (0..folder.count()).map(|r| folder.item(r).unwrap().name).collect();
+        assert_eq!(names, vec!["a2", "a5", "a10"]);
+    }
 
     #[test]
     fn knows_the_files_macos_keeps_for_itself() {

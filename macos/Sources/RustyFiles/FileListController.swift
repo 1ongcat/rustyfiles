@@ -2680,11 +2680,17 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         m.add(String(localized: "Extract here"), "folder-down") {
             extract { u in (u.deletingLastPathComponent().path, u.lastPathComponent) }
         }
-        m.add(String(localized: "Extract smartly"), "zap") {
-            extract { u in
-                let target = smartExtractTarget(archive: u.path, into: u.deletingLastPathComponent().path)
-                return (target[0], URL(fileURLWithPath: target[1]).lastPathComponent)
-            }
+        m.add(String(localized: "Extract smartly"), "zap") { [weak self] in
+            ArchiveWork.extractSmart(urls, into: here, done: { names in
+                self?.reloadSelecting(names)
+                guard AppSettings.openAfterExtract, let dir = urls.first?.deletingLastPathComponent() else { return }
+                let folder: URL? = names.count == 1 ? {
+                    let u = dir.appendingPathComponent(names[0])
+                    var isDir: ObjCBool = false
+                    return FileManager.default.fileExists(atPath: u.path, isDirectory: &isDir) && isDir.boolValue ? u : nil
+                }() : nil
+                self?.onOpenFolder?(folder ?? dir)
+            }, failed: { self?.onError?($0) })
         }
         let own = urls.count == 1
             ? String(localized: "Extract to folder: \(urls[0].deletingPathExtension().lastPathComponent)/")

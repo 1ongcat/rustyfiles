@@ -139,6 +139,37 @@ enum ArchiveStore {
         }
     }
 
+    /// Runs `work` directly with the archive's password without pre-listing it via `Archive.open`
+    /// (keeps streaming formats like `.tar.gz` single-pass), prompting on `ArchiveError.PasswordNeeded`.
+    nonisolated static func runWithDirectPassword<T>(
+        for url: URL,
+        _ work: (String?) throws -> T
+    ) throws -> T {
+        var pw: String? = DispatchQueue.main.sync { MainActor.assumeIsolated { password(for: url) } }
+        var wrong = false
+        while true {
+            do {
+                return try work(pw)
+            } catch ArchiveError.PasswordNeeded {
+                guard ProcessInfo.processInfo.environment["RF_SELFTEST"] == nil else {
+                    throw FileOps.Failure(message: String(localized: "“\(url.lastPathComponent)” needs a password."))
+                }
+                let asked: String? = DispatchQueue.main.sync {
+                    MainActor.assumeIsolated {
+                        let win = NSApp.keyWindow ?? NSApp.mainWindow
+                        return askPassword(for: url, in: win, wrong: wrong)
+                    }
+                }
+                guard let asked else {
+                    throw FileOps.Failure(message: String(localized: "“\(url.lastPathComponent)” needs a password."))
+                }
+                DispatchQueue.main.sync { MainActor.assumeIsolated { setPassword(asked, for: url) } }
+                pw = asked
+                wrong = true
+            }
+        }
+    }
+
     /// A new, empty folder for files written out of archives (opened, previewed, copied).
     nonisolated static func scratchFolder() -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rustyfiles-archives", isDirectory: true)

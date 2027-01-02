@@ -88,17 +88,33 @@ enum ArchiveWork {
         }, failed: failed)
     }
 
-    /// Extracts archive files; `one` says where each goes and what is shown for it in the end.
+    /// Extracts archive files in a single pass without pre-listing (`one` says where each goes
+    /// and what is shown for it in the end).
     static func extract(_ urls: [URL], into folder: URL, _ one: @escaping @Sendable (URL) throws -> (dest: String, shown: String),
                         done: @escaping ([String]) -> Void, failed: @escaping (String) -> Void) {
         run(String(localized: "Extracting \(names(urls)) to \(folder.lastPathComponent)"), folder: folder, { watch in
             try urls.map { u in
                 let to = try one(u)
-                try ArchiveStore.runWithPassword(for: u) { a in
-                    _ = try a.extractWatched(innerPaths: [], dest: to.dest, watch: watch)
+                try ArchiveStore.runWithDirectPassword(for: u) { pw in
+                    _ = try extractArchiveWatched(path: u.path, dest: to.dest, password: pw, watch: watch)
                 }
                 watch.next()
                 return to.shown
+            }
+        }, done: done, failed: failed)
+    }
+
+    /// Smart-extracts archive files into `folder` in a single pass (avoids pre-listing `.tar.gz`
+    /// twice before extraction).
+    static func extractSmart(_ urls: [URL], into folder: URL,
+                             done: @escaping ([String]) -> Void, failed: @escaping (String) -> Void) {
+        run(String(localized: "Extracting \(names(urls)) to \(folder.lastPathComponent)"), folder: folder, { watch in
+            try urls.map { u in
+                let shownPath = try ArchiveStore.runWithDirectPassword(for: u) { pw in
+                    try extractArchiveSmartWatched(path: u.path, into: folder.path, password: pw, watch: watch)
+                }
+                watch.next()
+                return URL(fileURLWithPath: shownPath).lastPathComponent
             }
         }, done: done, failed: failed)
     }

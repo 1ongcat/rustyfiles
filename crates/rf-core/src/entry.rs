@@ -391,7 +391,7 @@ pub fn contains_folded(haystack: &str, folded_needle: &str) -> bool {
     with_folded(haystack, |name| name.contains(folded_needle))
 }
 
-fn with_folded(s: &str, test: impl FnOnce(&str) -> bool) -> bool {
+pub fn with_folded(s: &str, test: impl FnOnce(&str) -> bool) -> bool {
     thread_local! {
         static NAME: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     }
