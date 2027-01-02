@@ -978,10 +978,8 @@ final class StatusBarView: FlippedView {
             r.size.width = max(updateRect.minX - 8 - r.minX, 0)
         }
         if let git {
-            var text = git.branch
-            if git.ahead > 0 { text += "  ↑\(git.ahead)" }
-            if git.behind > 0 { text += "  ↓\(git.behind)" }
-            let tw = min(Draw.textWidth(text, font: Metrics.textXs), 220)
+            let text = git.statusBarText
+            let tw = min(Draw.textWidth(text, font: Metrics.textXs), 300)
             let w = 16 + 6 + tw + 12
             gitRect = NSRect(x: r.maxX - w, y: r.midY - 11, width: w, height: 22)
             Draw.roundedRect(gitRect, radius: Metrics.radiusSmall, fill: p.hover)

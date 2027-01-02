@@ -8,9 +8,31 @@ enum GitRepo {
     struct Info: Sendable, Equatable {
         let root: URL
         let branch: String
+        let oid: String
         let ahead: Int
         let behind: Int
         let hasUpstream: Bool
+        let staged: Int
+        let modified: Int
+        let untracked: Int
+        let conflicted: Int
+
+        /// Compact status bar label: `branch [5bd91c7][?1⇡1]`.
+        var statusBarText: String {
+            var parts = branch
+            var badges = ""
+            if !oid.isEmpty { badges += "[\(oid)]" }
+            var state = ""
+            if conflicted > 0 { state += "=\(conflicted)" }
+            if staged > 0 { state += "+\(staged)" }
+            if modified > 0 { state += "!\(modified)" }
+            if untracked > 0 { state += "?\(untracked)" }
+            if ahead > 0 { state += "⇡\(ahead)" }
+            if behind > 0 { state += "⇣\(behind)" }
+            if !state.isEmpty { badges += "[\(state)]" }
+            if !badges.isEmpty { parts += " \(badges)" }
+            return parts
+        }
     }
 
     /// Runs git in `dir`; (exit status, output, error output). Never with what the repository's own
@@ -191,21 +213,40 @@ enum GitRepo {
         guard dir.isFileURL, isLocalVolume(dir), FileManager.default.isExecutableFile(atPath: AppSettings.gitProgram) else { return nil }
         // a quick look for a .git above, so folders outside any repository cost nothing
         guard let d = repoRoot(dir) else { return nil }
-        let (st, out, _) = run(["status", "--porcelain=v2", "--branch", "--untracked-files=no"], in: dir)
+        let (st, out, _) = run(["status", "--porcelain=v2", "--branch", "--untracked-files=normal"], in: dir)
         guard st == 0 else { return nil }
-        var branch = "", ahead = 0, behind = 0, upstream = false
+        var branch = "", oid = "", ahead = 0, behind = 0, upstream = false
+        var staged = 0, modified = 0, untracked = 0, conflicted = 0
         for line in out.split(separator: "\n") {
-            if line.hasPrefix("# branch.head ") { branch = String(line.dropFirst("# branch.head ".count)) }
-            if line.hasPrefix("# branch.upstream ") { upstream = true }
-            if line.hasPrefix("# branch.ab ") {
+            if line.hasPrefix("# branch.oid ") {
+                let raw = line.dropFirst("# branch.oid ".count)
+                if raw != "(initial)" { oid = String(raw.prefix(7)) }
+            } else if line.hasPrefix("# branch.head ") {
+                branch = String(line.dropFirst("# branch.head ".count))
+            } else if line.hasPrefix("# branch.upstream ") {
+                upstream = true
+            } else if line.hasPrefix("# branch.ab ") {
                 for part in line.dropFirst("# branch.ab ".count).split(separator: " ") {
                     if part.hasPrefix("+") { ahead = Int(part.dropFirst()) ?? 0 }
                     if part.hasPrefix("-") { behind = Int(part.dropFirst()) ?? 0 }
                 }
+            } else if line.hasPrefix("1 ") || line.hasPrefix("2 ") {
+                let xy = line.dropFirst(2)
+                if xy.count >= 2 {
+                    let x = xy[xy.startIndex]
+                    let y = xy[xy.index(after: xy.startIndex)]
+                    if x != "." { staged += 1 }
+                    if y != "." { modified += 1 }
+                }
+            } else if line.hasPrefix("u ") {
+                conflicted += 1
+            } else if line.hasPrefix("? ") {
+                untracked += 1
             }
         }
         if branch == "(detached)" { branch = String(localized: "detached") }
-        return Info(root: d, branch: branch, ahead: ahead, behind: behind, hasUpstream: upstream)
+        return Info(root: d, branch: branch, oid: oid, ahead: ahead, behind: behind, hasUpstream: upstream,
+                    staged: staged, modified: modified, untracked: untracked, conflicted: conflicted)
     }
 
     static func branches(_ root: URL) -> [String] {
