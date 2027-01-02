@@ -782,6 +782,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         header.isHidden = isTiles || columns
         scroll.isHidden = isTiles
         tileScroll.isHidden = !isTiles
+        if viewMode != .details { displayedFolder?.collapseAll() }
         // Columns: the list is the open folder's column, its name only, beside the others
         for c in table.tableColumns where c.identifier.rawValue != ListColumn.name.rawValue { c.isHidden = columns }
         millerScroll.isHidden = !columns
@@ -2914,6 +2915,13 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             }()
             // Columns: icon and name where MillerRows draws them, the name ending before its arrow
             let inColumn = viewMode == .columns
+            let path = folder.childPath(row: UInt32(row)) ?? ""
+            let canInline = inlineExpandEnabled
+            cell.showsDisclosureGutter = canInline
+            cell.indentLevel = canInline ? Int(folder.rowDepth(row: UInt32(row))) : 0
+            cell.disclosure = canInline && item.isDir && !display.isPackage(item)
+                ? (folder.isExpanded(path: path) ? .expanded : .collapsed)
+                : .none
             cell.lead = inColumn ? 12 : ListGeometry.lead + 8
             // (the row box ends 5 short of the column; the field starts and pads its text by 2)
             cell.trailPad = !inColumn ? 8 : item.isDir && !display.isPackage(item) ? 5 + 24 - 4 : 5 + 8 - 4
@@ -2928,7 +2936,6 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             cell.textField?.stringValue = display.name(item)
             cell.textField?.textColor = Palette.of(tableView).text
             if renaming?.row != row, let f = cell.textField { Self.plainLabel(f) }
-            let path = folder.childPath(row: UInt32(row)) ?? ""
             let thumbKey = ThumbnailCache.key(path, size: item.size, modifiedMs: item.modifiedMs)
             cell.thumbPath = thumbKey
             cell.imageView?.image = display.icon(item, path: path)
@@ -3309,6 +3316,28 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         case (String(Character(UnicodeScalar(NSLeftArrowFunctionKey)!)), _) where viewMode == .columns:
             // out of a folder, its column opens again at the right: the folder is marked whatever the setting
             (onColumnsBack ?? onGoUp)?()
+        // Details inline folders (PR #2770): → expands a selected folder, ← collapses it or jumps to its parent row
+        case (String(Character(UnicodeScalar(NSRightArrowFunctionKey)!)), []) where inlineExpandEnabled && selectedRows.count == 1:
+            if let r = selectedRows.first, let f = displayedFolder, let item = f.item(row: UInt32(r)),
+               item.isDir, !display.isPackage(item), let p = f.childPath(row: UInt32(r)), !f.isExpanded(path: p)
+            {
+                toggleInlineFolder(row: r)
+                return true
+            }
+            return false
+        case (String(Character(UnicodeScalar(NSLeftArrowFunctionKey)!)), []) where inlineExpandEnabled && selectedRows.count == 1:
+            if let r = selectedRows.first, let f = displayedFolder, let p = f.childPath(row: UInt32(r)) {
+                if f.isExpanded(path: p) {
+                    toggleInlineFolder(row: r)
+                    return true
+                }
+                if let parent = f.parentRow(row: UInt32(r)) {
+                    selectRows([Int(parent)], scrollToFirst: true)
+                    selectionChanged()
+                    return true
+                }
+            }
+            return false
         case ("\u{7f}", [.command]), (String(Character(UnicodeScalar(NSDeleteFunctionKey)!)), _): trashSelected()
         case _ where AppSettings.typeToFilter && mods.subtracting([.shift, .capsLock]).isEmpty && !pageShown:
             // Settings › Typing in a folder › Filters this folder: a letter starts the filter box
@@ -3761,6 +3790,44 @@ extension FileListController {
 // MARK: - layout per folder, grouping, extra columns
 
 extension FileListController {
+    /// Whether Details inline folder expansion (disclosure chevrons) is active.
+    private var inlineExpandEnabled: Bool { viewMode == .details && archive == nil && groupBy == .none }
+
+    /// Expands or collapses the folder at `row` inline inside Details view (PR #2770).
+    func toggleInlineFolder(row: Int) {
+        guard inlineExpandEnabled, let folder = displayedFolder,
+              let item = folder.item(row: UInt32(row)), item.isDir, !display.isPackage(item),
+              let path = folder.childPath(row: UInt32(row))
+        else { return }
+        let selectedPaths = selectedRows.compactMap { folder.childPath(row: UInt32($0)) }
+        if folder.isExpanded(path: path) {
+            folder.collapseDir(path: path)
+            reloadInlinePreservingSelection(folder: folder, selectedPaths: selectedPaths, fallbackPath: path)
+        } else {
+            DispatchQueue.global(qos: .userInitiated).async {
+                let ok = (try? folder.expandDir(path: path)) != nil
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, ok, self.displayedFolder === folder, self.inlineExpandEnabled else { return }
+                        self.reloadInlinePreservingSelection(folder: folder, selectedPaths: selectedPaths, fallbackPath: path)
+                    }
+                }
+            }
+        }
+    }
+
+    private func reloadInlinePreservingSelection(folder: Folder, selectedPaths: [String], fallbackPath: String) {
+        table.reloadData()
+        var nextRows = selectedPaths.compactMap { folder.rowOfPath(path: $0).map(Int.init) }
+        if nextRows.isEmpty, let fb = folder.rowOfPath(path: fallbackPath) {
+            nextRows = [Int(fb)]
+        }
+        if !nextRows.isEmpty {
+            selectRows(IndexSet(nextRows), scrollToFirst: false)
+        }
+        selectionChanged()
+    }
+
     /// The table's columns: Name, then those turned on (Settings › Layout › Details columns).
     func rebuildColumns() {
         for c in table.tableColumns { table.removeTableColumn(c) }

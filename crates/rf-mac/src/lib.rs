@@ -160,6 +160,39 @@ impl From<&Entry> for FileItem {
     }
 }
 
+#[derive(Clone)]
+struct ArrangeParams {
+    column: SortColumn,
+    ascending: bool,
+    folders_first: bool,
+    show_hidden: bool,
+    filter: String,
+}
+
+#[derive(Clone)]
+struct InlineChild {
+    parent: PathBuf,
+    entry: Entry,
+    added_ms: i64,
+    depth: u32,
+    parent_row: u32,
+}
+
+#[derive(Clone)]
+enum FlatRow {
+    Root(u32),
+    Child(InlineChild),
+}
+
+#[derive(Default)]
+struct InlineTree {
+    /// Expanded subfolder path -> its listed `(entries, added_ms)`.
+    children: std::collections::HashMap<PathBuf, (Vec<Entry>, Vec<i64>)>,
+    /// Flattened display rows when `children` is non-empty (empty otherwise: zero overhead).
+    rows: Vec<FlatRow>,
+    last_arrange: Option<ArrangeParams>,
+}
+
 /// A listed folder. Made on a background thread ([`Folder::open`] reads the disk); the
 /// accessors only read memory and are cheap enough for the main thread.
 #[derive(uniffi::Object)]
@@ -171,6 +204,8 @@ pub struct Folder {
     added_ms: Vec<i64>,
     /// Rows in display order: indices into `entries`, hidden items left out unless asked for.
     order: RwLock<Vec<u32>>,
+    /// Inline expanded subfolders for Details view outline disclosure (PR #2770).
+    inline: RwLock<InlineTree>,
     /// Cached ascending natural-name rank per entry (`0..entries.len()`), computed once on
     /// demand so subsequent filters and Size/Modified/Created sorts use dense numeric keys
     /// + NEON `vqsort_u32` instead of repeating `O(N log N)` string natural comparisons.
@@ -192,7 +227,8 @@ impl Folder {
     pub(crate) fn from_entries(path: PathBuf, entries: Vec<Entry>) -> Folder {
         let added_ms = vec![0; entries.len()];
         Folder {
-            path, entries, added_ms, order: RwLock::new(Vec::new()), name_rank: std::sync::OnceLock::new(),
+            path, entries, added_ms, order: RwLock::new(Vec::new()), inline: RwLock::new(InlineTree::default()),
+            name_rank: std::sync::OnceLock::new(),
             homes: Vec::new(), dir_sizes: Default::default(), dir_entry_counts: Default::default(),
             typeahead: RwLock::new((String::new(), std::time::Instant::now())),
         }
@@ -228,7 +264,8 @@ impl Folder {
         let path = PathBuf::from(path);
         let (entries, added_ms, dir_entry_counts) = list(&path)?;
         let folder = Folder {
-            path, entries, added_ms, order: RwLock::new(Vec::new()), name_rank: std::sync::OnceLock::new(),
+            path, entries, added_ms, order: RwLock::new(Vec::new()), inline: RwLock::new(InlineTree::default()),
+            name_rank: std::sync::OnceLock::new(),
             homes: Vec::new(), dir_sizes: Default::default(), dir_entry_counts,
             typeahead: RwLock::new((String::new(), std::time::Instant::now())),
         };
@@ -259,7 +296,8 @@ impl Folder {
         let (homes, entries): (Vec<PathBuf>, Vec<Entry>) = found.into_iter().unzip();
         let added_ms = vec![0; entries.len()];
         let folder = Folder {
-            path: PathBuf::from(label), entries, added_ms, order: RwLock::new(Vec::new()), name_rank: std::sync::OnceLock::new(),
+            path: PathBuf::from(label), entries, added_ms, order: RwLock::new(Vec::new()),
+            inline: RwLock::new(InlineTree::default()), name_rank: std::sync::OnceLock::new(),
             homes, dir_sizes: Default::default(), dir_entry_counts: Default::default(),
             typeahead: RwLock::new((String::new(), std::time::Instant::now())),
         };
@@ -271,8 +309,12 @@ impl Folder {
         self.path.display().to_string()
     }
 
-    /// Rows shown (after the hidden filter).
+    /// Rows shown (after the hidden filter, including any inline-expanded subfolders).
     pub fn count(&self) -> u32 {
+        let inline = self.inline.read().unwrap();
+        if !inline.rows.is_empty() {
+            return inline.rows.len() as u32;
+        }
         self.order.read().unwrap().len() as u32
     }
 
@@ -282,6 +324,22 @@ impl Folder {
     }
 
     pub fn item(&self, row: u32) -> Option<FileItem> {
+        let inline = self.inline.read().unwrap();
+        if !inline.rows.is_empty() {
+            return match inline.rows.get(row as usize)? {
+                FlatRow::Root(i) => {
+                    let i = *i as usize;
+                    let mut item = FileItem::from(&self.entries[i]);
+                    item.added_ms = self.added_ms.get(i).copied().unwrap_or(0);
+                    Some(item)
+                }
+                FlatRow::Child(c) => {
+                    let mut item = FileItem::from(&c.entry);
+                    item.added_ms = c.added_ms;
+                    Some(item)
+                }
+            };
+        }
         let i = *self.order.read().unwrap().get(row as usize)? as usize;
         let mut item = FileItem::from(&self.entries[i]);
         item.added_ms = self.added_ms.get(i).copied().unwrap_or(0);
@@ -291,6 +349,16 @@ impl Folder {
     /// Direct child count for the folder at `row` from `getattrlistbulk(ATTR_DIR_ENTRYCOUNT)`,
     /// or `None` for non-directories or filesystems that do not report `ATTR_DIR_ENTRYCOUNT`.
     pub fn dir_entry_count(&self, row: u32) -> Option<u32> {
+        let inline = self.inline.read().unwrap();
+        if !inline.rows.is_empty() {
+            return match inline.rows.get(row as usize)? {
+                FlatRow::Root(i) => {
+                    let e = &self.entries[*i as usize];
+                    e.is_dir().then(|| self.dir_entry_counts.get(&*e.name).copied()).flatten()
+                }
+                FlatRow::Child(_) => None,
+            };
+        }
         let i = *self.order.read().unwrap().get(row as usize)?;
         let e = &self.entries[i as usize];
         if !e.is_dir() {
@@ -305,9 +373,98 @@ impl Folder {
     }
 
     pub fn child_path(&self, row: u32) -> Option<String> {
+        let inline = self.inline.read().unwrap();
+        if !inline.rows.is_empty() {
+            return match inline.rows.get(row as usize)? {
+                FlatRow::Root(i) => {
+                    let dir = self.homes.get(*i as usize).unwrap_or(&self.path);
+                    Some(dir.join(&*self.entries[*i as usize].name).display().to_string())
+                }
+                FlatRow::Child(c) => Some(c.parent.join(&*c.entry.name).display().to_string()),
+            };
+        }
         let i = *self.order.read().unwrap().get(row as usize)?;
         let dir = self.homes.get(i as usize).unwrap_or(&self.path);
         Some(dir.join(&*self.entries[i as usize].name).display().to_string())
+    }
+
+    /// Expands `path` inline in Details view (call off the main thread; lists `path` on disk).
+    pub fn expand_dir(&self, path: String) -> Result<u32, FsError> {
+        let target = PathBuf::from(&path);
+        let (entries, added_ms, _) = list(&target)?;
+        let count = entries.len() as u32;
+        {
+            let mut inline = self.inline.write().unwrap();
+            inline.children.insert(target, (entries, added_ms));
+        }
+        self.rebuild_inline_rows();
+        Ok(count)
+    }
+
+    /// Collapses `path` and any expanded subfolders beneath it.
+    pub fn collapse_dir(&self, path: String) {
+        let target = PathBuf::from(&path);
+        {
+            let mut inline = self.inline.write().unwrap();
+            inline.children.retain(|k, _| k != &target && !k.starts_with(&target));
+            if inline.children.is_empty() {
+                inline.rows.clear();
+                return;
+            }
+        }
+        self.rebuild_inline_rows();
+    }
+
+    /// Collapses every inline-expanded subfolder (called when leaving Details view or grouping).
+    pub fn collapse_all(&self) {
+        let mut inline = self.inline.write().unwrap();
+        inline.children.clear();
+        inline.rows.clear();
+    }
+
+    /// Whether `path` is currently expanded inline.
+    pub fn is_expanded(&self, path: String) -> bool {
+        self.inline.read().unwrap().children.contains_key(Path::new(&path))
+    }
+
+    /// Nesting depth of `row` (`0` for top-level items, `1+` for inline-expanded children).
+    pub fn row_depth(&self, row: u32) -> u32 {
+        let inline = self.inline.read().unwrap();
+        match inline.rows.get(row as usize) {
+            Some(FlatRow::Child(c)) => c.depth,
+            _ => 0,
+        }
+    }
+
+    /// Row index of the expanded parent folder containing `row`, or `None` for top-level items.
+    pub fn parent_row(&self, row: u32) -> Option<u32> {
+        let inline = self.inline.read().unwrap();
+        match inline.rows.get(row as usize) {
+            Some(FlatRow::Child(c)) => Some(c.parent_row),
+            _ => None,
+        }
+    }
+
+    /// Row index matching full `path` (works for both top-level and inline-expanded items).
+    pub fn row_of_path(&self, path: String) -> Option<u32> {
+        let target = Path::new(&path);
+        let inline = self.inline.read().unwrap();
+        if !inline.rows.is_empty() {
+            return inline
+                .rows
+                .iter()
+                .position(|r| match r {
+                    FlatRow::Root(i) => self.homes.get(*i as usize).unwrap_or(&self.path).join(&*self.entries[*i as usize].name) == target,
+                    FlatRow::Child(c) => c.parent.join(&*c.entry.name) == target,
+                })
+                .map(|r| r as u32);
+        }
+        self.order
+            .read()
+            .unwrap()
+            .iter()
+            .position(|&i| self.homes.get(i as usize).unwrap_or(&self.path).join(&*self.entries[i as usize].name) == target)
+            .map(|r| r as u32)
     }
 
     /// Takes these rows out of the ones shown (the items of folded groups, all but each group's
@@ -355,6 +512,24 @@ impl Folder {
             Some(c) => c as usize,
             None => 0,
         };
+        let inline = self.inline.read().unwrap();
+        if !inline.rows.is_empty() {
+            let n = inline.rows.len();
+            if needle.is_empty() || n == 0 {
+                return None;
+            }
+            let start = from % n;
+            return (0..n)
+                .map(|k| (start + k) % n)
+                .find(|&row| {
+                    let shown = match &inline.rows[row] {
+                        FlatRow::Root(i) => self.entries[*i as usize].shown(),
+                        FlatRow::Child(c) => c.entry.shown(),
+                    };
+                    rf_core::entry::with_folded(shown, |s| s.starts_with(needle))
+                })
+                .map(|r| r as u32);
+        }
         let order = self.order.read().unwrap();
         let n = order.len();
         if needle.is_empty() || n == 0 {
@@ -395,6 +570,13 @@ impl Folder {
         &self, column: SortColumn, ascending: bool, folders_first: bool, show_hidden: bool, filter: String,
         then_column: Option<SortColumn>, then_ascending: bool,
     ) {
+        self.inline.write().unwrap().last_arrange = Some(ArrangeParams {
+            column,
+            ascending,
+            folders_first,
+            show_hidden,
+            filter: filter.clone(),
+        });
         let spec = SortSpec {
             key: column.into(),
             dir: if ascending { SortDir::Asc } else { SortDir::Desc },
@@ -509,6 +691,9 @@ impl Folder {
                         .collect();
                     *self.order.write().unwrap() = idx;
                     *self.typeahead.write().unwrap() = (String::new(), std::time::Instant::now());
+                    if !self.inline.read().unwrap().children.is_empty() {
+                        self.rebuild_inline_rows();
+                    }
                     return;
                 }
                 SortColumn::Size | SortColumn::Modified | SortColumn::Created | SortColumn::Added => {
@@ -534,6 +719,9 @@ impl Folder {
                     idx = keyed.into_iter().map(|t| t.3).collect();
                     *self.order.write().unwrap() = idx;
                     *self.typeahead.write().unwrap() = (String::new(), std::time::Instant::now());
+                    if !self.inline.read().unwrap().children.is_empty() {
+                        self.rebuild_inline_rows();
+                    }
                     return;
                 }
                 _ => {}
@@ -544,6 +732,105 @@ impl Folder {
         // a re-arranged listing (a new folder, a re-sort, a filter) starts the type-ahead text
         // over: letters typed in the old order must not look anything up in the new one (issue 2347)
         *self.typeahead.write().unwrap() = (String::new(), std::time::Instant::now());
+        if !self.inline.read().unwrap().children.is_empty() {
+            self.rebuild_inline_rows();
+        }
+    }
+}
+
+impl Folder {
+    /// Rebuilds the flattened display list when one or more subfolders are expanded inline in
+    /// Details view, filtering and sorting each expanded folder's children with the active order.
+    fn rebuild_inline_rows(&self) {
+        let order = self.order.read().unwrap().clone();
+        let mut inline = self.inline.write().unwrap();
+        if inline.children.is_empty() {
+            inline.rows.clear();
+            return;
+        }
+        let params = inline.last_arrange.clone().unwrap_or(ArrangeParams {
+            column: SortColumn::Name,
+            ascending: true,
+            folders_first: true,
+            show_hidden: false,
+            filter: String::new(),
+        });
+        let spec = SortSpec {
+            key: params.column.into(),
+            dir: if params.ascending { SortDir::Asc } else { SortDir::Desc },
+            dirs_first: params.folders_first,
+            files_first: false,
+        };
+        let query = crate::namequery::NameQuery::parse(&params.filter);
+
+        fn push_children(
+            dir: &Path,
+            parent_row: u32,
+            depth: u32,
+            children_map: &std::collections::HashMap<PathBuf, (Vec<Entry>, Vec<i64>)>,
+            params: &ArrangeParams,
+            spec: &SortSpec,
+            query: &crate::namequery::NameQuery,
+            out: &mut Vec<FlatRow>,
+        ) {
+            if depth > 16 {
+                return;
+            }
+            let Some((entries, added)) = children_map.get(dir) else { return };
+            let mut idx: Vec<usize> = (0..entries.len())
+                .filter(|&i| {
+                    let e = &entries[i];
+                    (params.show_hidden || !e.is_hidden())
+                        && (show_system_files() || !is_system_file(&e.name))
+                        && (query.is_empty() || query.matches(e.shown()))
+                })
+                .collect();
+            idx.sort_unstable_by(|&a, &b| {
+                let (ea, eb) = (&entries[a], &entries[b]);
+                if matches!(params.column, SortColumn::Added) {
+                    if params.folders_first && ea.is_dir() != eb.is_dir() {
+                        return if ea.is_dir() { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater };
+                    }
+                    let aa = added.get(a).copied().unwrap_or(0);
+                    let ab = added.get(b).copied().unwrap_or(0);
+                    let o = if params.ascending { aa.cmp(&ab) } else { ab.cmp(&aa) };
+                    return o.then_with(|| rf_core::sort::natural_cmp(ea.shown(), eb.shown()));
+                }
+                spec.compare(ea, eb)
+            });
+            for i in idx {
+                let e = &entries[i];
+                let row_idx = out.len() as u32;
+                let added_ms = added.get(i).copied().unwrap_or(0);
+                out.push(FlatRow::Child(InlineChild {
+                    parent: dir.to_path_buf(),
+                    entry: e.clone(),
+                    added_ms,
+                    depth,
+                    parent_row,
+                }));
+                if e.is_dir() {
+                    let sub = dir.join(&*e.name);
+                    if children_map.contains_key(&sub) {
+                        push_children(&sub, row_idx, depth + 1, children_map, params, spec, query, out);
+                    }
+                }
+            }
+        }
+
+        let mut rows = Vec::with_capacity(order.len() + 64);
+        for i in order {
+            let row_idx = rows.len() as u32;
+            rows.push(FlatRow::Root(i));
+            let e = &self.entries[i as usize];
+            if e.is_dir() {
+                let dir = self.homes.get(i as usize).unwrap_or(&self.path).join(&*e.name);
+                if inline.children.contains_key(&dir) {
+                    push_children(&dir, row_idx, 1, &inline.children, &params, &spec, &query, &mut rows);
+                }
+            }
+        }
+        inline.rows = rows;
     }
 }
 
@@ -1189,6 +1476,54 @@ mod system_files_tests {
         folder.arrange(SortColumn::Size, true, false, true, String::new(), None, true);
         let names: Vec<String> = (0..folder.count()).map(|r| folder.item(r).unwrap().name).collect();
         assert_eq!(names, vec!["a2", "a5", "a10"]);
+    }
+
+    #[test]
+    fn inline_expand_and_collapse_preserves_order_depth_and_parent_row() {
+        use super::{Folder, SortColumn};
+        let d = std::env::temp_dir().join(format!("rf-mac-inline-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("alpha/nested")).unwrap();
+        std::fs::write(d.join("alpha/nested/leaf.txt"), b"hi").unwrap();
+        std::fs::write(d.join("alpha/child.txt"), b"c").unwrap();
+        std::fs::write(d.join("beta.txt"), b"b").unwrap();
+
+        let folder = Folder::open(d.display().to_string(), SortColumn::Name, true, true, false).unwrap();
+        assert_eq!(folder.count(), 2); // alpha, beta.txt
+        assert_eq!(folder.row_depth(0), 0);
+
+        let alpha = d.join("alpha").display().to_string();
+        folder.expand_dir(alpha.clone()).unwrap();
+        assert!(folder.is_expanded(alpha.clone()));
+        // alpha (0), nested (1), child.txt (1), beta.txt (0)
+        assert_eq!(folder.count(), 4);
+        assert_eq!(folder.item(0).unwrap().name, "alpha");
+        assert_eq!(folder.item(1).unwrap().name, "nested");
+        assert_eq!(folder.row_depth(1), 1);
+        assert_eq!(folder.parent_row(1), Some(0));
+        assert_eq!(folder.item(2).unwrap().name, "child.txt");
+        assert_eq!(folder.row_depth(2), 1);
+        assert_eq!(folder.parent_row(2), Some(0));
+        assert_eq!(folder.item(3).unwrap().name, "beta.txt");
+        assert_eq!(folder.row_depth(3), 0);
+        assert_eq!(folder.parent_row(3), None);
+
+        // Expand nested grandchild
+        let nested = d.join("alpha/nested").display().to_string();
+        folder.expand_dir(nested.clone()).unwrap();
+        assert_eq!(folder.count(), 5);
+        assert_eq!(folder.item(2).unwrap().name, "leaf.txt");
+        assert_eq!(folder.row_depth(2), 2);
+        assert_eq!(folder.parent_row(2), Some(1));
+        assert_eq!(folder.row_of_path(d.join("alpha/nested/leaf.txt").display().to_string()), Some(2));
+
+        // Collapsing alpha collapses nested too
+        folder.collapse_dir(alpha.clone());
+        assert!(!folder.is_expanded(alpha));
+        assert!(!folder.is_expanded(nested));
+        assert_eq!(folder.count(), 2);
+
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

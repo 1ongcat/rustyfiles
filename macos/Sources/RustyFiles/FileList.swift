@@ -447,9 +447,16 @@ final class FileRowView: NSTableRowView, NSViewToolTipOwner {
     }
 }
 
-/// The name cell: 16 px icon, gap 8, the name (an editable field while renaming).
+/// The name cell: optional disclosure chevron + indent, 16 px icon, gap 8, the name.
 final class NameCellView: NSTableCellView {
+    enum Disclosure { case none, collapsed, expanded }
     var lead: CGFloat = 18
+    /// Details inline folder expansion (PR #2770): reserves a 18 pt chevron gutter and indents
+    /// nested children by 16 pt per level, matching Finder's list view.
+    var showsDisclosureGutter = false { didSet { if showsDisclosureGutter != oldValue { needsLayout = true; needsDisplay = true } } }
+    var disclosure: Disclosure = .none { didSet { if disclosure != oldValue { needsLayout = true; needsDisplay = true } } }
+    var indentLevel = 0 { didSet { if indentLevel != oldValue { needsLayout = true; needsDisplay = true } } }
+    private(set) var disclosureRect = NSRect.zero
     /// Files › Selection check boxes: drawn before the icon, checked when the row is selected.
     var showsBox = false { didSet { needsLayout = true; needsDisplay = true } }
     var checked = false { didSet { needsDisplay = true } }
@@ -488,6 +495,11 @@ final class NameCellView: NSTableCellView {
     required init?(coder: NSCoder) { fatalError() }
 
     override func draw(_ dirtyRect: NSRect) {
+        let p = Palette.of(self)
+        if disclosure != .none {
+            let icon = disclosure == .expanded ? "chevron-down" : "chevron-right"
+            Draw.icon(icon, in: disclosureRect, size: 11, color: p.textTertiary)
+        }
         if let textField {
             // (while the name is edited its field has the whole width)
             let name = textField.isEditable ? textField.frame.width : min(textField.frame.width, ceil(textField.intrinsicContentSize.width))
@@ -499,7 +511,6 @@ final class NameCellView: NSTableCellView {
             }
         }
         guard showsBox else { return }
-        let p = Palette.of(self)
         let r = boxRect.insetBy(dx: 2, dy: 2)
         let path = NSBezierPath(roundedRect: r.insetBy(dx: 0.5, dy: 0.5), xRadius: 4, yRadius: 4)
         if checked {
@@ -523,10 +534,16 @@ final class NameCellView: NSTableCellView {
         // the cell is not flipped: the row is its lower part, the header room above it
         let rowH = bounds.height - topInset
         let base: CGFloat = isFlipped ? topInset : 0
+        let indent = CGFloat(indentLevel) * 16
+        let gutterW: CGFloat = showsDisclosureGutter ? 18 : 0
+        disclosureRect = disclosure != .none
+            ? NSRect(x: lead + indent - 2, y: base + (rowH - 16) / 2 - 2, width: 20, height: 20)
+            : .zero
+        let startX = lead + indent + gutterW
         let boxW: CGFloat = showsBox ? 16 + 8 : 0
-        boxRect = showsBox ? NSRect(x: lead - 2, y: base + (rowH - 16) / 2 - 2, width: 20, height: 20) : .zero
-        imageView?.frame = NSRect(x: lead + boxW, y: base + (rowH - 16) / 2, width: 16, height: 16)
-        let x = lead + boxW + 16 + 8
+        boxRect = showsBox ? NSRect(x: startX - 2, y: base + (rowH - 16) / 2 - 2, width: 20, height: 20) : .zero
+        imageView?.frame = NSRect(x: startX + boxW, y: base + (rowH - 16) / 2, width: 16, height: 16)
+        let x = startX + boxW + 16 + 8
         let dots = tagDots.isEmpty ? 0 : 4 + CGFloat(tagDots.count) * (Self.dot + Self.dotGap)
         if dots > 0 { needsDisplay = true }
         // (renaming: the field's frame needs more room than the text alone)
@@ -749,6 +766,14 @@ final class FileTableView: NSTableView, NSServicesMenuRequestor {
             p.y - rect(ofRow: r).minY < GroupMetrics.header
         {
             list?.toggleGroup(title)
+            return
+        }
+        // Details view inline folder disclosure chevron (PR #2770)
+        if r >= 0, let cell = view(atColumn: 0, row: r, makeIfNecessary: false) as? NameCellView,
+            cell.disclosure != .none,
+            cell.disclosureRect.contains(cell.convert(event.locationInWindow, from: nil))
+        {
+            list?.toggleInlineFolder(row: r)
             return
         }
         if AppSettings.selectionBoxes, r >= 0, let cell = view(atColumn: 0, row: r, makeIfNecessary: false) as? NameCellView,
